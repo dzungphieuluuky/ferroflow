@@ -1,0 +1,15 @@
+[package]
+name = "rust-generative-rl"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance Rust training and inference for RL agents"
+license = "MIT"
+
+[[bin]]
+name = "rust-generative-rl"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
