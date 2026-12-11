@@ -70,6 +70,17 @@ fn main() {
         }
         return;
     }
+    if let Some(s) = arg_value("--vec-bench") {
+        let batch_steps: usize = s.parse().unwrap_or(10_000);
+        let n_envs: usize = arg_value("--envs").and_then(|v| v.parse().ok()).unwrap_or(8);
+        let mut envs: Vec<Box<dyn Env>> = Vec::new();
+        for _ in 0..n_envs {
+            envs.push(boxed_env(&env_name));
+        }
+        let (sps, ms) = ferroflow::vec_env::bench_batch(envs, batch_steps, cfg.seed);
+        println!("vec-env {} envs: {:.0} env-steps/s {:.4} ms/batch-step ({} batch steps)", n_envs, sps, ms, batch_steps);
+        return;
+    }
     let mut env = boxed_env(&env_name);
     if let Some(s) = arg_value("--bench") {
         let steps: usize = s.parse().unwrap_or(10_000);

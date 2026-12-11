@@ -10,5 +10,6 @@ pub mod env;
 pub mod hopper;
 pub mod mlp;
 pub mod ppo;
+pub mod vec_env;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

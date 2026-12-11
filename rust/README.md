@@ -14,6 +14,7 @@ Sub-crates (namespace reservations): ferroflow-core, ferroflow-envs, ferroflow-a
 - `src/mlp.rs` - hand-written MLP, manual backprop, Adam. Actor output layer uses gain 0.01 init.
 - `src/ppo.rs` - rollout storage, GAE, clipped surrogate, clipped value loss, bench mode.
 - `src/checkpoint.rs` - binary checkpoint save/load (weights, Adam moments, adam_t).
+- `src/vec_env.rs` - vectorized env wrapper: N envs stepped as one batch, autoreset on done.
 - `src/main.rs` - CLI: `--steps`, `--seed`, `--lr`, `--gamma`, `--rollout`, `--epochs`, `--bench`, `--probe`, `--save`, `--load`.
 
 ## Build and run
@@ -38,7 +39,7 @@ Learning (reward scaled by 0.1, 200 steps per episode):
 - Seed 2, 200k steps: -70.7.
 - Random policy: about -140. Solved threshold is about -20.
 
-Tests: RNG determinism, Pendulum dynamics, GAE hand case, finite-difference gradient check, checkpoint round-trip and corrupt-file errors. 9 tests pass (default features).
+Tests: RNG determinism, Pendulum dynamics, GAE hand case, finite-difference gradient check, checkpoint round-trip and corrupt-file errors, VecEnv shapes, determinism, autoreset, and bench smoke. 13 tests pass (default features), 14 with mujoco.
 
 ## Known limits
 
@@ -89,3 +90,12 @@ Scratch benchmark (not shipped): actor MLP shape 11-64-64-3, Hopper dims, std lo
 Decision: keep the std backend. Current PPO acts at batch 1 and updates at batch 64, where candle is 5 to 270 times slower. Candle wins only at batch 512 and up, which needs vectorized envs first. GPU path also blocked locally: candle GPU backends are CUDA and Metal; this machine has an AMD Vulkan iGPU only, so local GPU work means custom wgpu kernels.
 
 Revisit after vectorized envs land (batch 2048 and up rollouts): candle CUDA on Kaggle, or a wgpu Vulkan spike. Regression after checkpointing: Pendulum 20480 steps return -145.4 (unchanged), single-env bench 181,886 steps/s.
+## Vectorized envs (Phase 2 continued)
+
+VecEnv steps N envs as one batch (`reset_all`, `step_batch` with flat row-major obs and actions). Obs dims, act dims, and act bounds must match across envs. On done, the terminal reward is kept and the returned obs is the first obs of the auto-reset next episode.
+
+Measured env-only stepping (zero actions, this machine): Pendulum 62M env-steps/s at 8 and at 64 envs (2M batch steps at 8 envs took 0.27s user time). Hopper 17,710 env-steps/s at 8 envs; the single-env loop with policy act measures 21,514 steps/s.
+
+Reading: for Pendulum, env stepping is not the bottleneck. Policy forward and update dominate the single-env loop (171k steps/s with policy act vs 62M env-only). For Hopper, MuJoCo stepping dominates both paths. VecEnv stepping is sequential inside the batch today; it pays off once policy acts are batched at scale and envs run in parallel. PPO training still uses the single-env path. Regressions unchanged: Pendulum 20480 steps return -145.4, Hopper smoke train return 10.1.
+
+CLI bench: `./rust/target/release/ferroflow --env hopper --vec-bench 2000 --envs 8`
