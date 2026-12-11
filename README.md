@@ -5,6 +5,7 @@ Private fork of LeanRL by dzungphieuluuky. LeanRL is MIT licensed. See LICENSE.
 New in this repo:
 
 - `leanrl/fpo_continuous_action.py` - FPO and FPO++ for continuous control. One file.
+- `leanrl/fpo_pp_continuous_action.py` - FPO++ with per-draw ratios. Port from amazon-far/fpo-control.
 - `docs/literature-review/` - literature review on RL for robotics and discovery.
 - `requirements-leanrl.txt` - CPU test environment from uv.
 

@@ -26,9 +26,11 @@ except ImportError:
 
 try:
     from leanrl.common.envs import make_env
+    from leanrl.common.flow import VelocityNet, cfm_loss_per_draw, euler_sample
     from leanrl.common.nets import layer_init
 except ImportError:
     from common.envs import make_env
+    from common.flow import VelocityNet, cfm_loss_per_draw, euler_sample
     from common.nets import layer_init
 
 
@@ -118,48 +120,6 @@ class Args:
 
 
 
-class VelocityNet(nn.Module):
-    """Velocity field v(x_t, t, obs). Zero-init output gives identity-noise start."""
-
-    def __init__(self, obs_dim: int, act_dim: int, hidden_dim: int, time_dim: int = 8):
-        super().__init__()
-        self.time_dim = time_dim
-        self.net = nn.Sequential(
-            layer_init(nn.Linear(obs_dim + act_dim + time_dim, hidden_dim)),
-            nn.SiLU(),
-            layer_init(nn.Linear(hidden_dim, hidden_dim)),
-            nn.SiLU(),
-            layer_init(nn.Linear(hidden_dim, hidden_dim)),
-            nn.SiLU(),
-            layer_init(nn.Linear(hidden_dim, act_dim), std=0.0),
-        )
-
-    def time_features(self, t):
-        freqs = torch.exp(torch.arange(0, self.time_dim, 2, device=t.device) * -np.log(10000.0) / self.time_dim)
-        args = t.float().unsqueeze(-1) * freqs * 2 * np.pi
-        return torch.cat([args.sin(), args.cos()], dim=-1)
-
-    def forward(self, x_t, t, obs):
-        return self.net(torch.cat([x_t, self.time_features(t), obs], dim=-1))
-
-
-def cfm_loss_per_sample(velocity, actions, obs, args, device, t_draw=None, eps_draw=None):
-    """CFM loss of `velocity` on stored actions, averaged over shared num_mc draws -> [B]."""
-    b, a_dim = actions.shape
-    t = (torch.rand(b, args.num_mc, device=device) * (args.max_t - args.min_t) + args.min_t) if t_draw is None else t_draw
-    eps = torch.randn(b, args.num_mc, a_dim, device=device) if eps_draw is None else eps_draw
-    act = actions.unsqueeze(1).expand(b, args.num_mc, a_dim)
-    x_t = torch.lerp(eps, act, t.unsqueeze(-1))
-    obs_flat = obs.unsqueeze(1).expand(b, args.num_mc, obs.shape[-1]).reshape(b * args.num_mc, obs.shape[-1])
-    diff = velocity(x_t.reshape(b * args.num_mc, a_dim), t.reshape(b * args.num_mc), obs_flat)
-    diff = diff - (act - eps).reshape(b * args.num_mc, a_dim)
-    if args.huber_delta > 0:
-        abs_d = diff.abs()
-        d = args.huber_delta
-        sq = torch.where(abs_d > d, 2.0 * d * abs_d - d * d, diff.square())
-    else:
-        sq = diff.square()
-    return sq.reshape(b, args.num_mc, a_dim).mean(dim=(1, 2))
 
 
 class Agent(nn.Module):
@@ -189,15 +149,7 @@ class Agent(nn.Module):
         return self.act_low + (x + 1.0) * 0.5 * (self.act_high - self.act_low)
 
     def sample_flow_action(self, obs):
-        with torch.no_grad():
-            act_dim = self.act_low.shape[0]
-            x = torch.randn(obs.shape[0], act_dim, device=obs.device)
-            steps = self.args.integration_steps
-            dt = 1.0 / steps
-            for i in range(steps):
-                t = torch.full((obs.shape[0],), i * dt, device=obs.device)
-                x = x + self.velocity(x, t, obs) * dt
-            return x.clamp(-1.0, 1.0)
+        return euler_sample(self.velocity, obs, self.act_low.shape[0], self.args.integration_steps)
 
     def get_action_and_value(self, x, action=None):
         if action is None:
@@ -322,9 +274,9 @@ if __name__ == "__main__":
                 act_dim = mb_act.shape[-1]
                 t_draw = torch.rand(mb_obs.shape[0], args.num_mc, device=device) * (args.max_t - args.min_t) + args.min_t
                 eps_draw = torch.randn(mb_obs.shape[0], args.num_mc, act_dim, device=device)
-                loss_new = cfm_loss_per_sample(agent.velocity, mb_act, mb_obs, args, device, t_draw, eps_draw)
+                loss_new = cfm_loss_per_draw(agent.velocity, mb_act, mb_obs, t_draw, eps_draw, huber_delta=args.huber_delta, reduction="mean").mean(dim=1)
                 with torch.no_grad():
-                    loss_old = cfm_loss_per_sample(old_velocity, mb_act, mb_obs, args, device, t_draw, eps_draw)
+                    loss_old = cfm_loss_per_draw(old_velocity, mb_act, mb_obs, t_draw, eps_draw, huber_delta=args.huber_delta, reduction="mean").mean(dim=1)
                 ratio, logratio = cfm_ratio(loss_old, loss_new, args)
                 with torch.no_grad():
                     approx_kl = ((ratio - 1) - logratio.detach()).mean()
