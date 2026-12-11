@@ -217,6 +217,30 @@ impl ActorCritic {
         }
         (action, logp, mean, value)
     }
+    // Batched act: obs is flat batch by obs_dim. Returns flat actions, logp per row, value per row.
+    pub fn act_batch(&self, rng: &mut Rng, obs: &[f32], batch: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let od = self.actor.layers[0].in_dim;
+        let ad = self.act_bound.len();
+        assert_eq!(obs.len(), batch * od, "act_batch obs size mismatch");
+        let (raw, _) = self.actor.forward(obs, batch);
+        let (vals, _) = self.critic.forward(obs, batch);
+        let std = self.std_dev();
+        let mut actions = Vec::with_capacity(batch * ad);
+        let mut logps = Vec::with_capacity(batch);
+        for k in 0..batch {
+            let mut logp = 0.0f32;
+            for d in 0..ad {
+                let idx = k * ad + d;
+                let mean = self.act_bound[d] * raw[idx].tanh();
+                let a = mean + std * rng.normal();
+                let z = (a - mean) / std;
+                logp += -0.5 * z * z - self.log_std - 0.9189385332046727;
+                actions.push(a);
+            }
+            logps.push(logp);
+        }
+        (actions, logps, vals)
+    }
     pub fn zero_grad(&mut self) {
         self.actor.zero_grad();
         self.critic.zero_grad();
@@ -246,6 +270,21 @@ mod grad_tests {
         out.iter().map(|o| o * o).sum::<f32>() / 3.0
     }
 
+    #[test]
+    fn act_batch_values_match_single() {
+        let mut rng = Rng::new(5);
+        let net = ActorCritic::new(&mut rng, 2, 1, vec![2.0]);
+        let obs = vec![0.3, -0.7, 1.2, 0.1, -0.4, 0.9];
+        let mut r2 = Rng::new(9);
+        let (_a, logps, vals) = net.act_batch(&mut r2, &obs, 3);
+        assert_eq!(vals.len(), 3);
+        assert_eq!(logps.len(), 3);
+        for k in 0..3 {
+            let row = &obs[k * 2..(k + 1) * 2];
+            let (_m, v) = net.mean_value(row);
+            assert_eq!(vals[k].to_bits(), v.to_bits());
+        }
+    }
     #[test]
     fn backward_matches_finite_differences() {
         let mut rng = Rng::new(3);

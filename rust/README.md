@@ -39,7 +39,7 @@ Learning (reward scaled by 0.1, 200 steps per episode):
 - Seed 2, 200k steps: -70.7.
 - Random policy: about -140. Solved threshold is about -20.
 
-Tests: RNG determinism, Pendulum dynamics, GAE hand case, finite-difference gradient check, checkpoint round-trip and corrupt-file errors, VecEnv shapes, determinism, autoreset, and bench smoke. 13 tests pass (default features), 14 with mujoco.
+Tests: RNG determinism, Pendulum dynamics, GAE hand case, finite-difference gradient check, checkpoint round-trip and corrupt-file errors, VecEnv shapes, determinism, autoreset, parallel stepping, batched act, and run_vec smoke. 16 tests pass (default features), 17 with mujoco.
 
 ## Known limits
 
@@ -99,3 +99,14 @@ Measured env-only stepping (zero actions, this machine): Pendulum 62M env-steps/
 Reading: for Pendulum, env stepping is not the bottleneck. Policy forward and update dominate the single-env loop (171k steps/s with policy act vs 62M env-only). For Hopper, MuJoCo stepping dominates both paths. VecEnv stepping is sequential inside the batch today; it pays off once policy acts are batched at scale and envs run in parallel. PPO training still uses the single-env path. Regressions unchanged: Pendulum 20480 steps return -145.4, Hopper smoke train return 10.1.
 
 CLI bench: `./rust/target/release/ferroflow --env hopper --vec-bench 2000 --envs 8`
+## Phase 3: batched training over VecEnv
+
+`ppo::run_vec` collects rollouts over a VecEnv with batched policy acts (`ActorCritic::act_batch`: one batched forward per step). `rollout_steps` is steps per env per iteration; `total_steps` counts env steps across all envs. GAE runs per env over strided samples. The single-env `ppo::run` path is unchanged (Pendulum regression -145.4 verified). Env now requires `Send`. `VecEnv::step_batch_par` splits envs into chunks on scoped threads with sequentially drawn chunk seeds (deterministic for a given seed). Opt in with `--par`; default is sequential.
+
+Measured end-to-end training (32768 env steps, rollout 256 per env, default epochs and minibatch 64):
+
+- Pendulum: single-env 7062 steps/s vs vec 8 envs 7123 steps/s. Parity.
+- Hopper: single-env train 5120 steps/s vs vec sequential 4892 steps/s vs vec parallel 4892 steps/s.
+- Env-only: Hopper sequential 8 envs 18,777, parallel 8 envs 21,895, parallel 16 envs 29,627 env-steps/s. Pendulum parallel collapses to 40,581 env-steps/s (thread spawn per batch step dwarfs the trivial step).
+
+Conclusion: training time is update-bound (minibatch 64 forward and backward), not act-bound or env-bound. Batched acts alone do not speed training up. Next levers: larger update batches (512 and up, where batched matmul and GPU backends win per the spike) and a persistent thread pool for env stepping (spawn-per-step is the parallel overhead). CLI: `--vec-train --envs 8 --steps 32768 --rollout 256`, add `--par` for parallel env stepping, `--vec-bench-par` for the env-only parallel bench. Not published: crates.io still serves the Phase 2 checkpoint build of ferroflow 0.0.1.

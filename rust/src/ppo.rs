@@ -19,6 +19,7 @@ pub struct Config {
     pub vf_coef: f32,
     pub load_checkpoint: Option<String>,
     pub save_checkpoint: Option<String>,
+    pub parallel_steps: bool,
 }
 
 impl Default for Config {
@@ -36,6 +37,7 @@ impl Default for Config {
             vf_coef: 0.5,
             load_checkpoint: None,
             save_checkpoint: None,
+            parallel_steps: false,
         }
     }
 }
@@ -72,21 +74,30 @@ pub fn bench_single_env(env: &mut dyn Env, steps: usize, seed: u64) -> (f64, f64
     (steps as f64 / elapsed, elapsed / steps as f64 * 1000.0)
 }
 
-pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
-    let od = env.obs_dim();
-    let ad = env.act_dim();
-    let mut rng = Rng::new(cfg.seed);
-    let mut net = ActorCritic::new(&mut rng, od, ad, env.act_bound());
-    let mut adam_t = 1.0f32;
+fn maybe_load(cfg: &Config, net: &mut ActorCritic, od: usize, ad: usize) -> f32 {
     if let Some(p) = &cfg.load_checkpoint {
         let (loaded, t) = crate::checkpoint::load(std::path::Path::new(p)).expect("load checkpoint");
         assert_eq!(loaded.actor.layers[0].in_dim, od, "checkpoint obs dim mismatch");
         assert_eq!(loaded.actor.layers.last().unwrap().out_dim, ad, "checkpoint act dim mismatch");
         assert_eq!(loaded.critic.layers.last().unwrap().out_dim, 1, "checkpoint critic dim mismatch");
         assert_eq!(loaded.act_bound.len(), ad, "checkpoint act_bound mismatch");
-        net = loaded;
-        adam_t = t.max(1.0);
+        *net = loaded;
+        return t.max(1.0);
     }
+    1.0
+}
+
+fn maybe_save(cfg: &Config, net: &ActorCritic, adam_t: f32) {
+    if let Some(p) = &cfg.save_checkpoint {
+        crate::checkpoint::save(net, adam_t, std::path::Path::new(p)).expect("save checkpoint");
+    }
+}
+pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
+    let od = env.obs_dim();
+    let ad = env.act_dim();
+    let mut rng = Rng::new(cfg.seed);
+    let mut net = ActorCritic::new(&mut rng, od, ad, env.act_bound());
+    let mut adam_t = maybe_load(cfg, &mut net, od, ad);
     let mut obs = env.reset(&mut rng);
     let n = cfg.rollout_steps;
     let mut global = 0usize;
@@ -152,12 +163,113 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
             );
         }
     }
-    if let Some(p) = &cfg.save_checkpoint {
-        crate::checkpoint::save(&net, adam_t, std::path::Path::new(p)).expect("save checkpoint");
-    }
+    maybe_save(cfg, &net, adam_t);
     if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 }
 }
 
+// Batched PPO over a VecEnv. cfg.rollout_steps is steps per env per
+// iteration, so each iteration collects rollout_steps by num_envs samples.
+// cfg.total_steps counts env steps across all envs.
+pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv) -> f32 {
+    let od = venv.obs_dim();
+    let ad = venv.act_dim();
+    let n_envs = venv.num_envs();
+    let mut rng = Rng::new(cfg.seed);
+    let mut net = ActorCritic::new(&mut rng, od, ad, venv.act_bound());
+    let mut adam_t = maybe_load(cfg, &mut net, od, ad);
+    let mut obs = venv.reset_all(&mut rng);
+    let steps_per_env = cfg.rollout_steps;
+    let batch = steps_per_env * n_envs;
+    let total_iters = cfg.total_steps / batch;
+    let mut global = 0usize;
+    let mut recent: Vec<f32> = Vec::new();
+    let mut ep_ret = vec![0.0f32; n_envs];
+    let start = Instant::now();
+    for iter in 0..total_iters {
+        let mut s_obs = vec![0.0f32; batch * od];
+        let mut s_act = vec![0.0f32; batch * ad];
+        let mut s_logp = vec![0.0f32; batch];
+        let mut s_rew = vec![0.0f32; batch];
+        let mut s_done = vec![0.0f32; batch];
+        let mut s_val = vec![0.0f32; batch];
+        for step in 0..steps_per_env {
+            let base = step * n_envs;
+            s_obs[base * od..(base + n_envs) * od].copy_from_slice(&obs);
+            let (actions, logps, vals) = net.act_batch(&mut rng, &obs, n_envs);
+            s_act[base * ad..(base + n_envs) * ad].copy_from_slice(&actions);
+            s_logp[base..base + n_envs].copy_from_slice(&logps);
+            s_val[base..base + n_envs].copy_from_slice(&vals);
+            let (next, rews, dones) = if cfg.parallel_steps {
+                venv.step_batch_par(&actions, &mut rng)
+            } else {
+                venv.step_batch(&actions, &mut rng)
+            };
+            for e in 0..n_envs {
+                s_rew[base + e] = rews[e];
+                s_done[base + e] = dones[e];
+                ep_ret[e] += rews[e];
+                if dones[e] == 1.0 {
+                    recent.push(ep_ret[e]);
+                    if recent.len() > 20 {
+                        recent.remove(0);
+                    }
+                    ep_ret[e] = 0.0;
+                }
+            }
+            global += n_envs;
+            obs = next;
+        }
+        let last_values = net.critic.forward(&obs, n_envs).0;
+        let mut adv = vec![0.0f32; batch];
+        let mut ret = vec![0.0f32; batch];
+        for e in 0..n_envs {
+            let mut r_e = vec![0.0f32; steps_per_env];
+            let mut v_e = vec![0.0f32; steps_per_env];
+            let mut d_e = vec![0.0f32; steps_per_env];
+            for s in 0..steps_per_env {
+                let idx = s * n_envs + e;
+                r_e[s] = s_rew[idx];
+                v_e[s] = s_val[idx];
+                d_e[s] = s_done[idx];
+            }
+            let (a_e, ret_e) = gae(&r_e, &v_e, &d_e, last_values[e], cfg.gamma, cfg.gae_lambda);
+            for s in 0..steps_per_env {
+                let idx = s * n_envs + e;
+                adv[idx] = a_e[s];
+                ret[idx] = ret_e[s];
+            }
+        }
+        let lr_now = cfg.lr * (1.0 - iter as f32 / total_iters as f32);
+        let mut order: Vec<usize> = (0..batch).collect();
+        for _epoch in 0..cfg.epochs {
+            shuffle(&mut order, &mut rng);
+            let mut start_idx = 0usize;
+            while start_idx != batch {
+                let end = (start_idx + cfg.minibatch).min(batch);
+                let mb = &order[start_idx..end];
+                update_minibatch(&mut net, mb, od, ad, &s_obs, &s_act, &s_logp, &s_val, &adv, &ret, lr_now, cfg, adam_t);
+                adam_t += 1.0;
+                start_idx = end;
+            }
+        }
+        if iter % 10 == 9 || iter + 1 == total_iters {
+            let mean_ret = if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 };
+            let v_mse: f32 = s_val.iter().zip(ret.iter()).map(|(v, r)| (v - r) * (v - r)).sum::<f32>() / batch as f32;
+            println!(
+                "iter {}/{} steps {} ep_return {:.1} v_mse {:.1} log_std {:.2} elapsed {:.1}s",
+                iter + 1,
+                total_iters,
+                global,
+                mean_ret,
+                v_mse,
+                net.log_std,
+                start.elapsed().as_secs_f64()
+            );
+        }
+    }
+    maybe_save(cfg, &net, adam_t);
+    if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 }
+}
 fn shuffle(v: &mut [usize], rng: &mut Rng) {
     let mut i = v.len() - 1;
     while i > 0 {
@@ -253,6 +365,20 @@ fn update_minibatch(
 mod tests {
     use super::*;
 
+    #[test]
+    fn run_vec_smoke_pendulum() {
+        use crate::env::Pendulum;
+        use crate::vec_env::VecEnv;
+        let envs: Vec<Box<dyn Env>> = (0..4).map(|_| Box::new(Pendulum::new(200)) as Box<dyn Env>).collect();
+        let mut venv = VecEnv::new(envs);
+        let mut cfg = Config::default();
+        cfg.total_steps = 4096;
+        cfg.rollout_steps = 64;
+        cfg.epochs = 2;
+        cfg.minibatch = 32;
+        let ret = run_vec(&cfg, &mut venv);
+        assert!(ret.is_finite());
+    }
     #[test]
     fn gae_hand_case() {
         let r = vec![1.0, 1.0, 1.0];

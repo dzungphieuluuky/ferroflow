@@ -68,6 +68,56 @@ impl VecEnv {
         }
         (next_obs, rewards, dones)
     }
+    // Parallel batched step: envs split into chunks, one scoped thread per chunk.
+    // Chunk RNG seeds are drawn sequentially from rng before spawning, so results
+    // are deterministic for a given rng state.
+    pub fn step_batch_par(&mut self, actions: &[f32], rng: &mut Rng) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let n = self.num_envs();
+        let od = self.obs_dim();
+        let ad = self.act_dim();
+        assert_eq!(actions.len(), n * ad, "VecEnv action batch size mismatch");
+        let threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1).min(n);
+        let chunk = n.div_ceil(threads);
+        let n_chunks = n.div_ceil(chunk);
+        let mut seeds = Vec::with_capacity(n_chunks);
+        for _ in 0..n_chunks {
+            seeds.push(rng.next_u64());
+        }
+        let results: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for (ci, (ech, ach)) in self.envs.chunks_mut(chunk).zip(actions.chunks(chunk * ad)).enumerate() {
+                let seed = seeds[ci];
+                handles.push(s.spawn(move || {
+                    let mut crng = Rng::new(seed);
+                    let m = ech.len();
+                    let mut next_obs = vec![0.0f32; m * od];
+                    let mut rewards = vec![0.0f32; m];
+                    let mut dones = vec![0.0f32; m];
+                    for (i, e) in ech.iter_mut().enumerate() {
+                        let a = &ach[i * ad..(i + 1) * ad];
+                        let (mut o, r, d) = e.step(a);
+                        rewards[i] = r;
+                        dones[i] = if d { 1.0 } else { 0.0 };
+                        if d {
+                            o = e.reset(&mut crng);
+                        }
+                        next_obs[i * od..(i + 1) * od].copy_from_slice(&o);
+                    }
+                    (next_obs, rewards, dones)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().expect("vec env worker panicked")).collect()
+        });
+        let mut next_obs = Vec::with_capacity(n * od);
+        let mut rewards = Vec::with_capacity(n);
+        let mut dones = Vec::with_capacity(n);
+        for (o, r, d) in results.into_iter() {
+            next_obs.extend_from_slice(&o);
+            rewards.extend_from_slice(&r);
+            dones.extend_from_slice(&d);
+        }
+        (next_obs, rewards, dones)
+    }
 }
 
 pub fn bench_batch(envs: Vec<Box<dyn Env>>, batch_steps: usize, seed: u64) -> (f64, f64) {
@@ -79,6 +129,23 @@ pub fn bench_batch(envs: Vec<Box<dyn Env>>, batch_steps: usize, seed: u64) -> (f
     let mut sink = 0.0f32;
     for _ in 0..batch_steps {
         let (next, _, _) = ve.step_batch(&zero, &mut rng);
+        _obs = next;
+        sink += _obs[0];
+    }
+    let _ = std::hint::black_box(sink);
+    let elapsed = t0.elapsed().as_secs_f64();
+    let env_steps = (batch_steps * ve.num_envs()) as f64;
+    (env_steps / elapsed, elapsed / batch_steps as f64 * 1000.0)
+}
+pub fn bench_batch_par(envs: Vec<Box<dyn Env>>, batch_steps: usize, seed: u64) -> (f64, f64) {
+    let mut ve = VecEnv::new(envs);
+    let mut rng = Rng::new(seed);
+    let mut _obs = ve.reset_all(&mut rng);
+    let zero = vec![0.0f32; ve.num_envs() * ve.act_dim()];
+    let t0 = Instant::now();
+    let mut sink = 0.0f32;
+    for _ in 0..batch_steps {
+        let (next, _, _) = ve.step_batch_par(&zero, &mut rng);
         _obs = next;
         sink += _obs[0];
     }
@@ -146,6 +213,23 @@ mod tests {
         assert_eq!(dones2, vec![0.0f32, 0.0]);
     }
 
+    #[test]
+    fn step_batch_par_shapes_and_deterministic() {
+        let mut a = VecEnv::new(pendulums(4, 200));
+        let mut b = VecEnv::new(pendulums(4, 200));
+        let mut ra = Rng::new(21);
+        let mut rb = Rng::new(21);
+        assert_eq!(a.reset_all(&mut ra), b.reset_all(&mut rb));
+        let actions = vec![0.1f32, -0.2, 0.3, -0.4];
+        let (oa, wa, da) = a.step_batch_par(&actions, &mut ra);
+        let (ob, wb, db) = b.step_batch_par(&actions, &mut rb);
+        assert_eq!(oa.len(), 8);
+        assert_eq!(wa.len(), 4);
+        assert_eq!(da.len(), 4);
+        assert_eq!(oa, ob);
+        assert_eq!(wa, wb);
+        assert_eq!(da, db);
+    }
     #[test]
     fn bench_batch_runs() {
         let (sps, ms) = bench_batch(pendulums(4, 200), 20, 5);

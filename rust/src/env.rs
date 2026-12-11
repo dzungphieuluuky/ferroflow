@@ -78,7 +78,7 @@ impl Pendulum {
     }
 }
 
-pub trait Env {
+pub trait Env: Send {
     fn obs_dim(&self) -> usize;
     fn act_dim(&self) -> usize;
     fn act_bound(&self) -> Vec<f32>;
