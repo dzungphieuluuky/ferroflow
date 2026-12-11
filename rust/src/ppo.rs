@@ -1,7 +1,7 @@
-// PPO for continuous control. Single-env rollout, GAE, clipped surrogate, clipped value loss.
+// PPO for continuous control over any Env. Single-env rollout, GAE, clipped surrogate, clipped value loss.
 // Loss gradient convention: per-sample derivatives already include the 1/batch mean factor.
 
-use crate::env::{Pendulum, Rng};
+use crate::env::{Env, Rng};
 use crate::mlp::ActorCritic;
 use std::time::Instant;
 
@@ -51,15 +51,14 @@ pub fn gae(rewards: &[f32], values: &[f32], dones: &[f32], last_value: f32, gamm
     (adv, ret)
 }
 
-pub fn bench_single_env(steps: usize, seed: u64) -> (f64, f64) {
+pub fn bench_single_env(env: &mut dyn Env, steps: usize, seed: u64) -> (f64, f64) {
     let mut rng = Rng::new(seed);
-    let net = ActorCritic::new(&mut rng);
-    let mut env = Pendulum::new(200);
+    let net = ActorCritic::new(&mut rng, env.obs_dim(), env.act_dim(), env.act_bound());
     let mut obs = env.reset(&mut rng);
     let t0 = Instant::now();
     for _ in 0..steps {
-        let (a, _, _, _) = net.act(&mut rng, obs);
-        let (next, _, done) = env.step(a);
+        let (a, _, _, _) = net.act(&mut rng, &obs);
+        let (next, _, done) = env.step(&a);
         obs = next;
         if done {
             obs = env.reset(&mut rng);
@@ -69,10 +68,11 @@ pub fn bench_single_env(steps: usize, seed: u64) -> (f64, f64) {
     (steps as f64 / elapsed, elapsed / steps as f64 * 1000.0)
 }
 
-pub fn run(cfg: &Config) -> f32 {
+pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
+    let od = env.obs_dim();
+    let ad = env.act_dim();
     let mut rng = Rng::new(cfg.seed);
-    let mut net = ActorCritic::new(&mut rng);
-    let mut env = Pendulum::new(200);
+    let mut net = ActorCritic::new(&mut rng, od, ad, env.act_bound());
     let mut obs = env.reset(&mut rng);
     let n = cfg.rollout_steps;
     let mut global = 0usize;
@@ -82,21 +82,20 @@ pub fn run(cfg: &Config) -> f32 {
     let mut ep_ret = 0.0f32;
     let start = Instant::now();
     for iter in 0..total_iters {
-        let mut s_obs = vec![0.0f32; n * 2];
-        let mut s_act = vec![0.0f32; n];
+        let mut s_obs = vec![0.0f32; n * od];
+        let mut s_act = vec![0.0f32; n * ad];
         let mut s_logp = vec![0.0f32; n];
         let mut s_rew = vec![0.0f32; n];
         let mut s_done = vec![0.0f32; n];
         let mut s_val = vec![0.0f32; n];
         for step in 0..n {
             global += 1;
-            s_obs[step * 2] = obs[0];
-            s_obs[step * 2 + 1] = obs[1];
-            let (a, logp, _, value) = net.act(&mut rng, obs);
-            s_act[step] = a;
+            s_obs[step * od..(step + 1) * od].copy_from_slice(&obs);
+            let (a, logp, _, value) = net.act(&mut rng, &obs);
+            s_act[step * ad..(step + 1) * ad].copy_from_slice(&a);
             s_logp[step] = logp;
             s_val[step] = value;
-            let (next, rew, done) = env.step(a);
+            let (next, rew, done) = env.step(&a);
             s_rew[step] = rew;
             s_done[step] = if done { 1.0 } else { 0.0 };
             ep_ret += rew;
@@ -110,18 +109,17 @@ pub fn run(cfg: &Config) -> f32 {
                 obs = env.reset(&mut rng);
             }
         }
-        let last_value = net.mean_value(obs).1;
+        let last_value = net.mean_value(&obs).1;
         let (adv, ret) = gae(&s_rew, &s_val, &s_done, last_value, cfg.gamma, cfg.gae_lambda);
         let lr_now = cfg.lr * (1.0 - iter as f32 / total_iters as f32);
-        let idx: Vec<usize> = (0..n).collect();
-        let mut order = idx;
+        let mut order: Vec<usize> = (0..n).collect();
         for _epoch in 0..cfg.epochs {
             shuffle(&mut order, &mut rng);
             let mut start_idx = 0usize;
             while start_idx != n {
                 let end = (start_idx + cfg.minibatch).min(n);
                 let mb = &order[start_idx..end];
-                update_minibatch(&mut net, mb, &s_obs, &s_act, &s_logp, &s_val, &adv, &ret, lr_now, cfg, adam_t);
+                update_minibatch(&mut net, mb, od, ad, &s_obs, &s_act, &s_logp, &s_val, &adv, &ret, lr_now, cfg, adam_t);
                 adam_t += 1.0;
                 start_idx = end;
             }
@@ -157,6 +155,8 @@ fn shuffle(v: &mut [usize], rng: &mut Rng) {
 fn update_minibatch(
     net: &mut ActorCritic,
     mb: &[usize],
+    od: usize,
+    ad: usize,
     s_obs: &[f32],
     s_act: &[f32],
     s_logp: &[f32],
@@ -168,13 +168,12 @@ fn update_minibatch(
     adam_t: f32,
 ) {
     let b = mb.len();
-    let mut obs_b = vec![0.0f32; b * 2];
-    let mut act_b = vec![0.0f32; b];
+    let mut obs_b = vec![0.0f32; b * od];
+    let mut act_b = vec![0.0f32; b * ad];
     let mut adv_b = vec![0.0f32; b];
     for (k, i) in mb.iter().enumerate() {
-        obs_b[k * 2] = s_obs[i * 2];
-        obs_b[k * 2 + 1] = s_obs[i * 2 + 1];
-        act_b[k] = s_act[*i];
+        obs_b[k * od..(k + 1) * od].copy_from_slice(&s_obs[i * od..(i + 1) * od]);
+        act_b[k * ad..(k + 1) * ad].copy_from_slice(&s_act[i * ad..(i + 1) * ad]);
         adv_b[k] = adv_all[*i];
     }
     let mean_a: f32 = adv_b.iter().sum::<f32>() / b as f32;
@@ -187,22 +186,32 @@ fn update_minibatch(
     let std = net.std_dev();
     let log_std = net.log_std;
     let (raw, acts) = net.actor.forward(&obs_b, b);
-    let mut grad_raw = vec![0.0f32; b];
+    let mut grad_raw = vec![0.0f32; b * ad];
     let mut grad_log_std = 0.0f32;
     for k in 0..b {
         let i = mb[k];
-        let mean = 2.0 * raw[k].tanh();
-        let z = (act_b[k] - mean) / std;
-        let new_logp = -0.5 * z * z - log_std - 0.9189385332046727;
+        let mut new_logp = 0.0f32;
+        let mut means = vec![0.0f32; ad];
+        for d in 0..ad {
+            let idx = k * ad + d;
+            let mean = net.act_bound[d] * raw[idx].tanh();
+            means[d] = mean;
+            let z = (act_b[idx] - mean) / std;
+            new_logp += -0.5 * z * z - log_std - 0.9189385332046727;
+        }
         let ratio = (new_logp - s_logp[i]).exp();
         let unclipped = ratio * adv_b[k];
         let clipped = ratio.clamp(1.0 - cfg.clip, 1.0 + cfg.clip) * adv_b[k];
         let active = if unclipped > clipped { 0.0 } else { 1.0 };
         let dlogp = -active * adv_b[k] * ratio / b as f32;
-        let dmean = dlogp * (act_b[k] - mean) / (std * std);
-        grad_log_std += dlogp * (z * z - 1.0);
-        let t = raw[k].tanh();
-        grad_raw[k] = dmean * 2.0 * (1.0 - t * t);
+        for d in 0..ad {
+            let idx = k * ad + d;
+            let z = (act_b[idx] - means[d]) / std;
+            grad_log_std += dlogp * (z * z - 1.0);
+            let dmean = dlogp * (act_b[idx] - means[d]) / (std * std);
+            let t = raw[idx].tanh();
+            grad_raw[idx] = dmean * net.act_bound[d] * (1.0 - t * t);
+        }
     }
     net.add_log_std_grad(grad_log_std);
     let _ = net.actor.backward(&acts, b, &grad_raw, false);

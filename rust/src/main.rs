@@ -1,4 +1,4 @@
-use ferroflow::env::{Pendulum, Rng};
+use ferroflow::env::{Env, Pendulum, Rng};
 use ferroflow::mlp::ActorCritic;
 use ferroflow::ppo::{self, Config};
 
@@ -14,6 +14,24 @@ fn arg_value(name: &str) -> Option<String> {
         i += 1;
     }
     None
+}
+
+fn boxed_env(name: &str) -> Box<dyn Env> {
+    match name {
+        "hopper" => {
+            #[cfg(feature = "mujoco")]
+            {
+                let xml = arg_value("--xml")
+                    .unwrap_or_else(|| format!("{}/assets/hopper.xml", env!("CARGO_MANIFEST_DIR")));
+                Box::new(ferroflow::hopper::Hopper::new(&xml).expect("load hopper xml"))
+            }
+            #[cfg(not(feature = "mujoco"))]
+            {
+                panic!("hopper env needs build with --features mujoco")
+            }
+        }
+        _ => Box::new(Pendulum::new(200)),
+    }
 }
 
 fn main() {
@@ -36,25 +54,27 @@ fn main() {
     if let Some(s) = arg_value("--epochs") {
         cfg.epochs = s.parse().unwrap_or(cfg.epochs);
     }
+    let env_name = arg_value("--env").unwrap_or_else(|| "pendulum".to_string());
     if arg_value("--probe").is_some() {
         let mut rng = Rng::new(cfg.seed);
-        let net = ActorCritic::new(&mut rng);
+        let net = ActorCritic::new(&mut rng, 2, 1, vec![2.0]);
         let mut env = Pendulum::new(200);
         let mut obs = env.reset(&mut rng);
         for i in 0..12 {
-            let (a, _lp, mean, val) = net.act(&mut rng, obs);
-            println!("step{} obs={:?} mean={:.3} act={:.3} val={:.3} raw_theta={:.3} raw_omega={:.3}", i, obs, mean, a, val, env.theta, env.omega);
-            let (next, _r, _d) = env.step(a);
+            let (a, _lp, mean, val) = net.act(&mut rng, &obs);
+            println!("step{} obs={:?} mean={:.3} act={:.3} val={:.3} raw_theta={:.3} raw_omega={:.3}", i, obs, mean[0], a[0], val, env.theta, env.omega);
+            let (next, _r, _d) = env.step(a[0]);
             obs = next;
         }
         return;
     }
+    let mut env = boxed_env(&env_name);
     if let Some(s) = arg_value("--bench") {
         let steps: usize = s.parse().unwrap_or(10_000);
-        let (sps, ms) = ppo::bench_single_env(steps, cfg.seed);
+        let (sps, ms) = ppo::bench_single_env(&mut *env, steps, cfg.seed);
         println!("single-env loop: {:.0} steps/s {:.4} ms/step ({} steps)", sps, ms, steps);
         return;
     }
-    let final_ret = ppo::run(&cfg);
+    let final_ret = ppo::run(&cfg, &mut *env);
     println!("final avg episodic return: {:.1}", final_ret);
 }

@@ -78,6 +78,24 @@ impl Pendulum {
     }
 }
 
+pub trait Env {
+    fn obs_dim(&self) -> usize;
+    fn act_dim(&self) -> usize;
+    fn act_bound(&self) -> Vec<f32>;
+    fn reset(&mut self, rng: &mut Rng) -> Vec<f32>;
+    fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool);
+}
+
+impl Env for Pendulum {
+    fn obs_dim(&self) -> usize { 2 }
+    fn act_dim(&self) -> usize { 1 }
+    fn act_bound(&self) -> Vec<f32> { vec![MAX_TORQUE] }
+    fn reset(&mut self, rng: &mut Rng) -> Vec<f32> { self.reset(rng).to_vec() }
+    fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool) {
+        let (obs, reward, done) = Pendulum::step(self, action[0]);
+        (obs.to_vec(), reward, done)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -43,4 +43,21 @@ Tests: RNG determinism, Pendulum dynamics, GAE hand case, finite-difference grad
 
 - PPO learns but does not solve Pendulum in 1M steps on seed 1. Seed variance is high.
 - CPU only. GPU backends are Phase 2 work.
-- No MuJoCo env yet. No checkpoint save or load yet.
+- No checkpoint save or load yet.
+
+## Phase 2: Hopper via mujoco-rs (feature `mujoco`)
+
+Build and run (MuJoCo library downloads on first build):
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+export MUJOCO_DOWNLOAD_DIR="$PWD/.mujoco-dl"
+export LD_LIBRARY_PATH="$PWD/.mujoco-dl/mujoco-3.17.0/lib"
+cargo test --release --features mujoco --manifest-path rust/Cargo.toml
+cargo build --release --features mujoco --manifest-path rust/Cargo.toml
+./rust/target/release/ferroflow --env hopper --bench 5000
+./rust/target/release/ferroflow --env hopper --steps 204800 --seed 1
+```
+
+Measured: Hopper single-env loop 21,821 steps/s. Hopper smoke train runs end to end.
+Default build (no features) needs no MuJoCo and no download directory.

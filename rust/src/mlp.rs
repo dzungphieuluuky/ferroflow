@@ -172,35 +172,42 @@ pub struct ActorCritic {
     pub actor: Net,
     pub critic: Net,
     pub log_std: f32,
+    pub act_bound: Vec<f32>,
     grad_log_std: f32,
     m_log_std: f32,
     v_log_std: f32,
 }
 
 impl ActorCritic {
-    pub fn new(rng: &mut Rng) -> Self {
+    pub fn new(rng: &mut Rng, obs_dim: usize, act_dim: usize, act_bound: Vec<f32>) -> Self {
         ActorCritic {
-            actor: Net::new_with_last_scale(rng, &[2, 64, 64, 1], 0.01),
-            critic: Net::new(rng, &[2, 64, 64, 1]),
+            actor: Net::new_with_last_scale(rng, &[obs_dim, 64, 64, act_dim], 0.01),
+            critic: Net::new(rng, &[obs_dim, 64, 64, 1]),
             log_std: -0.5,
+            act_bound,
             grad_log_std: 0.0,
             m_log_std: 0.0,
             v_log_std: 0.0,
         }
     }
     pub fn std_dev(&self) -> f32 { self.log_std.exp() }
-    pub fn mean_value(&self, obs: [f32; 2]) -> (f32, f32) {
-        let (raw, _) = self.actor.forward(&obs, 1);
-        let mean = 2.0 * raw[0].tanh();
-        let (val, _) = self.critic.forward(&obs, 1);
+    pub fn mean_value(&self, obs: &[f32]) -> (Vec<f32>, f32) {
+        let (raw, _) = self.actor.forward(obs, 1);
+        let mean: Vec<f32> = raw.iter().zip(self.act_bound.iter()).map(|(r, b)| b * r.tanh()).collect();
+        let (val, _) = self.critic.forward(obs, 1);
         (mean, val[0])
     }
-    pub fn act(&self, rng: &mut Rng, obs: [f32; 2]) -> (f32, f32, f32, f32) {
+    pub fn act(&self, rng: &mut Rng, obs: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32) {
         let (mean, value) = self.mean_value(obs);
         let std = self.std_dev();
-        let action = mean + std * rng.normal();
-        let z = (action - mean) / std;
-        let logp = -0.5 * z * z - self.log_std - 0.9189385332046727;
+        let mut action = Vec::with_capacity(mean.len());
+        let mut logp = 0.0f32;
+        for m in mean.iter() {
+            let a = m + std * rng.normal();
+            let z = (a - m) / std;
+            logp += -0.5 * z * z - self.log_std - 0.9189385332046727;
+            action.push(a);
+        }
         (action, logp, mean, value)
     }
     pub fn zero_grad(&mut self) {

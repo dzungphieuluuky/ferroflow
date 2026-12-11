@@ -5,6 +5,8 @@
 //! and a PPO trainer (see the `ppo` module). GPU backends arrive in later phases.
 
 pub mod env;
+#[cfg(feature = "mujoco")]
+pub mod hopper;
 pub mod mlp;
 pub mod ppo;
 

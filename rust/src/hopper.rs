@@ -1,0 +1,96 @@
+// Hopper environment via mujoco-rs. Enable with cargo feature `mujoco`.
+// Observation (11): qpos[1..] concatenated with qvel, clipped to [-10, 10]. Gymnasium convention.
+// Reward: forward velocity + healthy bonus - 0.001 * sum(action^2). Frame skip 4.
+
+use crate::env::{Env, Rng};
+use mujoco_rs::prelude::*;
+
+pub struct Hopper {
+    data: MjData<Box<MjModel>>,
+    t: u32,
+    max_steps: u32,
+    frame_skip: usize,
+}
+
+impl Hopper {
+    pub fn new(xml_path: &str) -> Result<Self, String> {
+        let model = Box::new(
+            MjModel::from_xml(xml_path).map_err(|e| format!("load {}: {}", xml_path, e))?,
+        );
+        Ok(Hopper { data: MjData::new(model), t: 0, max_steps: 1000, frame_skip: 4 })
+    }
+
+    fn observe(&self) -> Vec<f32> {
+        let mut obs = Vec::with_capacity(11);
+        for v in self.data.qpos()[1..].iter().chain(self.data.qvel().iter()) {
+            obs.push((*v as f32).clamp(-10.0, 10.0));
+        }
+        obs
+    }
+
+    fn healthy(&self) -> bool {
+        let z = self.data.qpos()[1];
+        let angle = self.data.qpos()[2].abs();
+        z > 0.7 && 0.2 > angle
+    }
+}
+
+impl Env for Hopper {
+    fn obs_dim(&self) -> usize { 11 }
+    fn act_dim(&self) -> usize { 3 }
+    fn act_bound(&self) -> Vec<f32> { vec![1.0, 1.0, 1.0] }
+
+    fn reset(&mut self, rng: &mut Rng) -> Vec<f32> {
+        self.data.reset();
+        let nq = self.data.qpos().len();
+        let nv = self.data.qvel().len();
+        let q0: Vec<f64> = self.data.qpos().to_vec();
+        let v0: Vec<f64> = self.data.qvel().to_vec();
+        for i in 0..nq {
+            self.data.qpos_mut()[i] = q0[i] + rng.uniform(-0.005, 0.005) as f64;
+        }
+        for i in 0..nv {
+            self.data.qvel_mut()[i] = v0[i] + rng.uniform(-0.005, 0.005) as f64;
+        }
+        self.t = 0;
+        self.observe()
+    }
+
+    fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool) {
+        let x_before = self.data.qpos()[0];
+        let ctrl: Vec<f64> = action.iter().map(|a| a.clamp(-1.0, 1.0) as f64).collect();
+        self.data.ctrl_mut().copy_from_slice(&ctrl);
+        for _ in 0..self.frame_skip {
+            self.data.step();
+        }
+        let x_after = self.data.qpos()[0];
+        let dt = self.data.model().opt().timestep * self.frame_skip as f64;
+        let fwd = (x_after - x_before) / dt;
+        let ctrl_cost: f64 = ctrl.iter().map(|u| u * u).sum::<f64>() * 0.001;
+        let healthy = self.healthy();
+        let reward = (fwd + if healthy { 1.0 } else { 0.0 } - ctrl_cost) as f32;
+        self.t += 1;
+        let done = !healthy || self.t >= self.max_steps;
+        (self.observe(), reward, done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hopper_reset_and_step_shapes() {
+        let mut rng = Rng::new(1);
+        let xml = format!("{}/assets/hopper.xml", env!("CARGO_MANIFEST_DIR"));
+        let mut env = Hopper::new(&xml).expect("load hopper");
+        let obs = env.reset(&mut rng);
+        assert!(obs.len() == 11);
+        for v in obs.iter() {
+            assert!(v.is_finite());
+        }
+        let (next, reward, _) = env.step(&[0.0, 0.0, 0.0]);
+        assert!(next.len() == 11);
+        assert!(reward.is_finite());
+    }
+}
