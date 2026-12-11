@@ -1,0 +1,17 @@
+{
+ "id": "springlaugh/generative-rl-phase0-bench",
+ "title": "Generative-RL Phase 0 Benchmark",
+ "code_file": "phase0_benchmark.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": "true",
+ "enable_gpu": "true",
+ "enable_internet": "false",
+ "machine_shape": "NvidiaRtxPro6000",
+ "competition_sources": [
+  "generalist-gaming-agent"
+ ],
+ "dataset_sources": [],
+ "kernel_sources": [],
+ "model_sources": []
+}
