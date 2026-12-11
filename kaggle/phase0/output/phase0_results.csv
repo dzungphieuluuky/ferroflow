@@ -1,0 +1,20 @@
+bench,ms_per_call,calls_per_s,note
+torch fwd bs=1,0.0332,30156.3,
+torch fwd bs=16,0.0325,30811.8,
+torch fwd bs=256,0.0425,23527.3,
+torch fwd bs=4096,0.0494,20236.2,
+torch.compile fwd bs=1,0.045,22234.4,
+torch.compile fwd bs=16,0.0479,20870.0,
+torch.compile fwd bs=256,0.0523,19126.4,
+torch.compile fwd bs=4096,0.0534,18726.4,
+torch update fwd+bwd+adam bs=2048,0.434,2304.4,
+torch 1-env loop sync-per-step (per step),0.1401,7137.6,
+torch 1-env loop no-sync (per step),0.1045,9570.6,
+"torch batched env n=256 (per step, all envs)",0.1146,8728.5,divide ms by n for per-env cost
+"torch batched env n=1024 (per step, all envs)",0.1164,8591.8,divide ms by n for per-env cost
+jax fwd bs=1,0.0381,26269.4,
+jax fwd bs=16,0.0385,25961.4,
+jax fwd bs=256,0.0517,19340.5,
+jax fwd bs=4096,0.062,16123.0,
+jax 1-env python loop sync-per-step (per step),0.1383,7232.4,
+jax 1-env lax.scan 2000 steps (per step),0.0451,22192.5,

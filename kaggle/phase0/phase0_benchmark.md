@@ -63,7 +63,10 @@ def add(name, ms, extra=""):
 
 ```{code-cell}
 # Attached offline competition data (generalist-gaming-agent). Listing only.
-root = "/kaggle/input/generalist-gaming-agent"
+cands = ["/kaggle/input/generalist-gaming-agent", "/kaggle/input/competitions/generalist-gaming-agent"]
+if os.path.isdir("/kaggle/input"):
+    print("input entries:", sorted(os.listdir("/kaggle/input"))[:30])
+root = next((c for c in cands if os.path.isdir(c)), cands[0])
 if os.path.isdir(root):
     tops = sorted(os.listdir(root))
     total = 0
