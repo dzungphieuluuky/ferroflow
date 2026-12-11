@@ -1,11 +1,16 @@
+# Generative-RL
+
+Private fork of LeanRL by dzungphieuluuky. LeanRL is MIT licensed. See LICENSE.
+
+New in this repo:
+
+- `leanrl/fpo_continuous_action.py` - FPO and FPO++ for continuous control. One file.
+- `docs/literature-review/` - literature review on RL for robotics and discovery.
+- `requirements-leanrl.txt` - CPU test environment from uv.
+
+Original LeanRL README follows below. Upstream: https://github.com/meta-pytorch/LeanRL
+
 [![LeanRL](https://img.shields.io/badge/Discord-LeanRL-blue)](https://discord.com/channels/1171857748607115354/1289142756614213697)
-
-# LeanRL - Turbo-implementations of CleanRL scripts 
-
-LeanRL is a lightweight library consisting of single-file, pytorch-based implementations of popular Reinforcement
-Learning (RL) algorithms.
-The primary goal of this library is to inform the RL PyTorch user base of optimization tricks to cut training time by
-half or more.
 
 More precisely, LeanRL is a fork of CleanRL, where hand-picked scripts have been re-written using PyTorch 2 features,
 mainly [`torch.compile`](https://pytorch.org/tutorials/intermediate/torch_compile_tutorial.html) and
