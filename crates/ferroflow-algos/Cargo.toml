@@ -5,7 +5,7 @@ edition = "2021"
 description = "Algorithms for FerroFlow: PPO, SAC, FPO, FPO++. Under active development."
 license = "MIT"
 repository = "https://github.com/dzungphieuluuky/ferroflow"
-keywords = ["reinforcement-learning", "ppo", "robotics"]
+keywords = ["reinforcement", "ppo", "robotics"]
 categories = ["algorithms", "science::robotics"]
 
 [dependencies]

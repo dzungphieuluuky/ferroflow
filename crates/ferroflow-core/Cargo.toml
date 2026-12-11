@@ -5,7 +5,7 @@ edition = "2021"
 description = "Core traits for FerroFlow: environments, agents, devices. Under active development."
 license = "MIT"
 repository = "https://github.com/dzungphieuluuky/ferroflow"
-keywords = ["reinforcement-learning", "robotics"]
+keywords = ["reinforcement", "robotics"]
 categories = ["algorithms", "science::robotics"]
 
 [dependencies]

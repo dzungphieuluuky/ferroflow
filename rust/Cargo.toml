@@ -5,7 +5,7 @@ edition = "2021"
 description = "High-performance training and inference for reinforcement learning agents in Rust. Under active development."
 license = "MIT"
 repository = "https://github.com/dzungphieuluuky/ferroflow"
-keywords = ["reinforcement-learning", "ppo", "robotics", "gpu"]
+keywords = ["reinforcement", "ppo", "robotics", "gpu"]
 categories = ["algorithms", "science::robotics"]
 
 [lib]
