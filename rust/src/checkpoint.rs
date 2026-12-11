@@ -1,0 +1,239 @@
+//! Checkpoint save/load for ActorCritic. Binary format v1, little-endian, std-only.
+//! Saves weights, Adam moments, log_std with its moments, act_bound, and adam_t.
+//! Env state and RNG state are not saved. Resume starts a fresh episode
+//! with the loaded policy and optimizer state.
+
+use crate::mlp::{ActorCritic, Lin, Net};
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
+
+const MAGIC: &[u8] = b"FFCK";
+const VERSION: u8 = 1;
+const MAX_DIM: u32 = 100_000;
+const MAX_LAYERS: u32 = 64;
+
+fn invalid(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
+}
+
+struct Cur<'a> {
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl Cur<'_> {
+    fn take(&mut self, n: usize) -> io::Result<&[u8]> {
+        let end = self.pos.checked_add(n).ok_or_else(|| invalid("offset overflow"))?;
+        if end > self.b.len() {
+            return Err(invalid("unexpected end of checkpoint"));
+        }
+        let s = &self.b[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        let r = self.take(4)?;
+        Ok(u32::from_le_bytes([r[0], r[1], r[2], r[3]]))
+    }
+    fn f32(&mut self) -> io::Result<f32> {
+        let r = self.take(4)?;
+        Ok(f32::from_le_bytes([r[0], r[1], r[2], r[3]]))
+    }
+    fn vec_f32(&mut self, count: usize) -> io::Result<Vec<f32>> {
+        let nbytes = count.checked_mul(4).ok_or_else(|| invalid("vec size overflow"))?;
+        let raw = self.take(nbytes)?;
+        let mut out = Vec::with_capacity(count);
+        for c in raw.chunks_exact(4) {
+            out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        }
+        Ok(out)
+    }
+}
+fn w_u32(w: &mut dyn Write, v: u32) -> io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn w_f32(w: &mut dyn Write, v: f32) -> io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn w_vec(w: &mut dyn Write, v: &[f32]) -> io::Result<()> {
+    for x in v {
+        w_f32(w, *x)?;
+    }
+    Ok(())
+}
+
+fn save_net(w: &mut dyn Write, net: &Net) -> io::Result<()> {
+    w_u32(w, net.layers.len() as u32)?;
+    for l in net.layers.iter() {
+        w_u32(w, l.in_dim as u32)?;
+        w_u32(w, l.out_dim as u32)?;
+        w_vec(w, &l.w)?;
+        w_vec(w, &l.b)?;
+        w_vec(w, &l.mw)?;
+        w_vec(w, &l.mb)?;
+        w_vec(w, &l.vw)?;
+        w_vec(w, &l.vb)?;
+    }
+    Ok(())
+}
+
+fn load_net(c: &mut Cur) -> io::Result<Net> {
+    let n = c.u32()?;
+    if n == 0 || n > MAX_LAYERS {
+        return Err(invalid("bad layer count"));
+    }
+    let mut layers = Vec::new();
+    for _ in 0..n {
+        let in_dim = c.u32()?;
+        let out_dim = c.u32()?;
+        if in_dim == 0 || out_dim == 0 || in_dim > MAX_DIM || out_dim > MAX_DIM {
+            return Err(invalid("bad layer dims"));
+        }
+        let nin = in_dim as usize;
+        let nout = out_dim as usize;
+        let nw = nin.checked_mul(nout).ok_or_else(|| invalid("layer size overflow"))?;
+        let w = c.vec_f32(nw)?;
+        let b = c.vec_f32(nout)?;
+        let mw = c.vec_f32(nw)?;
+        let mb = c.vec_f32(nout)?;
+        let vw = c.vec_f32(nw)?;
+        let vb = c.vec_f32(nout)?;
+        layers.push(Lin::from_state(nin, nout, w, b, mw, mb, vw, vb));
+    }
+    Ok(Net { layers })
+}
+
+pub fn save(net: &ActorCritic, adam_t: f32, path: &Path) -> io::Result<()> {
+    let f = File::create(path)?;
+    let mut w = BufWriter::new(f);
+    w.write_all(MAGIC)?;
+    w.write_all(&[VERSION])?;
+    w_f32(&mut w, adam_t)?;
+    w_f32(&mut w, net.log_std)?;
+    w_f32(&mut w, net.m_log_std)?;
+    w_f32(&mut w, net.v_log_std)?;
+    w_u32(&mut w, net.act_bound.len() as u32)?;
+    w_vec(&mut w, &net.act_bound)?;
+    save_net(&mut w, &net.actor)?;
+    save_net(&mut w, &net.critic)?;
+    w.flush()
+}
+
+pub fn load(path: &Path) -> io::Result<(ActorCritic, f32)> {
+    let data = std::fs::read(path)?;
+    let mut c = Cur { b: &data, pos: 0 };
+    if c.take(4)? != MAGIC {
+        return Err(invalid("bad checkpoint magic"));
+    }
+    if c.u8()? != VERSION {
+        return Err(invalid("unsupported checkpoint version"));
+    }
+    let adam_t = c.f32()?;
+    let log_std = c.f32()?;
+    let m_log_std = c.f32()?;
+    let v_log_std = c.f32()?;
+    let nb = c.u32()? as usize;
+    if nb == 0 || nb > MAX_DIM as usize {
+        return Err(invalid("bad act_bound len"));
+    }
+    let act_bound = c.vec_f32(nb)?;
+    let actor = load_net(&mut c)?;
+    let critic = load_net(&mut c)?;
+    if c.pos != data.len() {
+        return Err(invalid("trailing bytes in checkpoint"));
+    }
+    Ok((ActorCritic::from_parts(actor, critic, log_std, act_bound, m_log_std, v_log_std), adam_t))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::Rng;
+
+    fn tmp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ferroflow-ckpt-{}-{}.bin", tag, std::process::id()))
+    }
+
+    fn perturb(net: &mut Net) {
+        for l in net.layers.iter_mut() {
+            for v in l.mw.iter_mut() { *v = 0.25; }
+            for v in l.mb.iter_mut() { *v = -0.5; }
+            for v in l.vw.iter_mut() { *v = 0.75; }
+            for v in l.vb.iter_mut() { *v = 1.25; }
+        }
+    }
+
+    fn assert_bits_eq(a: &[f32], b: &[f32]) {
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+    }
+
+    fn assert_net_eq(a: &Net, b: &Net) {
+        assert_eq!(a.layers.len(), b.layers.len());
+        for (la, lb) in a.layers.iter().zip(b.layers.iter()) {
+            assert_eq!(la.in_dim, lb.in_dim);
+            assert_eq!(la.out_dim, lb.out_dim);
+            assert_bits_eq(&la.w, &lb.w);
+            assert_bits_eq(&la.b, &lb.b);
+            assert_bits_eq(&la.mw, &lb.mw);
+            assert_bits_eq(&la.mb, &lb.mb);
+            assert_bits_eq(&la.vw, &lb.vw);
+            assert_bits_eq(&la.vb, &lb.vb);
+        }
+    }
+
+    #[test]
+    fn roundtrip_preserves_weights_and_adam() {
+        let mut rng = Rng::new(7);
+        let mut net = ActorCritic::new(&mut rng, 2, 1, vec![2.0]);
+        perturb(&mut net.actor);
+        perturb(&mut net.critic);
+        net.log_std = -0.37;
+        net.m_log_std = 0.11;
+        net.v_log_std = 0.23;
+        let (mean_before, val_before) = net.mean_value(&[0.3, -0.7]);
+        let path = tmp_path("roundtrip");
+        save(&net, 42.0, &path).unwrap();
+        let (loaded, t) = load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(t.to_bits(), 42.0f32.to_bits());
+        assert_eq!(loaded.log_std.to_bits(), net.log_std.to_bits());
+        assert_eq!(loaded.m_log_std.to_bits(), net.m_log_std.to_bits());
+        assert_eq!(loaded.v_log_std.to_bits(), net.v_log_std.to_bits());
+        assert_bits_eq(&loaded.act_bound, &net.act_bound);
+        assert_net_eq(&loaded.actor, &net.actor);
+        assert_net_eq(&loaded.critic, &net.critic);
+        let (mean_after, val_after) = loaded.mean_value(&[0.3, -0.7]);
+        assert_bits_eq(&mean_after, &mean_before);
+        assert_eq!(val_after.to_bits(), val_before.to_bits());
+    }
+
+    #[test]
+    fn truncated_file_errors() {
+        let mut rng = Rng::new(7);
+        let net = ActorCritic::new(&mut rng, 2, 1, vec![2.0]);
+        let path = tmp_path("truncated");
+        save(&net, 1.0, &path).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &data[..data.len() / 2]).unwrap();
+        let r = load(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn bad_magic_errors() {
+        let path = tmp_path("badmagic");
+        std::fs::write(&path, b"NOPE1234").unwrap();
+        let r = load(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(r.is_err());
+    }
+}

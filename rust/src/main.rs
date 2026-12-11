@@ -54,6 +54,8 @@ fn main() {
     if let Some(s) = arg_value("--epochs") {
         cfg.epochs = s.parse().unwrap_or(cfg.epochs);
     }
+    cfg.load_checkpoint = arg_value("--load");
+    cfg.save_checkpoint = arg_value("--save");
     let env_name = arg_value("--env").unwrap_or_else(|| "pendulum".to_string());
     if arg_value("--probe").is_some() {
         let mut rng = Rng::new(cfg.seed);

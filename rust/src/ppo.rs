@@ -17,6 +17,8 @@ pub struct Config {
     pub minibatch: usize,
     pub clip: f32,
     pub vf_coef: f32,
+    pub load_checkpoint: Option<String>,
+    pub save_checkpoint: Option<String>,
 }
 
 impl Default for Config {
@@ -32,6 +34,8 @@ impl Default for Config {
             minibatch: 64,
             clip: 0.2,
             vf_coef: 0.5,
+            load_checkpoint: None,
+            save_checkpoint: None,
         }
     }
 }
@@ -73,11 +77,20 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
     let ad = env.act_dim();
     let mut rng = Rng::new(cfg.seed);
     let mut net = ActorCritic::new(&mut rng, od, ad, env.act_bound());
+    let mut adam_t = 1.0f32;
+    if let Some(p) = &cfg.load_checkpoint {
+        let (loaded, t) = crate::checkpoint::load(std::path::Path::new(p)).expect("load checkpoint");
+        assert_eq!(loaded.actor.layers[0].in_dim, od, "checkpoint obs dim mismatch");
+        assert_eq!(loaded.actor.layers.last().unwrap().out_dim, ad, "checkpoint act dim mismatch");
+        assert_eq!(loaded.critic.layers.last().unwrap().out_dim, 1, "checkpoint critic dim mismatch");
+        assert_eq!(loaded.act_bound.len(), ad, "checkpoint act_bound mismatch");
+        net = loaded;
+        adam_t = t.max(1.0);
+    }
     let mut obs = env.reset(&mut rng);
     let n = cfg.rollout_steps;
     let mut global = 0usize;
     let total_iters = cfg.total_steps / n;
-    let mut adam_t = 1.0f32;
     let mut recent: Vec<f32> = Vec::new();
     let mut ep_ret = 0.0f32;
     let start = Instant::now();
@@ -138,6 +151,9 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
                 start.elapsed().as_secs_f64()
             );
         }
+    }
+    if let Some(p) = &cfg.save_checkpoint {
+        crate::checkpoint::save(&net, adam_t, std::path::Path::new(p)).expect("save checkpoint");
     }
     if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 }
 }

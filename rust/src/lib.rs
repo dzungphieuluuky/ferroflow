@@ -4,6 +4,7 @@
 //! Current contents: analytic Pendulum env, hand-written MLP with manual backprop,
 //! and a PPO trainer (see the `ppo` module). GPU backends arrive in later phases.
 
+pub mod checkpoint;
 pub mod env;
 #[cfg(feature = "mujoco")]
 pub mod hopper;

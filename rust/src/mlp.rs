@@ -10,10 +10,10 @@ pub struct Lin {
     pub b: Vec<f32>,
     gw: Vec<f32>,
     gb: Vec<f32>,
-    mw: Vec<f32>,
-    mb: Vec<f32>,
-    vw: Vec<f32>,
-    vb: Vec<f32>,
+    pub(crate) mw: Vec<f32>,
+    pub(crate) mb: Vec<f32>,
+    pub(crate) vw: Vec<f32>,
+    pub(crate) vb: Vec<f32>,
 }
 
 impl Lin {
@@ -49,6 +49,10 @@ impl Lin {
             w,
             b: vec![0.0; out_dim],
         }
+    }
+    pub(crate) fn from_state(in_dim: usize, out_dim: usize, w: Vec<f32>, b: Vec<f32>, mw: Vec<f32>, mb: Vec<f32>, vw: Vec<f32>, vb: Vec<f32>) -> Self {
+        let n = in_dim * out_dim;
+        Lin { in_dim, out_dim, w, b, gw: vec![0.0; n], gb: vec![0.0; out_dim], mw, mb, vw, vb }
     }
     pub fn zero_grad(&mut self) {
         for v in self.gw.iter_mut() { *v = 0.0; }
@@ -174,8 +178,8 @@ pub struct ActorCritic {
     pub log_std: f32,
     pub act_bound: Vec<f32>,
     grad_log_std: f32,
-    m_log_std: f32,
-    v_log_std: f32,
+    pub(crate) m_log_std: f32,
+    pub(crate) v_log_std: f32,
 }
 
 impl ActorCritic {
@@ -189,6 +193,9 @@ impl ActorCritic {
             m_log_std: 0.0,
             v_log_std: 0.0,
         }
+    }
+    pub(crate) fn from_parts(actor: Net, critic: Net, log_std: f32, act_bound: Vec<f32>, m_log_std: f32, v_log_std: f32) -> Self {
+        ActorCritic { actor, critic, log_std, act_bound, grad_log_std: 0.0, m_log_std, v_log_std }
     }
     pub fn std_dev(&self) -> f32 { self.log_std.exp() }
     pub fn mean_value(&self, obs: &[f32]) -> (Vec<f32>, f32) {
