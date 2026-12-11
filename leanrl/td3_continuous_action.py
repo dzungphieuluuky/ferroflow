@@ -16,6 +16,11 @@ import tyro
 import wandb
 from stable_baselines3.common.buffers import ReplayBuffer
 
+try:
+    from leanrl.common.envs import make_env
+except ImportError:
+    from common.envs import make_env
+
 
 @dataclass
 class Args:
@@ -59,18 +64,6 @@ class Args:
     measure_burnin: int = 3
 
 
-def make_env(env_id, seed, idx, capture_video, run_name):
-    def thunk():
-        if capture_video and idx == 0:
-            env = gym.make(env_id, render_mode="rgb_array")
-            env = gym.wrappers.RecordVideo(env, f"videos/{run_name}")
-        else:
-            env = gym.make(env_id)
-        env = gym.wrappers.RecordEpisodeStatistics(env)
-        env.action_space.seed(seed)
-        return env
-
-    return thunk
 
 
 # ALGO LOGIC: initialize agent here:
@@ -139,7 +132,7 @@ poetry run pip install "stable_baselines3==2.0.0a1"
     device = torch.device("cuda" if torch.cuda.is_available() and args.cuda else "cpu")
 
     # env setup
-    envs = gym.vector.SyncVectorEnv([make_env(args.env_id, args.seed, 0, args.capture_video, run_name)])
+    envs = gym.vector.SyncVectorEnv([make_env(args.env_id, 0, args.capture_video, run_name, seed=args.seed)])
     assert isinstance(envs.single_action_space, gym.spaces.Box), "only continuous action space is supported"
 
     actor = Actor(envs).to(device)
