@@ -1,12 +1,19 @@
 [package]
-name = "rust-generative-rl"
-version = "0.1.0"
+name = "ferroflow"
+version = "0.0.1"
 edition = "2021"
-description = "High-performance Rust training and inference for RL agents"
+description = "High-performance training and inference for reinforcement learning agents in Rust. Under active development."
 license = "MIT"
+repository = "https://github.com/dzungphieuluuky/ferroflow"
+keywords = ["reinforcement-learning", "ppo", "robotics", "gpu"]
+categories = ["algorithms", "science::robotics"]
+
+[lib]
+name = "ferroflow"
+path = "src/lib.rs"
 
 [[bin]]
-name = "rust-generative-rl"
+name = "ferroflow"
 path = "src/main.rs"
 
 [profile.release]

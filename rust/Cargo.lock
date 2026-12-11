@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "rust-generative-rl"
-version = "0.1.0"
+name = "ferroflow"
+version = "0.0.1"

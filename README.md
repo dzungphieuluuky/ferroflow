@@ -1,7 +1,8 @@
-# Rust-Generative-RL
+# FerroFlow
 
 Private fork of LeanRL by dzungphieuluuky. LeanRL is MIT licensed. See LICENSE.
-Goal: high-performance Rust training and inference for RL agents. Phase 0 and Phase 1 in `rust/`.
+Goal: high-performance Rust training and inference for RL agents. Crate name: ferroflow on crates.io.
+Phase 0 benchmarks in `kaggle/`. Phase 1 PPO prototype in `rust/`.
 
 New in this repo:
 

@@ -1,0 +1,11 @@
+[package]
+name = "ferroflow-algos"
+version = "0.0.1"
+edition = "2021"
+description = "Algorithms for FerroFlow: PPO, SAC, FPO, FPO++. Under active development."
+license = "MIT"
+repository = "https://github.com/dzungphieuluuky/ferroflow"
+keywords = ["reinforcement-learning", "ppo", "robotics"]
+categories = ["algorithms", "science::robotics"]
+
+[dependencies]

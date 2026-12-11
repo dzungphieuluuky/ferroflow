@@ -1,10 +1,6 @@
-mod env;
-mod mlp;
-mod ppo;
-
-use ppo::Config;
-use crate::env::{Pendulum, Rng};
-use crate::mlp::ActorCritic;
+use ferroflow::env::{Pendulum, Rng};
+use ferroflow::mlp::ActorCritic;
+use ferroflow::ppo::{self, Config};
 
 fn arg_value(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();

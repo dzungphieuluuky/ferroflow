@@ -1,0 +1,11 @@
+[package]
+name = "ferroflow-envs"
+version = "0.0.1"
+edition = "2021"
+description = "Environments for FerroFlow: analytic and MuJoCo simulators. Under active development."
+license = "MIT"
+repository = "https://github.com/dzungphieuluuky/ferroflow"
+keywords = ["reinforcement-learning", "mujoco", "robotics"]
+categories = ["algorithms", "science::robotics"]
+
+[dependencies]

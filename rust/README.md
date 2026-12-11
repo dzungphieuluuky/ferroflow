@@ -1,6 +1,12 @@
-# rust-generative-rl
+# ferroflow
 
-Phase 1 prototype: PPO for continuous control in pure Rust (std only, zero dependencies).
+High-performance training and inference for reinforcement learning agents in Rust.
+
+Status: version 0.0.1 namespace reservation release. Under active development.
+Current contents: analytic Pendulum env, hand-written MLP with manual backprop,
+and a PPO trainer. GPU backends and MuJoCo environments arrive in later phases.
+
+Sub-crates (namespace reservations): ferroflow-core, ferroflow-envs, ferroflow-algos, ferroflow-runtime.
 
 ## Layout
 
@@ -15,15 +21,14 @@ Phase 1 prototype: PPO for continuous control in pure Rust (std only, zero depen
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo test --release --manifest-path rust/Cargo.toml
 cargo build --release --manifest-path rust/Cargo.toml
-./rust/target/release/rust-generative-rl --steps 204800 --seed 1
-./rust/target/release/rust-generative-rl --bench 50000
+./rust/target/release/ferroflow --steps 204800 --seed 1
+./rust/target/release/ferroflow --bench 50000
 ```
 
-## Measured results (this machine, CPU, 2026-12-11)
+## Measured results (this machine, CPU)
 
-- Single-env loop: 196,886 steps/s (0.0051 ms/step).
-- Python gymnasium plus torch loop, same machine: 29,299 steps/s (0.0341 ms/step).
-- Ratio: 6.7x on equal hardware.
+- Single-env loop: 174k-197k steps/s (about 0.005 ms/step).
+- Python gymnasium plus torch loop, same machine: 29,299 steps/s. Ratio: about 6x.
 - Kaggle GPU python loop measured 0.140 ms/step. Cross-device ratio is indicative only.
 
 Learning (reward scaled by 0.1, 200 steps per episode):
@@ -31,13 +36,11 @@ Learning (reward scaled by 0.1, 200 steps per episode):
 - Seed 1, 200k steps: episodic return -113.9. Seed 1, 1M steps: -85.6.
 - Seed 2, 200k steps: -70.7.
 - Random policy: about -140. Solved threshold is about -20.
-- Variants tested and worse: lr 0.001, gamma 0.99, rollout 512, epochs 4.
 
 Tests: RNG determinism, Pendulum dynamics, GAE hand case, finite-difference gradient check. 6 tests pass.
 
 ## Known limits
 
 - PPO learns but does not solve Pendulum in 1M steps on seed 1. Seed variance is high.
-- CPU backend only. GPU backends (Burn wgpu, candle, custom CUDA kernels) are Phase 2.
-- No MuJoCo env yet. Hopper support is Phase 2 work.
-- No checkpoint save or load yet.
+- CPU only. GPU backends are Phase 2 work.
+- No MuJoCo env yet. No checkpoint save or load yet.
