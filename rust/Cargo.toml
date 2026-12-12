@@ -22,6 +22,7 @@ mujoco = ["dep:mujoco-rs", "mujoco-rs/download-dynamic-mujoco"]
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 gemm = ["dep:matrixmultiply"]
 gemm-threaded = ["gemm", "matrixmultiply/threading"]
+gemm-diagnostics = ["gemm"]
 
 [dependencies]
 mujoco-rs = { version = "7.2.0", optional = true }

@@ -111,6 +111,19 @@ fn main() {
         train_env.act_dim(),
         train_env.act_bound(),
     );
+    #[cfg(feature = "gemm-diagnostics")]
+    {
+        let mode = std::env::var("FERROFLOW_W7_GEMM_PHASE").unwrap_or_else(|_| "full".into());
+        let (rollout, update) = match mode.as_str() {
+            "off" => (false, false),
+            "update" => (false, true),
+            "rollout" => (true, false),
+            "full" => (true, true),
+            _ => panic!("unknown GEMM diagnostic mode: {mode}"),
+        };
+        policy.set_gemm_phases(rollout, update);
+        println!("W7_DIAG_MODE,{mode}");
+    }
     let mut next_eval = EVAL_INTERVAL;
     let mut last_steps = 0usize;
     let mut points = 0usize;

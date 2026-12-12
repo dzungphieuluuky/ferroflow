@@ -54,13 +54,28 @@ pub trait PolicyBackend {
 pub struct StdBackend {
     pub net: ActorCritic,
     pub adam_t: f32,
+    #[cfg(feature = "gemm-diagnostics")]
+    gemm_rollout: bool,
+    #[cfg(feature = "gemm-diagnostics")]
+    gemm_update: bool,
 }
 
 impl StdBackend {
+    /// Experimental ablation control; not a production routing policy.
+    #[cfg(feature = "gemm-diagnostics")]
+    pub fn set_gemm_phases(&mut self, rollout: bool, update: bool) {
+        self.gemm_rollout = rollout;
+        self.gemm_update = update;
+    }
+
     pub fn new(rng: &mut Rng, obs_dim: usize, act_dim: usize, act_bound: Vec<f32>) -> Self {
         StdBackend {
             net: ActorCritic::new(rng, obs_dim, act_dim, act_bound),
             adam_t: 1.0,
+            #[cfg(feature = "gemm-diagnostics")]
+            gemm_rollout: true,
+            #[cfg(feature = "gemm-diagnostics")]
+            gemm_update: true,
         }
     }
 }
@@ -79,6 +94,8 @@ impl PolicyBackend for StdBackend {
     }
 
     fn act(&self, rng: &mut Rng, obs: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32) {
+        #[cfg(feature = "gemm-diagnostics")]
+        let _gemm_scope = crate::mlp::GemmScope::new(self.gemm_rollout);
         self.net.act(rng, obs)
     }
 
@@ -88,18 +105,26 @@ impl PolicyBackend for StdBackend {
         obs: &[f32],
         batch: usize,
     ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        #[cfg(feature = "gemm-diagnostics")]
+        let _gemm_scope = crate::mlp::GemmScope::new(self.gemm_rollout);
         self.net.act_batch(rng, obs, batch)
     }
 
     fn value(&self, obs: &[f32]) -> f32 {
+        #[cfg(feature = "gemm-diagnostics")]
+        let _gemm_scope = crate::mlp::GemmScope::new(self.gemm_rollout);
         self.net.mean_value(obs).1
     }
 
     fn value_batch(&self, obs: &[f32], batch: usize) -> Vec<f32> {
+        #[cfg(feature = "gemm-diagnostics")]
+        let _gemm_scope = crate::mlp::GemmScope::new(self.gemm_rollout);
         self.net.critic.forward_eval(obs, batch)
     }
 
     fn ppo_update(&mut self, batch: &PpoBatch<'_>, params: &PpoUpdateParams) -> UpdateStats {
+        #[cfg(feature = "gemm-diagnostics")]
+        let _gemm_scope = crate::mlp::GemmScope::new(self.gemm_update);
         let b = batch.batch_size;
         let ad = self.act_dim();
         self.net.zero_grad();
@@ -229,5 +254,45 @@ impl PolicyBackend for StdBackend {
         self.net = loaded;
         self.adam_t = t.max(1.0);
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "gemm-diagnostics"))]
+mod phase_tests {
+    use super::*;
+
+    #[test]
+    fn all_phase_modes_preserve_unchanged_policy_ratio() {
+        for (rollout, update) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut rng = Rng::new(35);
+            let mut backend = StdBackend::new(&mut rng, 17, 6, vec![1.; 6]);
+            backend.set_gemm_phases(rollout, update);
+            let obs: Vec<f32> = (0..64 * 17).map(|_| rng.uniform(-1., 1.)).collect();
+            let (actions, logp, val) = backend.act_batch(&mut rng, &obs, 64);
+            let params = PpoUpdateParams {
+                lr: 0.,
+                clip: 0.2,
+                vf_coef: 0.5,
+                ent_coef: 0.,
+                max_grad_norm: 0.5,
+                clip_vloss: false,
+            };
+            let batch = PpoBatch {
+                batch_size: 64,
+                obs: &obs,
+                act: &actions,
+                old_logp: &logp,
+                old_val: &val,
+                adv: &[1.; 64],
+                ret: &val,
+            };
+            let stats = backend.ppo_update(&batch, &params);
+            assert!(
+                stats.approx_kl.abs() < 1e-6,
+                "rollout={rollout} update={update} KL={}",
+                stats.approx_kl
+            );
+            assert!(backend.net.parameters_and_optimizer_are_finite());
+        }
     }
 }

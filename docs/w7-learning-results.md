@@ -32,3 +32,7 @@ Local artifacts: artifacts/runs/pe35-w7-full-1797081957/.
 ## Follow-up diagnostic
 
 Repeat seed 1 on both original binaries with unchanged training configuration. Compare every checkpoint hash and evaluation point against the original run. Seed 1 is selected for diagnosis because it has the largest observed return difference; it is not a new confirmatory sample. Investigate rollout versus update numerical differences only after assessing reproducibility.
+
+## Reproducibility diagnostic result
+
+Both original seed-1 binaries reproduced all 11 checkpoint hashes and all 330 episode returns exactly. Original and repeated final returns were 1489.483401185 (default) and 750.523699074 (GEMM). Same-binary nondeterminism was not observed. Artifacts: artifacts/runs/pe35-repro-1797082270/. This is one selected diagnostic seed, not a general determinism guarantee.

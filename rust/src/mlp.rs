@@ -196,8 +196,41 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 }
 
 // Keep tiny inference batches on the existing register-blocked path.
+// Diagnostic-only scoped kernel routing. Ordinary GEMM builds have no TLS check.
+#[cfg(feature = "gemm-diagnostics")]
+std::thread_local! {
+    static GEMM_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(feature = "gemm-diagnostics")]
+pub(crate) struct GemmScope {
+    previous: bool,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "gemm-diagnostics")]
+impl GemmScope {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            previous: GEMM_ALLOWED.with(|v| v.replace(enabled)),
+            _thread_bound: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(feature = "gemm-diagnostics")]
+impl Drop for GemmScope {
+    fn drop(&mut self) {
+        GEMM_ALLOWED.with(|v| v.set(self.previous));
+    }
+}
+
 #[cfg(feature = "gemm")]
 fn use_gemm(batch: usize, input: usize, output: usize) -> bool {
+    #[cfg(feature = "gemm-diagnostics")]
+    if !GEMM_ALLOWED.with(|v| v.get()) {
+        return false;
+    }
     batch >= 16 && input.saturating_mul(output) >= 1024
 }
 
@@ -1029,5 +1062,32 @@ mod pe35_finite_state_tests {
         assert!(policy.parameters_and_optimizer_are_finite());
         policy.v_log_std = f32::NAN;
         assert!(!policy.parameters_and_optimizer_are_finite());
+    }
+}
+
+#[cfg(all(test, feature = "gemm-diagnostics"))]
+mod gemm_scope_tests {
+    use super::*;
+
+    #[test]
+    fn scoped_gemm_dispatch_restores_nested_and_unwound_state() {
+        assert!(use_gemm(64, 64, 64));
+        {
+            let _off = GemmScope::new(false);
+            assert!(!use_gemm(64, 64, 64));
+            {
+                let _on = GemmScope::new(true);
+                assert!(use_gemm(64, 64, 64));
+            }
+            assert!(!use_gemm(64, 64, 64));
+        }
+        assert!(use_gemm(64, 64, 64));
+        let result = std::panic::catch_unwind(|| {
+            let _off = GemmScope::new(false);
+            assert!(!use_gemm(64, 64, 64));
+            panic!("test scope unwinding");
+        });
+        assert!(result.is_err());
+        assert!(use_gemm(64, 64, 64));
     }
 }
