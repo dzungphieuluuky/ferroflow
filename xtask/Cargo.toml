@@ -7,3 +7,4 @@ description = "FerroFlow benchmark, validation, and profiling developer CLI (ROA
 
 [dependencies]
 ferroflow = { path = "../rust" }
+ferroflow-runtime = { path = "../crates/ferroflow-runtime" }

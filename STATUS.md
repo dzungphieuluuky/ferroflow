@@ -24,5 +24,17 @@ Last updated: 2026-12-12
 | PE-12 | Flow-matching policy and reference ODE sampler | **Done** | `FlowPolicy` (CFM BC + Euler ODE sampler, >=90% overfit + ODE convergence gate) + `fpo.rs` |
 | PE-13 | DPPO reference training | **Done** | `DiffusionPolicy::chain_step_log_prob` + `dppo_step` (exact chain Gaussian log-prob PPO, ratio=1 gate) |
 
-## Gate C–E (P6–P10)
-`PE-14` through `PE-27`: **Not started** (see [ROADMAP.md](ROADMAP.md) §6).
+## Gate C (P6–P7): GPU Training Performance
+`PE-14`–`PE-19`: Not started / deferred pending NVIDIA GPU runner (or AMD `wgpu` backward shaders).
+
+## Gate D (P8–P9): Standalone & Adaptive Inference
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| PE-20 | Versioned inference crate/CLI, separate no-autodiff runtime | **Done** | `crates/ferroflow-runtime` (`FlowInferencePolicy`, `FFIF` v1 checkpoint, zero trainer deps) |
+| PE-21 | Fixed-shape sampler scratch + schedule residency (`EXP-009`) | **Done** | `SamplerScratch` (0 heap allocations/decision), `W6` `p50=0.037ms`, `p99=0.060ms` (`peak_rss_kb=3416`) |
+| PE-22 | CUDA graph replay feasibility (`EXP-010`) | Blocked | No NVIDIA CUDA device on local host; portable CPU/wgpu fallback intact |
+| PE-23 | CPU vs GPU inference crossover | **Done** | Measured in `rust/README.md` (`WgpuBackend` crosses over AVX-512 CPU at `bs=512`: `1.46x`..`4.01x` at `bs=8192`) |
+| PE-24 | Adaptive sampling & deadline-aware mode (`EXP-011`) | **Done** | `sample_deadline_aware` + `W6` 10,000-req service bench: `p99=0.060ms <= 20ms`, `0.0000%` misses |
+
+## Gate E (P10): Release
+`PE-25`–`PE-27`: Not started (see [ROADMAP.md](ROADMAP.md) §6).

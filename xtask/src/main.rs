@@ -5,6 +5,7 @@ use ferroflow::env::Rng;
 use ferroflow::fpo::VelocityNet;
 use ferroflow::storage::{RolloutShape, TrajectoryStorage};
 use ferroflow::telemetry::proc_rss_kb;
+use ferroflow_runtime::{FlowInferencePolicy, SamplerScratch};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -265,6 +266,66 @@ fn bench_w4(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
     (cold_ms, samples)
 }
 
+/// W6: End-to-end B=1 inference service (p99_ms over `requests`, 20 ms budget, zero-alloc fast path).
+fn bench_w6(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec<f64>) {
+    let od: usize = cfg
+        .get("obs_dim")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    let ad: usize = cfg
+        .get("act_dim")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let h: usize = cfg
+        .get("horizon")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let k: usize = cfg.get("k_steps").and_then(|v| v.parse().ok()).unwrap_or(8);
+    let reqs: usize = cfg
+        .get("requests")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10_000);
+    let cd = ad * h;
+
+    let t_cold = Instant::now();
+    let pol = FlowInferencePolicy::new_seeded(od, cd, 64, seed);
+    let mut sc = SamplerScratch::new(&pol, 1);
+    let obs = vec![0.25f32; od];
+    let noise = vec![0.1f32; cd];
+    let mut out = vec![0.0f32; cd];
+    pol.sample_batch_in_place(&obs, &noise, 1, k, &mut out, &mut sc);
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+    for _ in 0..100 {
+        pol.sample_batch_in_place(&obs, &noise, 1, k, &mut out, &mut sc);
+    }
+
+    let mut samples = Vec::with_capacity(reps);
+    let mut lats = vec![0.0f64; reqs];
+    for _ in 0..reps {
+        let mut misses = 0usize;
+        for lat in lats.iter_mut() {
+            let t0 = Instant::now();
+            pol.sample_batch_in_place(&obs, &noise, 1, k, &mut out, &mut sc);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            *lat = ms;
+            if ms > 20.0 {
+                misses += 1;
+            }
+        }
+        lats.sort_by(|a, b| a.total_cmp(b));
+        let p50 = lats[reqs / 2];
+        let p99 = lats[(reqs * 99) / 100];
+        let worst = lats[reqs - 1];
+        eprintln!(
+            "W6 rep (N={reqs}): p50={p50:.3}ms p99={p99:.3}ms worst={worst:.3}ms misses={misses} ({:.4}%)",
+            misses as f64 / reqs as f64 * 100.0
+        );
+        samples.push(p99);
+    }
+    (cold_ms, samples)
+}
+
 fn json_str_field(json: &str, key: &str) -> Option<String> {
     let pat = format!("\"{key}\": \"");
     let rest = json.split(&pat).nth(1)?;
@@ -319,6 +380,10 @@ fn cmd_bench(args: &[String]) -> ExitCode {
                 }
                 "W4" => {
                     let (c, s) = bench_w4(&cfg, seed, reps);
+                    ("OK", c, s)
+                }
+                "W6" => {
+                    let (c, s) = bench_w6(&cfg, seed, reps);
                     ("OK", c, s)
                 }
                 _ => ("BLOCKED", 0.0, vec![]),
