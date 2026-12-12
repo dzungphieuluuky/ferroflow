@@ -38,4 +38,6 @@ Last updated: 2026-12-12
 | PE-24 | Adaptive sampling & deadline-aware mode (`EXP-011`) | **Done** | `sample_deadline_aware` + `W6` 10,000-req service bench: `p99=0.060ms <= 20ms`, `0.0000%` misses |
 
 ## Gate E (P10): Release
-`PE-25`–`PE-27`: Not started (see [ROADMAP.md](ROADMAP.md) §6).
+- **PE-25:** Soak harness (`cargo xtask soak`) implemented (3s smoke `PASS`, 81.5k decisions, 0 NaNs); 60-minute soak pending.
+- **PE-26 — Done:** Fair Rust vs PyTorch CPU report in [docs/benchmark-report-pe26.md](docs/benchmark-report-pe26.md) + [scripts/bench_pe26_compare.py](scripts/bench_pe26_compare.py) (`W4` `2.01×`/`13.6×`, `W6` `4.3×` p50 / `5.4×` p99, `W3` MKL gap documented).
+- **PE-27:** Not started (final clean-checkout handoff after RTX PRO 6000 Gate C results land).
