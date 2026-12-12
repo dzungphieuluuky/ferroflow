@@ -4,12 +4,20 @@
 //! Current contents: analytic Pendulum env, hand-written MLP with manual backprop,
 //! and a PPO trainer (see the `ppo` module). GPU backends arrive in later phases.
 
+pub mod backend;
 pub mod checkpoint;
+pub mod dqn;
 pub mod env;
+pub mod fpo;
+#[cfg(feature = "gpu")]
+pub mod gpu_backend;
 #[cfg(feature = "mujoco")]
 pub mod hopper;
 pub mod mlp;
 pub mod ppo;
+pub mod replay;
+pub mod sac;
+pub mod td3;
 pub mod vec_env;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

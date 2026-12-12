@@ -1,0 +1,19 @@
+{
+  "id": "dzung271828/phase-4b-rtx6000-burn",
+  "title": "Phase 4b RTX6000 Burn",
+  "code_file": "phase4b_rtx6000_burn.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_internet": "false",
+  "machine_shape": "NvidiaRtxPro6000",
+  "competition_sources": [
+    "generalist-gaming-agent"
+  ],
+  "dataset_sources": [],
+  "kernel_sources": [
+    "dzung271828/phase-4b-toolchain-t4"
+  ],
+  "model_sources": []
+}

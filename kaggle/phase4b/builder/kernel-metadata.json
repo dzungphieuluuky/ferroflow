@@ -1,0 +1,15 @@
+{
+ "id": "springlaugh/phase-4b-toolchain-t4",
+ "title": "Phase 4b Toolchain T4",
+ "code_file": "phase4b_toolchain.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": "true",
+ "enable_gpu": "true",
+ "enable_internet": "true",
+ "machine_shape": "NvidiaTeslaT4",
+ "competition_sources": [],
+ "dataset_sources": [],
+ "kernel_sources": [],
+ "model_sources": []
+}

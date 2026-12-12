@@ -1,0 +1,7 @@
+ferroflow-toolchain dataset
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+device: cuda
+600M	dataset/rustup
+286M	dataset/cargo-bin
+1008M	dataset/vendor
+24K	dataset/burn-spike

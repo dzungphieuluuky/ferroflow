@@ -106,7 +106,7 @@ fn load_net(c: &mut Cur) -> io::Result<Net> {
         let vb = c.vec_f32(nout)?;
         layers.push(Lin::from_state(nin, nout, w, b, mw, mb, vw, vb));
     }
-    Ok(Net { layers })
+    Ok(Net { layers, act: crate::mlp::Activation::Tanh })
 }
 
 pub fn save(net: &ActorCritic, adam_t: f32, path: &Path) -> io::Result<()> {

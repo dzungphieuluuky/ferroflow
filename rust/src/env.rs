@@ -54,16 +54,16 @@ impl Pendulum {
     pub fn new(max_steps: u32) -> Self {
         Pendulum { theta: 0.0, omega: 0.0, t: 0, max_steps }
     }
-    pub fn observe(&self) -> [f32; 2] {
-        [self.theta / std::f32::consts::PI, self.omega / 8.0]
+    pub fn observe(&self) -> [f32; 3] {
+        [self.theta.cos(), self.theta.sin(), self.omega / 8.0]
     }
-    pub fn reset(&mut self, rng: &mut Rng) -> [f32; 2] {
+    pub fn reset(&mut self, rng: &mut Rng) -> [f32; 3] {
         self.theta = rng.uniform(-std::f32::consts::PI, std::f32::consts::PI);
-        self.omega = rng.uniform(-8.0, 8.0);
+        self.omega = rng.uniform(-1.0, 1.0);
         self.t = 0;
         self.observe()
     }
-    pub fn step(&mut self, action: f32) -> ([f32; 2], f32, bool) {
+    pub fn step(&mut self, action: f32) -> ([f32; 3], f32, bool) {
         let u = action.clamp(-MAX_TORQUE, MAX_TORQUE);
         let new_omega = self.omega
             + (3.0 * G / (2.0 * LENGTH) * self.theta.sin() + 3.0 / (MASS * LENGTH * LENGTH) * u) * DT;
@@ -84,10 +84,16 @@ pub trait Env: Send {
     fn act_bound(&self) -> Vec<f32>;
     fn reset(&mut self, rng: &mut Rng) -> Vec<f32>;
     fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool);
+    /// Extended step returning `(obs, reward, terminated, truncated)`.
+    /// Default treats `done` from `step` as `terminated`.
+    fn step_ex(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool, bool) {
+        let (obs, rew, done) = self.step(action);
+        (obs, rew, done, false)
+    }
 }
 
 impl Env for Pendulum {
-    fn obs_dim(&self) -> usize { 2 }
+    fn obs_dim(&self) -> usize { 3 }
     fn act_dim(&self) -> usize { 1 }
     fn act_bound(&self) -> Vec<f32> { vec![MAX_TORQUE] }
     fn reset(&mut self, rng: &mut Rng) -> Vec<f32> { self.reset(rng).to_vec() }
@@ -95,7 +101,80 @@ impl Env for Pendulum {
         let (obs, reward, done) = Pendulum::step(self, action[0]);
         (obs.to_vec(), reward, done)
     }
+    fn step_ex(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool, bool) {
+        let (obs, reward, truncated) = Pendulum::step(self, action[0]);
+        (obs.to_vec(), reward, false, truncated)
+    }
 }
+/// Analytic CartPole-v1 environment (discrete 2-action control for DQN).
+/// State: `[x, x_dot, theta, theta_dot]`. Action: `0` (push left) or `1` (push right).
+pub struct CartPole {
+    pub state: [f32; 4],
+    pub t: u32,
+    pub max_steps: u32,
+}
+
+impl CartPole {
+    pub fn new(max_steps: u32) -> Self {
+        CartPole { state: [0.0; 4], t: 0, max_steps }
+    }
+    pub fn reset(&mut self, rng: &mut Rng) -> [f32; 4] {
+        for s in self.state.iter_mut() {
+            *s = rng.uniform(-0.05, 0.05);
+        }
+        self.t = 0;
+        self.state
+    }
+    pub fn step_discrete(&mut self, action: usize) -> ([f32; 4], f32, bool, bool) {
+        let gravity = 9.8f32;
+        let masscart = 1.0f32;
+        let masspole = 0.1f32;
+        let total_mass = masscart + masspole;
+        let length = 0.5f32;
+        let polemass_length = masspole * length;
+        let force_mag = 10.0f32;
+        let tau = 0.02f32;
+
+        let [mut x, mut x_dot, mut theta, mut theta_dot] = self.state;
+        let force = if action == 1 { force_mag } else { -force_mag };
+        let costheta = theta.cos();
+        let sintheta = theta.sin();
+        let temp = (force + polemass_length * theta_dot * theta_dot * sintheta) / total_mass;
+        let thetaacc = (gravity * sintheta - costheta * temp)
+            / (length * (4.0 / 3.0 - masspole * costheta * costheta / total_mass));
+        let xacc = temp - polemass_length * thetaacc * costheta / total_mass;
+
+        x += tau * x_dot;
+        x_dot += tau * xacc;
+        theta += tau * theta_dot;
+        theta_dot += tau * thetaacc;
+        self.state = [x, x_dot, theta, theta_dot];
+        self.t += 1;
+
+        let theta_threshold = 12.0 * std::f32::consts::PI / 180.0;
+        let x_threshold = 2.4f32;
+        let terminated = x.abs() > x_threshold || theta.abs() > theta_threshold;
+        let truncated = !terminated && self.t >= self.max_steps;
+        (self.state, 1.0, terminated, truncated)
+    }
+}
+
+impl Env for CartPole {
+    fn obs_dim(&self) -> usize { 4 }
+    fn act_dim(&self) -> usize { 2 }
+    fn act_bound(&self) -> Vec<f32> { vec![1.0, 1.0] }
+    fn reset(&mut self, rng: &mut Rng) -> Vec<f32> { self.reset(rng).to_vec() }
+    fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool) {
+        let (obs, rew, term, trunc) = self.step_ex(action);
+        (obs, rew, term || trunc)
+    }
+    fn step_ex(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool, bool) {
+        let a = if action[0] >= 0.5 { 1 } else { 0 };
+        let (obs, rew, term, trunc) = self.step_discrete(a);
+        (obs.to_vec(), rew, term, trunc)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,7 +185,8 @@ mod tests {
         e.theta = 0.0;
         e.omega = 0.0;
         let (obs, reward, done) = e.step(0.0);
-        assert!(obs[0].abs() == 0.0);
+        assert!((obs[0] - 1.0).abs() < 1e-6);
+        assert!(obs[1].abs() < 1e-6);
         assert!(reward == 0.0);
         assert!(!done);
     }

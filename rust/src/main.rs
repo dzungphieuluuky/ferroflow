@@ -2,6 +2,10 @@ use ferroflow::env::{Env, Pendulum, Rng};
 use ferroflow::mlp::ActorCritic;
 use ferroflow::ppo::{self, Config};
 
+fn has_flag(name: &str) -> bool {
+    std::env::args().skip(1).any(|a| a == name)
+}
+
 fn arg_value(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1usize;
@@ -30,6 +34,18 @@ fn boxed_env(name: &str) -> Box<dyn Env> {
                 panic!("hopper env needs build with --features mujoco")
             }
         }
+        "halfcheetah" => {
+            #[cfg(feature = "mujoco")]
+            {
+                let xml = arg_value("--xml")
+                    .unwrap_or_else(|| format!("{}/assets/half_cheetah.xml", env!("CARGO_MANIFEST_DIR")));
+                Box::new(ferroflow::hopper::HalfCheetah::new(&xml).expect("load halfcheetah xml"))
+            }
+            #[cfg(not(feature = "mujoco"))]
+            {
+                panic!("halfcheetah env needs build with --features mujoco")
+            }
+        }
         _ => Box::new(Pendulum::new(200)),
     }
 }
@@ -54,12 +70,146 @@ fn main() {
     if let Some(s) = arg_value("--epochs") {
         cfg.epochs = s.parse().unwrap_or(cfg.epochs);
     }
+    if let Some(s) = arg_value("--minibatch") {
+        cfg.minibatch = s.parse().unwrap_or(cfg.minibatch);
+    }
+    if let Some(s) = arg_value("--ent-coef") {
+        cfg.ent_coef = s.parse().unwrap_or(cfg.ent_coef);
+    }
+    if has_flag("--clip-vloss") {
+        cfg.clip_vloss = true;
+    }
+    if let Some(s) = arg_value("--target-kl") {
+        cfg.target_kl = s.parse::<f32>().ok().filter(|v| *v > 0.0);
+    }
     cfg.load_checkpoint = arg_value("--load");
     cfg.save_checkpoint = arg_value("--save");
     let env_name = arg_value("--env").unwrap_or_else(|| "pendulum".to_string());
-    if arg_value("--probe").is_some() {
+    if has_flag("--gpu-bench") {
+        #[cfg(feature = "gpu")]
+        {
+            ferroflow::gpu_backend::run_gpu_bench();
+            return;
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            panic!("--gpu-bench requires build with --features gpu");
+        }
+    }
+    let algo = arg_value("--algo").unwrap_or_else(|| "ppo".to_string());
+    match algo.as_str() {
+        "dqn" => {
+            let mut dcfg = ferroflow::dqn::Config::default();
+            if let Some(s) = arg_value("--steps") { dcfg.total_steps = s.parse().unwrap_or(dcfg.total_steps); }
+            if let Some(s) = arg_value("--seed") { dcfg.seed = s.parse().unwrap_or(dcfg.seed); }
+            if let Some(s) = arg_value("--lr") { dcfg.lr = s.parse().unwrap_or(dcfg.lr); }
+            let ret = ferroflow::dqn::run_cartpole(&dcfg);
+            println!("final avg episodic return: {:.1}", ret);
+            return;
+        }
+        "td3" => {
+            let mut tcfg = ferroflow::td3::Config::default();
+            if let Some(s) = arg_value("--steps") { tcfg.total_steps = s.parse().unwrap_or(tcfg.total_steps); }
+            if let Some(s) = arg_value("--seed") { tcfg.seed = s.parse().unwrap_or(tcfg.seed); }
+            if let Some(s) = arg_value("--lr") { tcfg.lr = s.parse().unwrap_or(tcfg.lr); }
+            let mut env = boxed_env(&env_name);
+            let ret = ferroflow::td3::run(&tcfg, &mut *env);
+            println!("final avg episodic return: {:.1}", ret);
+            return;
+        }
+        "sac" => {
+            let mut scfg = ferroflow::sac::Config::default();
+            if let Some(s) = arg_value("--steps") { scfg.total_steps = s.parse().unwrap_or(scfg.total_steps); }
+            if let Some(s) = arg_value("--seed") { scfg.seed = s.parse().unwrap_or(scfg.seed); }
+            if let Some(s) = arg_value("--lr") { scfg.policy_lr = s.parse().unwrap_or(scfg.policy_lr); }
+            let mut env = boxed_env(&env_name);
+            let ret = ferroflow::sac::run(&scfg, &mut *env);
+            println!("final avg episodic return: {:.1}", ret);
+            return;
+        }
+        "fpo" | "fpo_pp" | "fpo++" => {
+            let mut fcfg = ferroflow::fpo::Config::default();
+            fcfg.fpo_pp = algo != "fpo";
+            if let Some(s) = arg_value("--steps") { fcfg.total_steps = s.parse().unwrap_or(fcfg.total_steps); }
+            if let Some(s) = arg_value("--seed") { fcfg.seed = s.parse().unwrap_or(fcfg.seed); }
+            if let Some(s) = arg_value("--lr") { fcfg.lr = s.parse().unwrap_or(fcfg.lr); }
+            if let Some(s) = arg_value("--rollout") { fcfg.rollout_steps = s.parse().unwrap_or(fcfg.rollout_steps); }
+            let ret = if has_flag("--vec-train") {
+                let n_envs: usize = arg_value("--envs").and_then(|v| v.parse().ok()).unwrap_or(8);
+                let envs: Vec<Box<dyn Env>> = (0..n_envs).map(|_| boxed_env(&env_name)).collect();
+                let mut venv = ferroflow::vec_env::VecEnv::new(envs);
+                ferroflow::fpo::run_vec(&fcfg, &mut venv, has_flag("--par"))
+            } else {
+                let mut env = boxed_env(&env_name);
+                ferroflow::fpo::run(&fcfg, &mut *env)
+            };
+            println!("final avg episodic return: {:.1}", ret);
+            return;
+        }
+        _ => {}
+    }
+    if has_flag("--bench-suite") {
+        let steps: usize = arg_value("--steps").and_then(|v| v.parse().ok()).unwrap_or(16_384);
+        let seeds: usize = arg_value("--seeds").and_then(|v| v.parse().ok()).unwrap_or(3);
+        println!("algo,env,seed,steps,return,elapsed_s,steps_per_s");
+        for algo_name in ["ppo", "td3", "sac", "fpo", "fpo++"] {
+            for s in 1..=(seeds as u64) {
+                let t0 = std::time::Instant::now();
+                let ret = match algo_name {
+                    "ppo" => {
+                        let mut c = Config::default();
+                        c.seed = s;
+                        c.total_steps = steps;
+                        c.rollout_steps = 128;
+                        c.parallel_steps = env_name != "pendulum";
+                        let envs: Vec<Box<dyn Env>> = (0..8).map(|_| boxed_env(&env_name)).collect();
+                        let mut venv = ferroflow::vec_env::VecEnv::new(envs);
+                        ppo::run_vec(&c, &mut venv)
+                    }
+                    "td3" => {
+                        let mut c = ferroflow::td3::Config::default();
+                        c.seed = s;
+                        c.total_steps = steps;
+                        let mut env = boxed_env(&env_name);
+                        ferroflow::td3::run(&c, &mut *env)
+                    }
+                    "sac" => {
+                        let mut c = ferroflow::sac::Config::default();
+                        c.seed = s;
+                        c.total_steps = steps;
+                        let mut env = boxed_env(&env_name);
+                        ferroflow::sac::run(&c, &mut *env)
+                    }
+                    "fpo" | "fpo++" => {
+                        let mut c = ferroflow::fpo::Config::default();
+                        c.seed = s;
+                        c.total_steps = steps;
+                        c.rollout_steps = 128;
+                        c.fpo_pp = algo_name == "fpo++";
+                        let envs: Vec<Box<dyn Env>> = (0..8).map(|_| boxed_env(&env_name)).collect();
+                        let mut venv = ferroflow::vec_env::VecEnv::new(envs);
+                        ferroflow::fpo::run_vec(&c, &mut venv, env_name != "pendulum")
+                    }
+                    _ => 0.0,
+                };
+                let dt = t0.elapsed().as_secs_f64();
+                println!(
+                    "{},{},{},{},{:.2},{:.2},{:.0}",
+                    algo_name,
+                    env_name,
+                    s,
+                    steps,
+                    ret,
+                    dt,
+                    steps as f64 / dt
+                );
+            }
+        }
+        return;
+    }
+    if has_flag("--probe") {
         let mut rng = Rng::new(cfg.seed);
-        let net = ActorCritic::new(&mut rng, 2, 1, vec![2.0]);
+        let net = ActorCritic::new(&mut rng, 3, 1, vec![2.0]);
         let mut env = Pendulum::new(200);
         let mut obs = env.reset(&mut rng);
         for i in 0..12 {
@@ -92,15 +242,35 @@ fn main() {
         println!("vec-env {} envs: {:.0} env-steps/s {:.4} ms/batch-step ({} batch steps)", n_envs, sps, ms, batch_steps);
         return;
     }
-    if arg_value("--vec-train").is_some() {
-        cfg.parallel_steps = arg_value("--par").is_some();
+    if has_flag("--vec-train") {
+        cfg.parallel_steps = has_flag("--par");
         let n_envs: usize = arg_value("--envs").and_then(|v| v.parse().ok()).unwrap_or(8);
         let mut envs: Vec<Box<dyn Env>> = Vec::new();
         for _ in 0..n_envs {
             envs.push(boxed_env(&env_name));
         }
         let mut venv = ferroflow::vec_env::VecEnv::new(envs);
-        let final_ret = ppo::run_vec(&cfg, &mut venv);
+        let final_ret = if arg_value("--backend").as_deref() == Some("gpu") {
+            #[cfg(feature = "gpu")]
+            {
+                let mut rng = Rng::new(cfg.seed);
+                let mut gbe = ferroflow::gpu_backend::WgpuBackend::new(
+                    &mut rng,
+                    venv.obs_dim(),
+                    venv.act_dim(),
+                    venv.act_bound(),
+                )
+                .expect("init WgpuBackend");
+                println!("using gpu backend: {}", gbe.device_summary());
+                ppo::run_vec_with_backend(&cfg, &mut venv, &mut gbe, &mut rng)
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                panic!("--backend gpu requires build with --features gpu")
+            }
+        } else {
+            ppo::run_vec(&cfg, &mut venv)
+        };
         println!("final avg episodic return: {:.1}", final_ret);
         return;
     }

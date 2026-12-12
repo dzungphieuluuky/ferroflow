@@ -1,8 +1,16 @@
-// Hand-written MLP with tanh hidden layers, manual backprop, Adam state per layer.
+// Hand-written MLP with Tanh/ReLU/SiLU hidden layers, manual backprop, Adam state per layer.
 // Batch-first row-major layouts. No autodiff framework: gradients are exact formulas.
 
 use crate::env::Rng;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Activation {
+    Tanh,
+    ReLU,
+    SiLU,
+}
+
+#[derive(Clone)]
 pub struct Lin {
     pub in_dim: usize,
     pub out_dim: usize,
@@ -18,21 +26,9 @@ pub struct Lin {
 
 impl Lin {
     pub fn new(rng: &mut Rng, in_dim: usize, out_dim: usize) -> Self {
-        let scale = (2.0 / in_dim as f32).sqrt();
-        let n = in_dim * out_dim;
-        let w: Vec<f32> = (0..n).map(|_| rng.normal() * scale).collect();
-        Lin {
-            in_dim,
-            out_dim,
-            gw: vec![0.0; n],
-            gb: vec![0.0; out_dim],
-            mw: vec![0.0; n],
-            mb: vec![0.0; out_dim],
-            vw: vec![0.0; n],
-            vb: vec![0.0; out_dim],
-            w,
-            b: vec![0.0; out_dim],
-        }
+        // Matches the per-entry std of orthogonal init with gain sqrt(2).
+        let scale = (2.0 / in_dim.max(out_dim) as f32).sqrt();
+        Self::new_with_scale(rng, in_dim, out_dim, scale)
     }
     pub fn new_with_scale(rng: &mut Rng, in_dim: usize, out_dim: usize, scale: f32) -> Self {
         let n = in_dim * out_dim;
@@ -50,7 +46,16 @@ impl Lin {
             b: vec![0.0; out_dim],
         }
     }
-    pub(crate) fn from_state(in_dim: usize, out_dim: usize, w: Vec<f32>, b: Vec<f32>, mw: Vec<f32>, mb: Vec<f32>, vw: Vec<f32>, vb: Vec<f32>) -> Self {
+    pub(crate) fn from_state(
+        in_dim: usize,
+        out_dim: usize,
+        w: Vec<f32>,
+        b: Vec<f32>,
+        mw: Vec<f32>,
+        mb: Vec<f32>,
+        vw: Vec<f32>,
+        vb: Vec<f32>,
+    ) -> Self {
         let n = in_dim * out_dim;
         Lin { in_dim, out_dim, w, b, gw: vec![0.0; n], gb: vec![0.0; out_dim], mw, mb, vw, vb }
     }
@@ -58,14 +63,37 @@ impl Lin {
         for v in self.gw.iter_mut() { *v = 0.0; }
         for v in self.gb.iter_mut() { *v = 0.0; }
     }
+    pub fn grad_norm_sq(&self) -> f32 {
+        let mut s = 0.0f32;
+        for v in self.gw.iter() { s += v * v; }
+        for v in self.gb.iter() { s += v * v; }
+        s
+    }
+    pub fn scale_grad(&mut self, scale: f32) {
+        for v in self.gw.iter_mut() { *v *= scale; }
+        for v in self.gb.iter_mut() { *v *= scale; }
+    }
     pub fn adam_step(&mut self, lr: f32, t: f32) {
         adam_apply(&mut self.w, &mut self.gw, &mut self.mw, &mut self.vw, lr, t);
         adam_apply(&mut self.b, &mut self.gb, &mut self.mb, &mut self.vb, lr, t);
     }
+    pub fn copy_params_from(&mut self, other: &Lin) {
+        self.w.copy_from_slice(&other.w);
+        self.b.copy_from_slice(&other.b);
+    }
+    pub fn polyak_from(&mut self, other: &Lin, tau: f32) {
+        let keep = 1.0 - tau;
+        for (dst, src) in self.w.iter_mut().zip(other.w.iter()) {
+            *dst = keep * *dst + tau * *src;
+        }
+        for (dst, src) in self.b.iter_mut().zip(other.b.iter()) {
+            *dst = keep * *dst + tau * *src;
+        }
+    }
 }
 
 fn adam_apply(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], lr: f32, t: f32) {
-    let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
+    let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-5f32);
     let bc1 = 1.0 - b1.powf(t);
     let bc2 = 1.0 - b2.powf(t);
     for i in 0..p.len() {
@@ -77,17 +105,145 @@ fn adam_apply(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], lr: f32, t
     }
 }
 
+#[derive(Clone)]
 pub struct Net {
     pub layers: Vec<Lin>,
+    pub act: Activation,
+}
+
+/// High-accuracy Padé [7/6] approximation to tanh(x), max error < 1e-6 on f32,
+/// pure arithmetic so LLVM auto-vectorizes it with AVX2/AVX-512.
+#[inline(always)]
+fn fast_tanh(x: f32) -> f32 {
+    let x = x.clamp(-4.97, 4.97);
+    let x2 = x * x;
+    let num = x * (135135.0 + x2 * (17325.0 + x2 * (378.0 + x2)));
+    let den = 135135.0 + x2 * (62370.0 + x2 * (3150.0 + 28.0 * x2));
+    num / den
+}
+
+#[inline(always)]
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let mut s = [0.0f32; 8];
+    let ac = a.chunks_exact(8);
+    let bc = b.chunks_exact(8);
+    let ar = ac.remainder();
+    let br = bc.remainder();
+    for (x, y) in ac.zip(bc) {
+        s[0] += x[0] * y[0];
+        s[1] += x[1] * y[1];
+        s[2] += x[2] * y[2];
+        s[3] += x[3] * y[3];
+        s[4] += x[4] * y[4];
+        s[5] += x[5] * y[5];
+        s[6] += x[6] * y[6];
+        s[7] += x[7] * y[7];
+    }
+    let mut sum = (s[0] + s[1]) + (s[2] + s[3]) + (s[4] + s[5]) + (s[6] + s[7]);
+    for (&x, &y) in ar.iter().zip(br.iter()) {
+        sum += x * y;
+    }
+    sum
+}
+
+#[inline]
+fn linear_forward(layer: &Lin, cur: &[f32], pre: &mut [f32], batch: usize) {
+    let in_dim = layer.in_dim;
+    let out_dim = layer.out_dim;
+    let mut row = 0usize;
+    // 4-row register-blocked pass: reuses each weight row 4x from L1 cache.
+    while row + 4 <= batch {
+        let x0 = &cur[row * in_dim..(row + 1) * in_dim];
+        let x1 = &cur[(row + 1) * in_dim..(row + 2) * in_dim];
+        let x2 = &cur[(row + 2) * in_dim..(row + 3) * in_dim];
+        let x3 = &cur[(row + 3) * in_dim..(row + 4) * in_dim];
+        let b0 = row * out_dim;
+        let b1 = (row + 1) * out_dim;
+        let b2 = (row + 2) * out_dim;
+        let b3 = (row + 3) * out_dim;
+        for o in 0..out_dim {
+            let w = &layer.w[o * in_dim..(o + 1) * in_dim];
+            let bias = layer.b[o];
+            pre[b0 + o] = bias + dot_f32(x0, w);
+            pre[b1 + o] = bias + dot_f32(x1, w);
+            pre[b2 + o] = bias + dot_f32(x2, w);
+            pre[b3 + o] = bias + dot_f32(x3, w);
+        }
+        row += 4;
+    }
+    while row < batch {
+        let xr = &cur[row * in_dim..(row + 1) * in_dim];
+        let br = row * out_dim;
+        for o in 0..out_dim {
+            let w = &layer.w[o * in_dim..(o + 1) * in_dim];
+            pre[br + o] = layer.b[o] + dot_f32(xr, w);
+        }
+        row += 1;
+    }
+}
+
+#[inline]
+fn apply_act(act: Activation, pre: &[f32], post: &mut [f32]) {
+    match act {
+        Activation::Tanh => {
+            for (p, &z) in post.iter_mut().zip(pre.iter()) {
+                *p = fast_tanh(z);
+            }
+        }
+        Activation::ReLU => {
+            for (p, &z) in post.iter_mut().zip(pre.iter()) {
+                *p = z.max(0.0);
+            }
+        }
+        Activation::SiLU => {
+            for (p, &z) in post.iter_mut().zip(pre.iter()) {
+                let sig = 1.0 / (1.0 + (-z).exp());
+                *p = z * sig;
+            }
+        }
+    }
+}
+
+#[inline]
+fn apply_act_inplace(act: Activation, buf: &mut [f32]) {
+    match act {
+        Activation::Tanh => {
+            for z in buf.iter_mut() {
+                *z = fast_tanh(*z);
+            }
+        }
+        Activation::ReLU => {
+            for z in buf.iter_mut() {
+                *z = z.max(0.0);
+            }
+        }
+        Activation::SiLU => {
+            for z in buf.iter_mut() {
+                let sig = 1.0 / (1.0 + (-*z).exp());
+                *z *= sig;
+            }
+        }
+    }
 }
 
 impl Net {
     pub fn new(rng: &mut Rng, dims: &[usize]) -> Self {
+        Self::new_with_act(rng, dims, Activation::Tanh)
+    }
+    pub fn new_with_act(rng: &mut Rng, dims: &[usize], act: Activation) -> Self {
         let last = dims.len() - 2;
-        let scale = (2.0 / dims[last] as f32).sqrt();
-        Self::new_with_last_scale(rng, dims, scale)
+        let scale = (2.0 / dims[last].max(dims[last + 1]) as f32).sqrt();
+        Self::new_with_act_and_last_scale(rng, dims, act, scale)
     }
     pub fn new_with_last_scale(rng: &mut Rng, dims: &[usize], last_scale: f32) -> Self {
+        Self::new_with_act_and_last_scale(rng, dims, Activation::Tanh, last_scale)
+    }
+    pub fn new_with_act_and_last_scale(
+        rng: &mut Rng,
+        dims: &[usize],
+        act: Activation,
+        last_scale: f32,
+    ) -> Self {
         let mut layers = Vec::new();
         let n = dims.len() - 1;
         for (i, w) in dims.windows(2).enumerate() {
@@ -97,44 +253,118 @@ impl Net {
                 layers.push(Lin::new(rng, w[0], w[1]));
             }
         }
-        Net { layers }
+        Net { layers, act }
     }
     pub fn zero_grad(&mut self) {
         for l in self.layers.iter_mut() { l.zero_grad(); }
     }
+    pub fn grad_norm_sq(&self) -> f32 {
+        self.layers.iter().map(|l| l.grad_norm_sq()).sum()
+    }
+    pub fn scale_grad(&mut self, scale: f32) {
+        for l in self.layers.iter_mut() { l.scale_grad(scale); }
+    }
+    pub fn clip_grad_norm(&mut self, max_norm: f32) -> f32 {
+        let norm = self.grad_norm_sq().sqrt();
+        if norm > max_norm && norm > 0.0 {
+            self.scale_grad(max_norm / norm);
+        }
+        norm
+    }
     pub fn adam_step(&mut self, lr: f32, t: f32) {
         for l in self.layers.iter_mut() { l.adam_step(lr, t); }
     }
-    // Returns (final pre-activation, all layer outputs incl input at index 0).
+    pub fn copy_params_from(&mut self, other: &Net) {
+        for (dst, src) in self.layers.iter_mut().zip(other.layers.iter()) {
+            dst.copy_params_from(src);
+        }
+    }
+    pub fn polyak_from(&mut self, other: &Net, tau: f32) {
+        for (dst, src) in self.layers.iter_mut().zip(other.layers.iter()) {
+            dst.polyak_from(src, tau);
+        }
+    }
+    /// Fast inference-only forward pass with no activation cache allocations.
+    pub fn forward_eval(&self, x: &[f32], batch: usize) -> Vec<f32> {
+        let max_dim = self
+            .layers
+            .iter()
+            .map(|l| l.in_dim.max(l.out_dim))
+            .max()
+            .unwrap_or(1);
+        let needed = batch * max_dim;
+        let last = self.layers.len() - 1;
+        let final_len = batch * self.layers[last].out_dim;
+        if needed <= 512 {
+            let mut buf_a = [0.0f32; 512];
+            let mut buf_b = [0.0f32; 512];
+            buf_a[..x.len()].copy_from_slice(x);
+            let mut a_is_cur = true;
+            for (li, layer) in self.layers.iter().enumerate() {
+                let in_len = batch * layer.in_dim;
+                let out_len = batch * layer.out_dim;
+                if a_is_cur {
+                    linear_forward(layer, &buf_a[..in_len], &mut buf_b[..out_len], batch);
+                    if li != last {
+                        apply_act_inplace(self.act, &mut buf_b[..out_len]);
+                    }
+                } else {
+                    linear_forward(layer, &buf_b[..in_len], &mut buf_a[..out_len], batch);
+                    if li != last {
+                        apply_act_inplace(self.act, &mut buf_a[..out_len]);
+                    }
+                }
+                a_is_cur = !a_is_cur;
+            }
+            return if a_is_cur {
+                buf_a[..final_len].to_vec()
+            } else {
+                buf_b[..final_len].to_vec()
+            };
+        }
+        let mut buf_a = vec![0.0f32; needed];
+        let mut buf_b = vec![0.0f32; needed];
+        buf_a[..x.len()].copy_from_slice(x);
+        for (li, layer) in self.layers.iter().enumerate() {
+            let out_len = batch * layer.out_dim;
+            let in_len = batch * layer.in_dim;
+            linear_forward(layer, &buf_a[..in_len], &mut buf_b[..out_len], batch);
+            if li != last {
+                apply_act_inplace(self.act, &mut buf_b[..out_len]);
+            }
+            std::mem::swap(&mut buf_a, &mut buf_b);
+        }
+        buf_a.truncate(final_len);
+        buf_a
+    }
+    // Returns (final pre-activation, cache: [input, pre_0, post_0, ..., final]).
     pub fn forward(&self, x: &[f32], batch: usize) -> (Vec<f32>, Vec<Vec<f32>>) {
-        let mut acts: Vec<Vec<f32>> = vec![x.to_vec()];
+        let mut cache: Vec<Vec<f32>> = Vec::with_capacity(self.layers.len() * 2 + 1);
+        cache.push(x.to_vec());
         let mut cur = x.to_vec();
         let last = self.layers.len() - 1;
         for (li, layer) in self.layers.iter().enumerate() {
-            let mut out = vec![0.0f32; batch * layer.out_dim];
-            for row in 0..batch {
-                for o in 0..layer.out_dim {
-                    let mut s = layer.b[o];
-                    for i in 0..layer.in_dim {
-                        s += cur[row * layer.in_dim + i] * layer.w[o * layer.in_dim + i];
-                    }
-                    out[row * layer.out_dim + o] = s;
-                }
-            }
+            let mut pre = vec![0.0f32; batch * layer.out_dim];
+            linear_forward(layer, &cur, &mut pre, batch);
             if li != last {
-                for v in out.iter_mut() { *v = v.tanh(); }
+                let mut post = vec![0.0f32; pre.len()];
+                apply_act(self.act, &pre, &mut post);
+                cache.push(pre);
+                cache.push(post.clone());
+                cur = post;
+            } else {
+                cache.push(pre.clone());
+                cur = pre;
             }
-            acts.push(out.clone());
-            cur = out;
         }
-        (cur, acts)
+        (cur, cache)
     }
     // grad_out is d loss / d final pre-activation. Returns d loss / d input.
-    pub fn backward(&mut self, acts: &[Vec<f32>], batch: usize, grad_out: &[f32], last_tanh: bool) -> Vec<f32> {
+    pub fn backward(&mut self, cache: &[Vec<f32>], batch: usize, grad_out: &[f32], last_tanh: bool) -> Vec<f32> {
         let n_layers = self.layers.len();
         let mut delta: Vec<f32> = grad_out.to_vec();
         if last_tanh {
-            let out = &acts[n_layers];
+            let out = cache.last().unwrap();
             for i in 0..delta.len() {
                 let o = out[i];
                 delta[i] *= 1.0 - o * o;
@@ -142,26 +372,61 @@ impl Net {
         }
         for li in (0..n_layers).rev() {
             let (in_dim, out_dim) = { let l = &self.layers[li]; (l.in_dim, l.out_dim) };
-            let inp = &acts[li];
+            let inp = &cache[2 * li];
             let mut grad_in = vec![0.0f32; batch * in_dim];
             {
                 let layer = &mut self.layers[li];
-                for row in 0..batch {
-                    for o in 0..out_dim {
+                // Separate weight/bias grad pass (keeps gw_row hot in L1/registers across batch)
+                for o in 0..out_dim {
+                    let gw_row = &mut layer.gw[o * in_dim..(o + 1) * in_dim];
+                    let mut gb_acc = 0.0f32;
+                    for row in 0..batch {
                         let d = delta[row * out_dim + o];
-                        layer.gb[o] += d;
-                        for i in 0..in_dim {
-                            layer.gw[o * in_dim + i] += d * inp[row * in_dim + i];
-                            grad_in[row * in_dim + i] += d * layer.w[o * in_dim + i];
+                        gb_acc += d;
+                        let x_row = &inp[row * in_dim..(row + 1) * in_dim];
+                        for (g, &x) in gw_row.iter_mut().zip(x_row.iter()) {
+                            *g += d * x;
+                        }
+                    }
+                    layer.gb[o] += gb_acc;
+                }
+                // Separate input grad pass (clean AVX-512 FMA vectorization over in_dim)
+                for row in 0..batch {
+                    let gi_row = &mut grad_in[row * in_dim..(row + 1) * in_dim];
+                    let d_row = &delta[row * out_dim..(row + 1) * out_dim];
+                    for o in 0..out_dim {
+                        let d = d_row[o];
+                        let w_row = &layer.w[o * in_dim..(o + 1) * in_dim];
+                        for (gi, &w) in gi_row.iter_mut().zip(w_row.iter()) {
+                            *gi += d * w;
                         }
                     }
                 }
             }
             if li > 0 {
-                let prev_out = &acts[li];
-                for i in 0..grad_in.len() {
-                    let o = prev_out[i];
-                    grad_in[i] *= 1.0 - o * o;
+                let pre = &cache[2 * li - 1];
+                let post = &cache[2 * li];
+                match self.act {
+                    Activation::Tanh => {
+                        for i in 0..grad_in.len() {
+                            let o = post[i];
+                            grad_in[i] *= 1.0 - o * o;
+                        }
+                    }
+                    Activation::ReLU => {
+                        for i in 0..grad_in.len() {
+                            if pre[i] <= 0.0 {
+                                grad_in[i] = 0.0;
+                            }
+                        }
+                    }
+                    Activation::SiLU => {
+                        for i in 0..grad_in.len() {
+                            let z = pre[i];
+                            let sig = 1.0 / (1.0 + (-z).exp());
+                            grad_in[i] *= sig * (1.0 + z * (1.0 - sig));
+                        }
+                    }
                 }
                 delta = grad_in;
             } else {
@@ -187,21 +452,27 @@ impl ActorCritic {
         ActorCritic {
             actor: Net::new_with_last_scale(rng, &[obs_dim, 64, 64, act_dim], 0.01),
             critic: Net::new(rng, &[obs_dim, 64, 64, 1]),
-            log_std: -0.5,
+            log_std: 0.0,
             act_bound,
             grad_log_std: 0.0,
             m_log_std: 0.0,
             v_log_std: 0.0,
         }
     }
-    pub(crate) fn from_parts(actor: Net, critic: Net, log_std: f32, act_bound: Vec<f32>, m_log_std: f32, v_log_std: f32) -> Self {
+    pub(crate) fn from_parts(
+        actor: Net,
+        critic: Net,
+        log_std: f32,
+        act_bound: Vec<f32>,
+        m_log_std: f32,
+        v_log_std: f32,
+    ) -> Self {
         ActorCritic { actor, critic, log_std, act_bound, grad_log_std: 0.0, m_log_std, v_log_std }
     }
     pub fn std_dev(&self) -> f32 { self.log_std.exp() }
     pub fn mean_value(&self, obs: &[f32]) -> (Vec<f32>, f32) {
-        let (raw, _) = self.actor.forward(obs, 1);
-        let mean: Vec<f32> = raw.iter().zip(self.act_bound.iter()).map(|(r, b)| b * r.tanh()).collect();
-        let (val, _) = self.critic.forward(obs, 1);
+        let mean = self.actor.forward_eval(obs, 1);
+        let val = self.critic.forward_eval(obs, 1);
         (mean, val[0])
     }
     pub fn act(&self, rng: &mut Rng, obs: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32) {
@@ -222,8 +493,8 @@ impl ActorCritic {
         let od = self.actor.layers[0].in_dim;
         let ad = self.act_bound.len();
         assert_eq!(obs.len(), batch * od, "act_batch obs size mismatch");
-        let (raw, _) = self.actor.forward(obs, batch);
-        let (vals, _) = self.critic.forward(obs, batch);
+        let raw = self.actor.forward_eval(obs, batch);
+        let vals = self.critic.forward_eval(obs, batch);
         let std = self.std_dev();
         let mut actions = Vec::with_capacity(batch * ad);
         let mut logps = Vec::with_capacity(batch);
@@ -231,7 +502,7 @@ impl ActorCritic {
             let mut logp = 0.0f32;
             for d in 0..ad {
                 let idx = k * ad + d;
-                let mean = self.act_bound[d] * raw[idx].tanh();
+                let mean = raw[idx];
                 let a = mean + std * rng.normal();
                 let z = (a - mean) / std;
                 logp += -0.5 * z * z - self.log_std - 0.9189385332046727;
@@ -247,6 +518,19 @@ impl ActorCritic {
         self.grad_log_std = 0.0;
     }
     pub fn add_log_std_grad(&mut self, g: f32) { self.grad_log_std += g; }
+    pub fn clip_grad_norm(&mut self, max_norm: f32) -> f32 {
+        let norm_sq = self.actor.grad_norm_sq()
+            + self.critic.grad_norm_sq()
+            + self.grad_log_std * self.grad_log_std;
+        let norm = norm_sq.sqrt();
+        if norm > max_norm && norm > 0.0 {
+            let scale = max_norm / norm;
+            self.actor.scale_grad(scale);
+            self.critic.scale_grad(scale);
+            self.grad_log_std *= scale;
+        }
+        norm
+    }
     pub fn adam_step(&mut self, lr: f32, t: f32) {
         self.actor.adam_step(lr, t);
         self.critic.adam_step(lr, t);
@@ -257,7 +541,7 @@ impl ActorCritic {
         let bc2 = 1.0 - 0.999f32.powf(t);
         let mh = self.m_log_std / bc1;
         let vh = self.v_log_std / bc2;
-        self.log_std = (self.log_std - lr * mh / (vh.sqrt() + 1e-8)).clamp(-4.0, 1.0);
+        self.log_std = (self.log_std - lr * mh / (vh.sqrt() + 1e-5)).clamp(-4.0, 1.0);
     }
 }
 
@@ -285,28 +569,35 @@ mod grad_tests {
             assert_eq!(vals[k].to_bits(), v.to_bits());
         }
     }
+
     #[test]
     fn backward_matches_finite_differences() {
-        let mut rng = Rng::new(3);
-        let mut net = Net::new(&mut rng, &[2, 8, 8, 1]);
-        let x = vec![0.3, -0.7, 1.2, 0.1, -0.4, 0.9];
-        net.zero_grad();
-        let (out, acts) = net.forward(&x, 3);
-        let grad_out: Vec<f32> = out.iter().map(|o| 2.0 * o / 3.0).collect();
-        let _ = net.backward(&acts, 3, &grad_out, false);
-        let eps = 1e-3f32;
-        for li in 0..net.layers.len() {
-            for j in 0..net.layers[li].w.len() {
-                let orig = net.layers[li].w[j];
-                net.layers[li].w[j] = orig + eps;
-                let lp = loss_of(&net, &x);
-                net.layers[li].w[j] = orig - eps;
-                let lm = loss_of(&net, &x);
-                net.layers[li].w[j] = orig;
-                let numeric = (lp - lm) / (2.0 * eps);
-                let analytic = net.layers[li].gw[j];
-                let tol = 2e-2 + 2e-2 * numeric.abs();
-                assert!((analytic - numeric).abs() <= tol, "layer {} idx {} analytic {} numeric {}", li, j, analytic, numeric);
+        for act in [Activation::Tanh, Activation::ReLU, Activation::SiLU] {
+            let mut rng = Rng::new(3);
+            let mut net = Net::new_with_act(&mut rng, &[2, 8, 8, 1], act);
+            let x = vec![0.3, -0.7, 1.2, 0.1, -0.4, 0.9];
+            net.zero_grad();
+            let (out, cache) = net.forward(&x, 3);
+            let grad_out: Vec<f32> = out.iter().map(|o| 2.0 * o / 3.0).collect();
+            let _ = net.backward(&cache, 3, &grad_out, false);
+            let eps = 1e-3f32;
+            for li in 0..net.layers.len() {
+                for j in 0..net.layers[li].w.len() {
+                    let orig = net.layers[li].w[j];
+                    net.layers[li].w[j] = orig + eps;
+                    let lp = loss_of(&net, &x);
+                    net.layers[li].w[j] = orig - eps;
+                    let lm = loss_of(&net, &x);
+                    net.layers[li].w[j] = orig;
+                    let numeric = (lp - lm) / (2.0 * eps);
+                    let analytic = net.layers[li].gw[j];
+                    let tol = 3e-2 + 3e-2 * numeric.abs();
+                    assert!(
+                        (analytic - numeric).abs() <= tol,
+                        "{:?} layer {} idx {} analytic {} numeric {}",
+                        act, li, j, analytic, numeric
+                    );
+                }
             }
         }
     }

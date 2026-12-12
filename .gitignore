@@ -133,3 +133,4 @@ venv.bak/
 .cargo-spike/
 .spike-target/
 .mujoco-dl/
+MUJOCO_LOG.TXT
