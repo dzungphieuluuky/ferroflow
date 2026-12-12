@@ -132,3 +132,5 @@ Implement exact-budget observed PPO while preserving legacy entry points. W7 con
 **PE-35 phase ablation completed.** Eight valid diagnostic runs; all four control trajectories reproduced exactly. Update-only GEMM retained ~1.65x throughput but neither selective mode recovered reference quality on both selected seeds. No promotion. Next: order-preserving CPU optimization with bitwise parity.
 
 **PE-35 exact AVX2 screen:** bitwise learning parity on diagnostic seeds 1 and 4; median speedup 1.1873x, below 1.20x screening target. Preserve optional feature and investigate PPO scratch reuse.
+
+**PE-35 scratch screen:** PASS (exploratory), 1.253870x median combined speedup, 1.102695x incremental speedup, all six trajectories bitwise identical to reference. Retain optional exact-cpu and ppo-scratch. Formal acceptance remains open; defer further Gaussian PPO tuning and proceed to PE-36 real generative-policy RL.
