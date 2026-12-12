@@ -39,7 +39,7 @@
 
 ```bash
 # PyTorch baseline (16T and 1T)
-.venv-leanrl/bin/python scripts/bench_pe26_compare.py
+python3 scripts/bench_pe26_compare.py  # requires PyTorch
 
 # FerroFlow Rust workloads + standalone server
 cargo run --release --package xtask -- bench run --workload W2 --seed 42 --reps 5

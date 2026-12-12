@@ -1,5 +1,5 @@
 //! SAC (Soft Actor-Critic) for continuous control over any `Env`.
-//! Rust port of `leanrl/sac_continuous_action.py`: squashed Gaussian policy,
+//! Squashed Gaussian policy,
 //! twin Q critics, target networks, and automatic entropy temperature tuning.
 //! Std-only.
 

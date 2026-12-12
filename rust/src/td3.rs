@@ -1,5 +1,4 @@
 //! TD3 (Twin Delayed DDPG) for continuous control over any `Env`.
-//! Rust port of `leanrl/td3_continuous_action.py`. Std-only.
 
 use crate::env::{Env, Rng};
 use crate::mlp::{Activation, Net};

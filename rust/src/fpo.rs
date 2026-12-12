@@ -1,6 +1,4 @@
 //! FPO & FPO++ (Flow Matching Policy Gradients) for continuous control.
-//! Rust port of `leanrl/common/flow.py`, `leanrl/fpo_continuous_action.py`,
-//! and `leanrl/fpo_pp_continuous_action.py`. Std-only.
 
 use crate::env::{Env, Rng};
 use crate::mlp::{Activation, Net};

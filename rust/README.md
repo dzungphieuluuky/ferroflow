@@ -9,7 +9,7 @@ Sub-crates (namespace reservations): `ferroflow-core`, `ferroflow-envs`, `ferrof
 
 ## Layout
 
-- `src/env.rs` - splitmix64 RNG, `Env` trait (`step` + `step_ex` terminated/truncated), analytic `Pendulum` (`[cos, sin, omega/8]`) and `CartPole`.
+- `src/env.rs` - SplitMix64-seeded xorshift64* RNG, `Env` trait (`step` + `step_ex` terminated/truncated), analytic `Pendulum` (`[cos, sin, omega/8]`) and `CartPole`.
 - `src/hopper.rs` - MuJoCo `Hopper` and `HalfCheetah` via `mujoco-rs` (`--features mujoco`).
 - `src/vec_env.rs` - vectorized env wrapper (`VecEnv`) with autoreset and lazy persistent worker thread pool (`VecEnvPool`) for `--par`.
 - `src/mlp.rs` - hand-written MLP (`Tanh` / `ReLU` / `SiLU`), 8-wide SIMD dot products, 4-row blocked matmul, Padé `[7/6]` `fast_tanh`, stack-buffered `forward_eval`, Adam.
@@ -21,9 +21,10 @@ Sub-crates (namespace reservations): `ferroflow-core`, `ferroflow-envs`, `ferrof
 - `src/dqn.rs` - DQN (discrete control, CartPole).
 - `src/td3.rs` - TD3 (twin Q critics, target policy smoothing, delayed actor updates).
 - `src/sac.rs` - SAC (squashed Gaussian actor with analytic tanh-Jacobian backprop, twin soft Q critics, autotuned alpha).
+- `src/vrpi.rs` - [VRPI](../docs/vrpi.md) fine-tuning, decoder selection and verified deployment.
 - `src/qf3.rs` - QF3 with a flow actor, filtered Q-gradients and TD3 replay and critics.
 - `src/fpo.rs` - FPO & FPO++ (SiLU `VelocityNet`, Euler sampler, Beta flow-time sampling, CFM Huber/MSE loss, PPO/SPO/ASPO surrogates, `run` & `run_vec`).
-- `src/main.rs` - CLI (`--algo ppo|dqn|td3|sac|qf3|fpo|fpo++`, `--env pendulum|hopper|halfcheetah`, `--backend cpu|gpu`, `--vec-train`, `--par`, `--bench`, `--vec-bench`, `--vec-bench-par`, `--gpu-bench`, `--bench-suite`, `--save`, `--load`).
+- `src/main.rs` - CLI (`--algo ppo|dqn|td3|sac|qf3|vrpi|fpo|fpo++`, `--env pendulum|hopper|halfcheetah`, `--backend cpu|gpu`, `--vec-train`, `--par`, `--bench`, `--vec-bench`, `--vec-bench-par`, `--gpu-bench`, `--bench-suite`, `--save`, `--load`).
 
 ## CPU learning screen
 
@@ -32,6 +33,7 @@ From the workspace root, run the following commands. The screen uses the Rust tr
 ```bash
 cargo build --release --locked -p ferroflow
 target/release/ferroflow --algo qf3 --env pendulum --steps 20480 --seed 1
+target/release/ferroflow --algo vrpi --env pendulum --steps 24000 --seed 1
 python3 scripts/cpu_learning.py --jobs 5
 ```
 
@@ -49,14 +51,14 @@ export LD_LIBRARY_PATH="$PWD/.mujoco-dl/mujoco-3.17.0/lib"
 (cd rust && cargo test --release --features "mujoco,gpu" && cargo build --release --features "mujoco,gpu")
 
 # Examples
-./rust/target/release/ferroflow --algo ppo --env pendulum --vec-train --envs 8 --rollout 128 --steps 512000 --lr 0.0005
-./rust/target/release/ferroflow --algo dqn --steps 50000
-./rust/target/release/ferroflow --algo td3 --env pendulum --steps 50000
-./rust/target/release/ferroflow --algo sac --env pendulum --steps 50000
-./rust/target/release/ferroflow --algo fpo++ --env halfcheetah --vec-train --par --envs 8 --rollout 128 --steps 16384
-./rust/target/release/ferroflow --vec-train --backend gpu --envs 64 --rollout 32 --steps 16384
-./rust/target/release/ferroflow --gpu-bench
-./rust/target/release/ferroflow --bench-suite --env pendulum --steps 16384 --seeds 3
+./target/release/ferroflow --algo ppo --env pendulum --vec-train --envs 8 --rollout 128 --steps 512000 --lr 0.0005
+./target/release/ferroflow --algo dqn --steps 50000
+./target/release/ferroflow --algo td3 --env pendulum --steps 50000
+./target/release/ferroflow --algo sac --env pendulum --steps 50000
+./target/release/ferroflow --algo fpo++ --env halfcheetah --vec-train --par --envs 8 --rollout 128 --steps 16384
+./target/release/ferroflow --vec-train --backend gpu --envs 64 --rollout 32 --steps 16384
+./target/release/ferroflow --gpu-bench
+./target/release/ferroflow --bench-suite --env pendulum --steps 16384 --seeds 3
 ```
 
 ## Measured Results (AMD Ryzen 7 PRO 7840U Zen 4 AVX-512 + Radeon 780M Vulkan)

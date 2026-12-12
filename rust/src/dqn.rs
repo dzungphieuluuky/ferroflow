@@ -1,5 +1,4 @@
 //! DQN (Deep Q-Network) for discrete-action environments (e.g. CartPole).
-//! Rust port of `leanrl/dqn.py` (CleanRL / LeanRL). Std-only.
 
 use crate::env::{CartPole, Rng};
 use crate::mlp::{Activation, Net};

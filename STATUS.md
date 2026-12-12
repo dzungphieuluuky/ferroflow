@@ -51,3 +51,13 @@ Bprev d15a8a37010b8f9f3ecd17361570f3e4ef61bc77, run cpu-health-d15a8a3. W7-style
 Bprev d15a8a37010b8f9f3ecd17361570f3e4ef61bc77, cpu-health-d15a8a3. W7-style analytic screen. Hypothesis corrected RNG and reference updates improve training. Require finite logs and positive median final minus first return across seeds 1–5 per trainer, including QF3. Test Rust environment, replay, policy math, CLI, release learning and CPU profiles. Existing seeded quality claims invalidated.
 
 **Analytic smoke passed.** All seven trainers improved by median change across five seeds. [Results, QF3 implementation and profiles](docs/cpu-rl.md). Registered W7 and the release learning gate remain untested.
+
+### PE-09 VRPI (EXP-015–017, complete)
+Bprev 760a1f9b291d61d1594e78da35e5e3792bd0a413, prior QF3 learning-1797061307120917614. W7-style CPU Pendulum. Expect VRPI to improve a pretrained flow. Primary metric median paired held-out deployed return gain >0 over seeds 1–5 with finite logs. Test controller, gradients, CLI, workspace. FantasticML benchmark blocked without pretrained fixtures.
+
+**Analytic smoke passed.** Median paired gain +43.152 on five seeds, +102.899 with exploratory Pendulum settings. [VRPI handoff](docs/vrpi.md). FantasticML robotics reproduction remains BLOCKED.
+
+### PE-27 Repository cleanup (complete)
+Bprev 760a1f9b291d61d1594e78da35e5e3792bd0a413 plus in-progress VRPI work. W7 analytic smoke. Hypothesis removing legacy Python training leaves Rust intact. Require zero obsolete project references outside license attribution, passing workspace checks and finite CLI return. No performance comparison.
+
+Removed the inherited Python training stack and replaced the root guide. Only license attribution remains. On the Ryzen 7 PRO 7840U, the README PPO command finished at −21.8 (seed 1, 102,400 steps). Formatting, strict Clippy, all 49 tests, W0 (`w0-1797063324-s42`) and 10,000 standalone inference requests passed. No training behavior changed in this cleanup. Revert the cleanup alone to restore the previous docs and Python sources. The broader release handoff remains pending.

@@ -1,8 +1,8 @@
 //! FerroFlow: high-performance training and inference for reinforcement learning agents.
 //!
 //! Status: under active development. Version 0.0.1 reserves the crate namespace.
-//! Current contents: analytic Pendulum env, hand-written MLP with manual backprop,
-//! and a PPO trainer (see the `ppo` module). GPU backends arrive in later phases.
+//! CPU trainers use analytic environments and manual backpropagation.
+//! The `mujoco` and `gpu` features enable optional simulation and compute backends.
 
 pub mod backend;
 pub mod checkpoint;
