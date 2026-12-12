@@ -150,3 +150,7 @@ Bprev `07af584`. PE-35 screen EXP-029 is recorded but not a generative RL baseli
 **PE-36 stage E:** EXP-030 completed all seven diagnostic cases. At 64 lanes, Flex 14,712/s vs native 9,793/s and unfenced WGPU 6,568/s. Flex is the leading experimental backend; no promotion or accepted speedup. Proceed to independent held-out learning evaluation.
 
 **PE-36 stage F:** EXP-031 completed and independently reparsed 15/15 runs. Flex median 1.4096x native, WGPU 0.5934x; both pass preregistered analytic learning screen. Absolute target unmet. PE-36 implementation and diagnostic screen complete; release promotion deferred. Next: PE-37 device-resident training optimization.
+
+### PE-37 GPU training (in progress)
+
+Bprev `05e90a4`, EXP-030 phase diagnosis and EXP-031 learning screen. Stage A: optional batched action/value readback, timeout bootstrap, bounded deferred old CFM losses and one inference model per rollout. Hypothesis reduced synchronization improves 64-lane W5 WGPU end-to-end throughput by >=15% (exploratory median across five alternating pairs, positive paired bootstrap lower bound). FP32 absolute parity <=1e-5 Flex / <=1e-4 WGPU, unchanged native fallback and RNG order, finite environment smoke and matched learning before promotion. Measure Flex as a control. Short diagnostic windows are not formal performance acceptance. Scope shared FPO driver, gen-burn RL adapter, profile harness, tests and docs. W2/W3 update-cost benchmarks and CUDA hardware validation remain open.

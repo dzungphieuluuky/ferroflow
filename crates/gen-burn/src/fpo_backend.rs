@@ -171,6 +171,8 @@ pub struct BurnFpoBackend {
     train_device: Device,
     od: usize,
     ad: usize,
+    batched_rollout: bool,
+    inference: Option<ActorCritic>,
 }
 impl BurnFpoBackend {
     pub fn new(cfg: &Config, velocity: VelocityNet, critic: Net, device: &Device) -> Self {
@@ -204,7 +206,14 @@ impl BurnFpoBackend {
             train_device,
             od,
             ad,
+            batched_rollout: false,
+            inference: None,
         }
+    }
+    /// Experimental rollout-only optimization; optimizer semantics are unchanged.
+    pub fn with_batched_rollout(mut self) -> Self {
+        self.batched_rollout = true;
+        self
     }
     pub fn actor_snapshot(&self) -> FlowInferencePolicy {
         self.model.actor.valid().to_ffif()
@@ -244,6 +253,73 @@ impl BurnFpoBackend {
     }
 }
 impl FpoBackend for BurnFpoBackend {
+    fn begin_rollout(&mut self) {
+        if self.batched_rollout {
+            self.inference = Some(self.model.valid());
+        }
+    }
+    fn sample_and_values(
+        &self,
+        observations: &[f32],
+        noise: Vec<f32>,
+        batch: usize,
+        steps: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
+        if !self.batched_rollout {
+            return (
+                self.sample_from_noise(observations, noise, batch, steps),
+                self.values(observations, batch),
+            );
+        }
+        let valid;
+        let model = if let Some(model) = &self.inference {
+            model
+        } else {
+            valid = self.model.valid();
+            &valid
+        };
+        let obs = upload(observations, [batch, self.od], &self.device);
+        let z = Tensor::from_data(TensorData::new(noise, [batch, 1, self.ad]), &self.device);
+        let actions = model
+            .actor
+            .sample_from_noise(&obs, z, steps)
+            .reshape([batch, self.ad]);
+        let values = model.critic.forward(obs);
+        let packed = read(Tensor::cat(vec![actions, values], 1));
+        assert_eq!(packed.len(), batch * (self.ad + 1));
+        let mut actions = Vec::with_capacity(batch * self.ad);
+        let mut values = Vec::with_capacity(batch);
+        for row in packed.chunks_exact(self.ad + 1) {
+            actions.extend_from_slice(&row[..self.ad]);
+            values.push(row[self.ad]);
+        }
+        (actions, values)
+    }
+    fn bootstrap_timeouts(&self, timeouts: &[(usize, Vec<f32>)], rewards: &mut [f32], gamma: f32) {
+        if !self.batched_rollout {
+            for (i, last) in timeouts {
+                rewards[*i] += gamma * self.values(last, 1)[0];
+            }
+            return;
+        }
+        if timeouts.is_empty() {
+            return;
+        }
+        let mut obs = Vec::with_capacity(timeouts.len() * self.od);
+        for (i, last) in timeouts {
+            assert!(*i < rewards.len());
+            assert_eq!(last.len(), self.od);
+            obs.extend_from_slice(last);
+        }
+        let values = self.values(&obs, timeouts.len());
+        assert_eq!(values.len(), timeouts.len());
+        for ((i, _), v) in timeouts.iter().zip(values) {
+            rewards[*i] += gamma * v;
+        }
+    }
+    fn deferred_cfm_batch_size(&self, cfg: &Config) -> Option<usize> {
+        (self.batched_rollout && cfg.fpo_pp).then(|| (4096 / cfg.num_mc).max(1))
+    }
     fn sample_from_noise(
         &self,
         observations: &[f32],
@@ -251,31 +327,40 @@ impl FpoBackend for BurnFpoBackend {
         batch: usize,
         steps: usize,
     ) -> Vec<f32> {
-        let actor = self.model.actor.valid();
+        let valid;
+        let actor = if let Some(model) = &self.inference {
+            &model.actor
+        } else {
+            valid = self.model.actor.valid();
+            &valid
+        };
         let obs = upload(observations, [batch, self.od], &self.device);
         let noise = Tensor::from_data(TensorData::new(noise, [batch, 1, self.ad]), &self.device);
         read(actor.sample_from_noise(&obs, noise, steps))
     }
     fn values(&self, observations: &[f32], batch: usize) -> Vec<f32> {
-        read(self.model.critic.valid().forward(upload(
-            observations,
-            [batch, self.od],
-            &self.device,
-        )))
+        let valid;
+        let critic = if let Some(model) = &self.inference {
+            &model.critic
+        } else {
+            valid = self.model.critic.valid();
+            &valid
+        };
+        read(critic.forward(upload(observations, [batch, self.od], &self.device)))
     }
     fn cfm_losses(&self, cfg: &Config, samples: FpoSamples<'_>, frozen: bool) -> Vec<f32> {
         assert!(
             cfg.fpo_pp && !frozen,
             "Burn RL backend supports cached FPO++ targets only"
         );
-        let (pred, target) = cfm_prediction(
-            &self.model.actor.valid(),
-            cfg,
-            samples,
-            self.od,
-            self.ad,
-            &self.device,
-        );
+        let valid;
+        let actor = if let Some(model) = &self.inference {
+            &model.actor
+        } else {
+            valid = self.model.actor.valid();
+            &valid
+        };
+        let (pred, target) = cfm_prediction(actor, cfg, samples, self.od, self.ad, &self.device);
         read((pred - target).square().sum_dim(2) / (self.ad as f32).sqrt())
     }
     fn freeze_old(&mut self) {
@@ -286,6 +371,7 @@ impl FpoBackend for BurnFpoBackend {
         self.device.sync().expect("Burn inference device sync");
     }
     fn update(&mut self, cfg: &Config, batch: FpoBatch<'_>, lr: f32) {
+        self.inference = None;
         let grads = self.gradients(cfg, batch);
         self.model = self.optimizer.step(lr as f64, self.model.clone(), grads);
     }
@@ -435,7 +521,7 @@ mod tests {
             }
         }
     }
-    fn environment_smoke(device: &Device) {
+    fn environment_smoke(device: &Device, batched: bool) {
         let cfg = Config {
             total_steps: 256,
             rollout_steps: 32,
@@ -457,7 +543,14 @@ mod tests {
             &cfg,
             &mut env,
             true,
-            |vel, critic| BurnFpoBackend::new(&cfg, vel, critic, device),
+            |vel, critic| {
+                let b = BurnFpoBackend::new(&cfg, vel, critic, device);
+                if batched {
+                    b.with_batched_rollout()
+                } else {
+                    b
+                }
+            },
             |backend, steps, updates, avg| {
                 assert!(backend.parameters_are_finite() && avg.is_finite());
                 observations.push((steps, updates));
@@ -469,6 +562,125 @@ mod tests {
         assert!(report.average_return.is_finite() && report.training_seconds > 0.);
         println!("PE36_ENV_SMOKE {report:?}");
     }
+    fn rollout_batching_parity(device: &Device, tol: f32, cases: usize) {
+        for case in 0..cases {
+            let b = 1 + (case * 7) % 19;
+            let od = 3 + case % 3;
+            let ad = 1 + case % 3;
+            let m = 4;
+            let cfg = Config {
+                num_mc: m,
+                group_size: 2,
+                hidden_dim: 16,
+                integration_steps: 4,
+                ..Config::default()
+            };
+            let mut rng = Rng::new(100 + case as u64);
+            let mut vel = VelocityNet::new(&mut rng, od, ad, 16);
+            let last = vel.net.layers.last_mut().unwrap();
+            for (w, x) in last
+                .w
+                .iter_mut()
+                .zip(data(last.in_dim * last.out_dim, case))
+            {
+                *w = x * 0.03;
+            }
+            let critic = Net::new(&mut rng, &[od, 64, 64, 1]);
+            let mut reference = BurnFpoBackend::new(&cfg, vel.clone(), critic.clone(), device);
+            let mut candidate =
+                BurnFpoBackend::new(&cfg, vel, critic, device).with_batched_rollout();
+            candidate.begin_rollout();
+            assert!(candidate.inference.is_some());
+            let obs = data(b * od, case + 1);
+            let z = data(b * ad, case + 2);
+            let (actions, values) = candidate.sample_and_values(&obs, z.clone(), b, 4);
+            compare(
+                &reference.sample_from_noise(&obs, z.clone(), b, 4),
+                &actions,
+                tol,
+                "pe37_combined_action",
+            );
+            compare(
+                &reference.values(&obs, b),
+                &values,
+                tol,
+                "pe37_combined_value",
+            );
+            let timeouts = [(3, data(od, case + 3)), (0, data(od, case + 4))];
+            for subset in [&timeouts[..0], &timeouts[..1], &timeouts[..]] {
+                let mut a = [0.1, 0.2, 0.3, 0.4];
+                let mut c = a;
+                reference.bootstrap_timeouts(subset, &mut a, 0.99);
+                candidate.bootstrap_timeouts(subset, &mut c, 0.99);
+                compare(&a, &c, tol, "pe37_timeout");
+                assert_eq!(a[1].to_bits(), c[1].to_bits());
+                assert_eq!(a[2].to_bits(), c[2].to_bits());
+            }
+            let t: Vec<_> = data(b * m, case + 5)
+                .into_iter()
+                .map(|x| x * 0.5 + 0.5)
+                .collect();
+            let eps = data(b * m * ad, case + 6);
+            let samples = FpoSamples {
+                observations: &obs,
+                actions: &actions,
+                times: &t,
+                noise: &eps,
+                batch_size: b,
+            };
+            let old = candidate.cfm_losses(&cfg, samples, false);
+            let mut scalar = Vec::with_capacity(b * m);
+            for i in 0..b {
+                scalar.extend(reference.cfm_losses(
+                    &cfg,
+                    FpoSamples {
+                        observations: &obs[i * od..(i + 1) * od],
+                        actions: &actions[i * ad..(i + 1) * ad],
+                        times: &t[i * m..(i + 1) * m],
+                        noise: &eps[i * m * ad..(i + 1) * m * ad],
+                        batch_size: 1,
+                    },
+                    false,
+                ));
+            }
+            compare(&scalar, &old, tol, "pe37_deferred_cfm");
+            assert_eq!(reference.deferred_cfm_batch_size(&cfg), None);
+            assert_eq!(candidate.deferred_cfm_batch_size(&cfg), Some(1024));
+            let adv = data(b, case + 7);
+            let ret = data(b, case + 8);
+            let batch = FpoBatch {
+                samples,
+                old_losses: &old,
+                advantages: &adv,
+                returns: &ret,
+            };
+            reference.update(&cfg, batch, 0.0003);
+            candidate.update(&cfg, batch, 0.0003);
+            assert!(candidate.inference.is_none());
+            candidate.begin_rollout();
+            let (actions, values) = candidate.sample_and_values(&obs, z.clone(), b, 4);
+            compare(
+                &reference.sample_from_noise(&obs, z, b, 4),
+                &actions,
+                tol,
+                "pe37_fresh_action",
+            );
+            compare(&reference.values(&obs, b), &values, tol, "pe37_fresh_value");
+            assert!(candidate.parameters_are_finite());
+        }
+    }
+    #[cfg(feature = "cpu")]
+    #[test]
+    fn flex_batched_rollout_matches_reference() {
+        rollout_batching_parity(&Device::flex(), 1e-5, 120);
+    }
+    #[cfg(feature = "wgpu")]
+    #[test]
+    #[ignore = "requires integrated WGPU hardware"]
+    fn wgpu_batched_rollout_matches_reference() {
+        rollout_batching_parity(&Device::wgpu(DeviceKind::IntegratedGpu(0)), 1e-4, 8);
+    }
+
     #[cfg(feature = "cpu")]
     #[test]
     fn flex_matches_native_gradients_and_adam() {
@@ -477,7 +689,8 @@ mod tests {
     #[cfg(feature = "cpu")]
     #[test]
     fn flex_vector_environment_training() {
-        environment_smoke(&Device::flex());
+        environment_smoke(&Device::flex(), false);
+        environment_smoke(&Device::flex(), true);
     }
     #[cfg(feature = "wgpu")]
     #[test]
@@ -485,6 +698,7 @@ mod tests {
     fn wgpu_matches_native_and_trains() {
         let d = Device::wgpu(DeviceKind::IntegratedGpu(0));
         matched_updates(&d, 1e-4);
-        environment_smoke(&d);
+        environment_smoke(&d, false);
+        environment_smoke(&d, true);
     }
 }

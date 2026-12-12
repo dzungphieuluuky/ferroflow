@@ -410,6 +410,31 @@ pub trait FpoBackend {
         steps: usize,
     ) -> Vec<f32>;
     fn values(&self, observations: &[f32], batch: usize) -> Vec<f32>;
+    /// Optional preparation of a frozen inference view for the next rollout.
+    fn begin_rollout(&mut self) {}
+    /// Default retains the reference call order and batch shapes.
+    fn sample_and_values(
+        &self,
+        observations: &[f32],
+        noise: Vec<f32>,
+        batch: usize,
+        steps: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let actions = self.sample_from_noise(observations, noise, batch, steps);
+        let values = self.values(observations, batch);
+        (actions, values)
+    }
+    /// Bootstrap only truncated transitions, using terminal observations, not resets.
+    fn bootstrap_timeouts(&self, timeouts: &[(usize, Vec<f32>)], rewards: &mut [f32], gamma: f32) {
+        for (i, last) in timeouts {
+            rewards[*i] += gamma * self.values(last, 1)[0];
+        }
+    }
+    /// Opt-in bound for deferred cached FPO++ loss evaluation, in transitions.
+    /// The collector still generates time/noise at the original RNG call sites.
+    fn deferred_cfm_batch_size(&self, _cfg: &Config) -> Option<usize> {
+        None
+    }
     fn cfm_losses(&self, cfg: &Config, samples: FpoSamples<'_>, frozen: bool) -> Vec<f32>;
     fn freeze_old(&mut self);
     /// Complete queued backend work before timing or evaluation boundaries.
@@ -598,13 +623,20 @@ fn train_backend<B: FpoBackend>(
     let mut s_eps = vec![0.0f32; if cfg.fpo_pp { batch * m * ad } else { 0 }];
     let mut s_cfm_old = vec![0.0f32; if cfg.fpo_pp { batch * m } else { 0 }];
 
+    let deferred_cfm = if cfg.fpo_pp {
+        backend.deferred_cfm_batch_size(cfg)
+    } else {
+        None
+    };
+    assert!(deferred_cfm.is_none_or(|n| n > 0));
     for iter in 0..total_iters {
+        backend.begin_rollout();
         for step in 0..steps_per_env {
             let base = step * n_envs;
             storage.obs[base * od..(base + n_envs) * od].copy_from_slice(&obs);
             let noise = (0..n_envs * ad).map(|_| rng.normal()).collect();
-            let flow_acts = backend.sample_from_noise(&obs, noise, n_envs, cfg.integration_steps);
-            let vals = backend.values(&obs, n_envs);
+            let (flow_acts, vals) =
+                backend.sample_and_values(&obs, noise, n_envs, cfg.integration_steps);
             storage.act[base * ad..(base + n_envs) * ad].copy_from_slice(&flow_acts);
             storage.val[base..base + n_envs].copy_from_slice(&vals);
 
@@ -617,18 +649,20 @@ fn train_backend<B: FpoBackend>(
                         s_eps[eps_base + i * ad + d] = rng.normal();
                     }
                 }
-                let old_l = backend.cfm_losses(
-                    cfg,
-                    FpoSamples {
-                        observations: &obs,
-                        actions: &flow_acts,
-                        times: &s_t[t_base..t_base + n_envs * m],
-                        noise: &s_eps[eps_base..eps_base + n_envs * m * ad],
-                        batch_size: n_envs,
-                    },
-                    false,
-                );
-                s_cfm_old[t_base..t_base + n_envs * m].copy_from_slice(&old_l);
+                if deferred_cfm.is_none() {
+                    let old_l = backend.cfm_losses(
+                        cfg,
+                        FpoSamples {
+                            observations: &obs,
+                            actions: &flow_acts,
+                            times: &s_t[t_base..t_base + n_envs * m],
+                            noise: &s_eps[eps_base..eps_base + n_envs * m * ad],
+                            batch_size: n_envs,
+                        },
+                        false,
+                    );
+                    s_cfm_old[t_base..t_base + n_envs * m].copy_from_slice(&old_l);
+                }
             }
 
             let mut env_acts = vec![0.0f32; n_envs * ad];
@@ -639,11 +673,26 @@ fn train_backend<B: FpoBackend>(
                 }
             }
             obs = rollout.step(&env_acts, &mut rng, None);
-            for (i, last) in &rollout.timeouts {
-                rollout.rewards[*i] += cfg.gamma * backend.values(last, 1)[0];
-            }
+            backend.bootstrap_timeouts(&rollout.timeouts, &mut rollout.rewards, cfg.gamma);
             storage.rew[base..base + n_envs].copy_from_slice(&rollout.rewards);
             storage.done[base..base + n_envs].copy_from_slice(&rollout.dones);
+        }
+        if let Some(chunk) = deferred_cfm {
+            for first in (0..batch).step_by(chunk) {
+                let end = first.saturating_add(chunk).min(batch);
+                let old = backend.cfm_losses(
+                    cfg,
+                    FpoSamples {
+                        observations: &storage.obs[first * od..end * od],
+                        actions: &storage.act[first * ad..end * ad],
+                        times: &s_t[first * m..end * m],
+                        noise: &s_eps[first * m * ad..end * m * ad],
+                        batch_size: end - first,
+                    },
+                    false,
+                );
+                s_cfm_old[first * m..end * m].copy_from_slice(&old);
+            }
         }
         storage
             .compute_gae(&backend.values(&obs, n_envs), cfg.gamma, cfg.gae_lambda)
