@@ -4,7 +4,7 @@
 use ferroflow::backend::{PolicyBackend, PpoBatch, PpoUpdateParams, StdBackend};
 use ferroflow::env::{Env, Pendulum, Rng};
 use ferroflow::fpo::VelocityNet;
-use ferroflow::gen_policy::FlowPolicy;
+use ferroflow::gen_policy::{FlowPolicy, FlowTrainScratch};
 use ferroflow::storage::{RolloutShape, TrajectoryStorage};
 use ferroflow::telemetry::proc_rss_kb;
 use ferroflow::vec_env::VecEnv;
@@ -327,11 +327,12 @@ fn bench_w3(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
     let cd = ad * h;
     let mut rng = Rng::new(seed);
     let mut fp = FlowPolicy::new(&mut rng, od, cd, width);
+    let mut sc = FlowTrainScratch::new(&fp, batch);
     let obs: Vec<f32> = (0..batch * od).map(|_| rng.uniform(-1.0, 1.0)).collect();
     let chk: Vec<f32> = (0..batch * cd).map(|_| rng.uniform(-1.0, 1.0)).collect();
 
     let t_cold = Instant::now();
-    let _ = fp.train_step(&obs, &chk, batch, 3e-4, &mut rng);
+    let _ = fp.train_step_with_scratch(&obs, &chk, batch, 3e-4, &mut rng, &mut sc);
     let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
 
     let inner = 4usize;
@@ -339,7 +340,9 @@ fn bench_w3(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
     for _ in 0..reps {
         let t0 = Instant::now();
         for _ in 0..inner {
-            let _ = std::hint::black_box(fp.train_step(&obs, &chk, batch, 3e-4, &mut rng));
+            let _ = std::hint::black_box(
+                fp.train_step_with_scratch(&obs, &chk, batch, 3e-4, &mut rng, &mut sc),
+            );
         }
         samples.push((batch * inner) as f64 / t0.elapsed().as_secs_f64());
     }

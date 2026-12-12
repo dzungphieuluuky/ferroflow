@@ -7,7 +7,7 @@
 //! Std-only, minimal LOC, exact analytic gradients.
 
 use crate::env::Rng;
-use crate::mlp::{Activation, Net};
+use crate::mlp::{Activation, Net, NetScratch};
 
 const TIME_DIM: usize = 8;
 
@@ -312,6 +312,32 @@ pub struct FlowPolicy {
     adam_t: f32,
 }
 
+/// Reusable scratch buffers for zero-allocation `FlowPolicy` training (`PE-16`).
+pub struct FlowTrainScratch {
+    pub inp: Vec<f32>,
+    pub target_v: Vec<f32>,
+    pub grad: Vec<f32>,
+    pub freqs: [f32; TIME_DIM / 2],
+    pub net_sc: NetScratch,
+}
+
+impl FlowTrainScratch {
+    pub fn new(fp: &FlowPolicy, max_batch: usize) -> Self {
+        let in_dim = fp.chunk_dim + TIME_DIM + fp.obs_dim;
+        let mut freqs = [0.0f32; TIME_DIM / 2];
+        for (i, f) in freqs.iter_mut().enumerate() {
+            *f = ((2 * i) as f32 * -(10_000.0f32.ln()) / TIME_DIM as f32).exp();
+        }
+        Self {
+            inp: vec![0.0; max_batch * in_dim],
+            target_v: vec![0.0; max_batch * fp.chunk_dim],
+            grad: vec![0.0; max_batch * fp.chunk_dim],
+            freqs,
+            net_sc: NetScratch::new(&fp.net, max_batch),
+        }
+    }
+}
+
 impl FlowPolicy {
     pub fn new(rng: &mut Rng, obs_dim: usize, chunk_dim: usize, width: usize) -> Self {
         let in_dim = chunk_dim + TIME_DIM + obs_dim;
@@ -359,6 +385,59 @@ impl FlowPolicy {
         }
         self.net.zero_grad();
         let _ = self.net.backward(&cache, batch, &grad, false);
+        self.net.clip_grad_norm(1.0);
+        self.net.adam_step(lr, self.adam_t);
+        self.adam_t += 1.0;
+        loss
+    }
+
+    /// Zero-allocation CFM MSE training step reusing `FlowTrainScratch` (`PE-16`).
+    pub fn train_step_with_scratch(
+        &mut self,
+        obs: &[f32],
+        chunks: &[f32],
+        batch: usize,
+        lr: f32,
+        rng: &mut Rng,
+        sc: &mut FlowTrainScratch,
+    ) -> f32 {
+        let cd = self.chunk_dim;
+        let od = self.obs_dim;
+        let in_dim = cd + TIME_DIM + od;
+        let half = TIME_DIM / 2;
+        for k in 0..batch {
+            let t = rng.uniform(0.0, 1.0);
+            let base = k * in_dim;
+            for d in 0..cd {
+                let eps = rng.normal();
+                let a = chunks[k * cd + d];
+                sc.inp[base + d] = (1.0 - t) * eps + t * a;
+                sc.target_v[k * cd + d] = a - eps;
+            }
+            for i in 0..half {
+                let arg = t * sc.freqs[i] * 2.0 * std::f32::consts::PI;
+                sc.inp[base + cd + i] = arg.sin();
+                sc.inp[base + cd + half + i] = arg.cos();
+            }
+            sc.inp[base + cd + TIME_DIM..base + in_dim].copy_from_slice(&obs[k * od..(k + 1) * od]);
+        }
+        let n = (batch * cd) as f32;
+        let pred = self
+            .net
+            .forward_with_scratch(&sc.inp[..batch * in_dim], batch, &mut sc.net_sc);
+        let mut loss = 0.0f32;
+        for i in 0..batch * cd {
+            let df = pred[i] - sc.target_v[i];
+            loss += df * df / n;
+            sc.grad[i] = 2.0 * df / n;
+        }
+        self.net.zero_grad();
+        self.net.backward_with_scratch(
+            &sc.inp[..batch * in_dim],
+            batch,
+            &sc.grad[..batch * cd],
+            &mut sc.net_sc,
+        );
         self.net.clip_grad_norm(1.0);
         self.net.adam_step(lr, self.adam_t);
         self.adam_t += 1.0;
@@ -447,5 +526,24 @@ mod tests {
         let pred = fp.sample_chunk(&obs, &[0.0, 0.0], 16);
         let dist = ((pred[0] - 1.0).powi(2) + (pred[1] + 1.0).powi(2)).sqrt();
         assert!(dist < 0.35, "ODE sample {pred:?} dist {dist}");
+    }
+
+    #[test]
+    fn flow_train_scratch_matches_reference_exact() {
+        let mut r1 = Rng::new(77);
+        let mut r2 = Rng::new(77);
+        let mut fp1 = FlowPolicy::new(&mut r1, 4, 8, 16);
+        let mut fp2 = FlowPolicy::new(&mut r2, 4, 8, 16);
+        let mut sc = FlowTrainScratch::new(&fp2, 4);
+        let obs = vec![0.2f32; 4 * 4];
+        let chk = vec![-0.3f32; 4 * 8];
+        let l1 = fp1.train_step(&obs, &chk, 4, 1e-3, &mut r1);
+        let l2 = fp2.train_step_with_scratch(&obs, &chk, 4, 1e-3, &mut r2, &mut sc);
+        assert!((l1 - l2).abs() < 1e-5, "loss mismatch {l1} vs {l2}");
+        for (la, lb) in fp1.net.layers.iter().zip(fp2.net.layers.iter()) {
+            for (wa, wb) in la.w.iter().zip(lb.w.iter()) {
+                assert!((wa - wb).abs() < 1e-5, "weight mismatch {wa} vs {wb}");
+            }
+        }
     }
 }

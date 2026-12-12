@@ -25,7 +25,8 @@ Last updated: 2026-12-12
 | PE-13 | DPPO reference training | **Done** | `DiffusionPolicy::chain_step_log_prob` + `dppo_step` (exact chain Gaussian log-prob PPO, ratio=1 gate) |
 
 ## Gate C (P6–P7): GPU Training Performance
-`PE-14`–`PE-19`: Not started / deferred pending NVIDIA GPU runner (or AMD `wgpu` backward shaders).
+- **PE-16 (`EXP-006`) — Done:** `NetScratch` + `FlowTrainScratch` (0 hot-loop allocs + skip unused layer-0 input grad): `W3` **`+25.72%`** (`ci95=[+22.16%, +29.47%]`, `17.2k -> 21.3k chunks/s`, peak RSS `8416 -> 8052 KB`, exact `<1e-5` parity).
+- `PE-14`, `PE-15`, `PE-17`–`PE-19`: Pending RTX PRO 6000 Gate C kernel (`dzung271828/ferroflow-gate-c-rtx-pro-6000`, queued) / WGSL backward shaders.
 
 ## Gate D (P8–P9): Standalone & Adaptive Inference
 | ID | Task | Status | Notes |

@@ -129,6 +129,33 @@ fn adam_apply(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], lr: f32, t
     }
 }
 
+/// Reusable per-layer training scratch buffers for zero-allocation forward/backward (`PE-16`).
+pub struct NetScratch {
+    pub pre: Vec<Vec<f32>>,
+    pub post: Vec<Vec<f32>>,
+    pub delta_a: Vec<f32>,
+    pub delta_b: Vec<f32>,
+}
+
+impl NetScratch {
+    pub fn new(net: &Net, max_batch: usize) -> Self {
+        let mut pre = Vec::with_capacity(net.layers.len());
+        let mut post = Vec::with_capacity(net.layers.len());
+        let mut max_dim = 1usize;
+        for l in &net.layers {
+            max_dim = max_dim.max(l.in_dim).max(l.out_dim);
+            pre.push(vec![0.0; max_batch * l.out_dim]);
+            post.push(vec![0.0; max_batch * l.out_dim]);
+        }
+        Self {
+            pre,
+            post,
+            delta_a: vec![0.0; max_batch * max_dim],
+            delta_b: vec![0.0; max_batch * max_dim],
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Net {
     pub layers: Vec<Lin>,
@@ -312,6 +339,116 @@ impl Net {
             dst.polyak_from(src, tau);
         }
     }
+    /// Zero-allocation forward pass writing activations into `sc`. Returns final output slice.
+    pub fn forward_with_scratch<'a>(
+        &self,
+        x: &[f32],
+        batch: usize,
+        sc: &'a mut NetScratch,
+    ) -> &'a [f32] {
+        let last = self.layers.len() - 1;
+        for (li, layer) in self.layers.iter().enumerate() {
+            let out_len = batch * layer.out_dim;
+            let inp = if li == 0 {
+                x
+            } else {
+                &sc.post[li - 1][..batch * layer.in_dim]
+            };
+            linear_forward(layer, inp, &mut sc.pre[li][..out_len], batch);
+            if li != last {
+                apply_act(
+                    self.act,
+                    &sc.pre[li][..out_len],
+                    &mut sc.post[li][..out_len],
+                );
+            }
+        }
+        let final_len = batch * self.layers[last].out_dim;
+        &sc.pre[last][..final_len]
+    }
+
+    /// Zero-allocation backward pass using `sc` (skips unused input grad at layer 0).
+    pub fn backward_with_scratch(
+        &mut self,
+        x: &[f32],
+        batch: usize,
+        grad_out: &[f32],
+        sc: &mut NetScratch,
+    ) {
+        let n_layers = self.layers.len();
+        sc.delta_a[..grad_out.len()].copy_from_slice(grad_out);
+        let mut a_is_delta = true;
+        for li in (0..n_layers).rev() {
+            let layer = &mut self.layers[li];
+            let (in_dim, out_dim) = (layer.in_dim, layer.out_dim);
+            let inp = if li == 0 {
+                x
+            } else {
+                &sc.post[li - 1][..batch * in_dim]
+            };
+            let (delta, grad_in) = if a_is_delta {
+                (
+                    &sc.delta_a[..batch * out_dim],
+                    &mut sc.delta_b[..batch * in_dim],
+                )
+            } else {
+                (
+                    &sc.delta_b[..batch * out_dim],
+                    &mut sc.delta_a[..batch * in_dim],
+                )
+            };
+            for o in 0..out_dim {
+                let gw_row = &mut layer.gw[o * in_dim..(o + 1) * in_dim];
+                let mut gb_acc = 0.0f32;
+                for row in 0..batch {
+                    let d = delta[row * out_dim + o];
+                    gb_acc += d;
+                    let x_row = &inp[row * in_dim..(row + 1) * in_dim];
+                    for (g, &xv) in gw_row.iter_mut().zip(x_row.iter()) {
+                        *g += d * xv;
+                    }
+                }
+                layer.gb[o] += gb_acc;
+            }
+            if li > 0 {
+                grad_in.fill(0.0);
+                for row in 0..batch {
+                    let gi_row = &mut grad_in[row * in_dim..(row + 1) * in_dim];
+                    let d_row = &delta[row * out_dim..(row + 1) * out_dim];
+                    for (o, &d) in d_row.iter().enumerate() {
+                        let w_row = &layer.w[o * in_dim..(o + 1) * in_dim];
+                        for (gi, &wv) in gi_row.iter_mut().zip(w_row.iter()) {
+                            *gi += d * wv;
+                        }
+                    }
+                }
+                let pre = &sc.pre[li - 1][..batch * in_dim];
+                let post = &sc.post[li - 1][..batch * in_dim];
+                match self.act {
+                    Activation::Tanh => {
+                        for (gi, &o) in grad_in.iter_mut().zip(post.iter()) {
+                            *gi *= 1.0 - o * o;
+                        }
+                    }
+                    Activation::ReLU => {
+                        for (gi, &z) in grad_in.iter_mut().zip(pre.iter()) {
+                            if z <= 0.0 {
+                                *gi = 0.0;
+                            }
+                        }
+                    }
+                    Activation::SiLU => {
+                        for (gi, &z) in grad_in.iter_mut().zip(pre.iter()) {
+                            let sig = 1.0 / (1.0 + (-z).exp());
+                            *gi *= sig * (1.0 + z * (1.0 - sig));
+                        }
+                    }
+                }
+                a_is_delta = !a_is_delta;
+            }
+        }
+    }
+
     /// Fast inference-only forward pass with no activation cache allocations.
     pub fn forward_eval(&self, x: &[f32], batch: usize) -> Vec<f32> {
         let max_dim = self
