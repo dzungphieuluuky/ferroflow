@@ -696,6 +696,37 @@ impl ActorCritic {
     pub fn std_dev(&self) -> f32 {
         self.log_std.exp()
     }
+    /// Validate policy parameters and Adam state without exposing optimizer internals.
+    pub fn parameters_and_optimizer_are_finite(&self) -> bool {
+        [
+            self.log_std,
+            self.grad_log_std,
+            self.m_log_std,
+            self.v_log_std,
+        ]
+        .iter()
+        .chain(&self.act_bound)
+        .all(|v| v.is_finite())
+            && self
+                .actor
+                .layers
+                .iter()
+                .chain(&self.critic.layers)
+                .all(|layer| {
+                    layer
+                        .w
+                        .iter()
+                        .chain(&layer.b)
+                        .chain(&layer.gw)
+                        .chain(&layer.gb)
+                        .chain(&layer.mw)
+                        .chain(&layer.vw)
+                        .chain(&layer.mb)
+                        .chain(&layer.vb)
+                        .all(|v| v.is_finite())
+                })
+    }
+
     pub fn mean_value(&self, obs: &[f32]) -> (Vec<f32>, f32) {
         let mean = self.actor.forward_eval(obs, 1);
         let val = self.critic.forward_eval(obs, 1);
@@ -977,5 +1008,26 @@ mod gemm_parity_tests {
             0.0,
             &mut [0.0; 7],
         );
+    }
+}
+
+#[cfg(test)]
+mod pe35_finite_state_tests {
+    use super::*;
+
+    #[test]
+    fn finite_state_validation_detects_corrupted_optimizer_and_parameters() {
+        let mut rng = Rng::new(42);
+        let mut policy = ActorCritic::new(&mut rng, 3, 1, vec![1.0]);
+        assert!(policy.parameters_and_optimizer_are_finite());
+        policy.actor.layers[0].mw[0] = f32::NAN;
+        assert!(!policy.parameters_and_optimizer_are_finite());
+        policy.actor.layers[0].mw[0] = 0.0;
+        policy.critic.layers[0].b[0] = f32::INFINITY;
+        assert!(!policy.parameters_and_optimizer_are_finite());
+        policy.critic.layers[0].b[0] = 0.0;
+        assert!(policy.parameters_and_optimizer_are_finite());
+        policy.v_log_std = f32::NAN;
+        assert!(!policy.parameters_and_optimizer_are_finite());
     }
 }
