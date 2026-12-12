@@ -163,6 +163,63 @@ pub fn load(path: &Path) -> io::Result<(ActorCritic, f32)> {
         adam_t,
     ))
 }
+// Fixed-architecture flow weights for fine-tuning. No Adam history or replay.
+impl crate::fpo::VelocityNet {
+    pub fn save_flow(&self, path: &Path, noise_scale: f32) -> io::Result<()> {
+        if !matches!(noise_scale, 0.0 | 1.0)
+            || self
+                .net
+                .layers
+                .iter()
+                .any(|l| l.w.iter().chain(&l.b).any(|x| !x.is_finite()))
+        {
+            return Err(invalid("invalid flow weights or decoder"));
+        }
+        let mut w = BufWriter::new(File::create(path)?);
+        w.write_all(b"FFVW\x02")?;
+        w_f32(&mut w, noise_scale)?;
+        for dim in [self.obs_dim, self.act_dim, self.net.layers[0].out_dim] {
+            w_u32(&mut w, dim as u32)?;
+        }
+        for l in &self.net.layers {
+            for x in l.w.iter().chain(&l.b) {
+                w_f32(&mut w, *x)?;
+            }
+        }
+        w.flush()
+    }
+
+    pub fn load_flow(path: &Path, od: usize, ad: usize) -> io::Result<(Self, f32)> {
+        let bytes = std::fs::read(path)?;
+        let mut c = Cur { b: &bytes, pos: 0 };
+        let scale = match c.take(5)? {
+            b"FFVW\x01" => 1.,
+            b"FFVW\x02" => c.f32()?,
+            _ => return Err(invalid("not a flow checkpoint")),
+        };
+        if !matches!(scale, 0.0 | 1.0) || c.u32()? as usize != od || c.u32()? as usize != ad {
+            return Err(invalid("flow format or environment dimensions mismatch"));
+        }
+        let hidden = c.u32()? as usize;
+        if !(1..=2048).contains(&hidden) {
+            return Err(invalid("invalid flow width"));
+        }
+        let mut flow = Self::new(&mut crate::env::Rng::new(1), od, ad, hidden);
+        for l in &mut flow.net.layers {
+            for x in l.w.iter_mut().chain(&mut l.b) {
+                *x = c.f32()?;
+                if !x.is_finite() {
+                    return Err(invalid("nonfinite flow weight"));
+                }
+            }
+        }
+        if c.pos != bytes.len() {
+            return Err(invalid("trailing flow bytes"));
+        }
+        Ok((flow, scale))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +227,23 @@ mod tests {
 
     fn tmp_path(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("ferroflow-ckpt-{}-{}.bin", tag, std::process::id()))
+    }
+
+    #[test]
+    fn flow_preserves_decoder_and_validates_shape() {
+        use crate::fpo::VelocityNet;
+        let path = tmp_path("vrpi");
+        let mut flow = VelocityNet::new(&mut Rng::new(17), 3, 2, 16);
+        flow.net.layers.last_mut().unwrap().b[0] = 0.4;
+        flow.save_flow(&path, 0.).unwrap();
+        let (loaded, scale) = VelocityNet::load_flow(&path, 3, 2).unwrap();
+        assert_eq!(scale, 0.);
+        assert_eq!(
+            loaded.euler_sample(&[0.; 3], 5, &mut Rng::new(4)),
+            flow.euler_sample(&[0.; 3], 5, &mut Rng::new(4))
+        );
+        assert!(VelocityNet::load_flow(&path, 1, 2).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     fn perturb(net: &mut Net) {

@@ -171,7 +171,20 @@ impl VelocityNet {
     // Keep the latent action for likelihood ratios. Only bound the environment action.
     fn sample_raw(&self, obs: &[f32], batch: usize, steps: usize, rng: &mut Rng) -> Vec<f32> {
         assert!(steps > 0);
-        let mut x: Vec<f32> = (0..batch * self.act_dim).map(|_| rng.normal()).collect();
+        self.decode(obs, batch, steps, rng, 1.)
+    }
+
+    pub(crate) fn decode(
+        &self,
+        obs: &[f32],
+        batch: usize,
+        steps: usize,
+        rng: &mut Rng,
+        scale: f32,
+    ) -> Vec<f32> {
+        let mut x: Vec<_> = (0..batch * self.act_dim)
+            .map(|_| scale * rng.normal())
+            .collect();
         let dt = 1.0 / steps as f32;
         let mut t = vec![0.0f32; batch];
         for i in 0..steps {

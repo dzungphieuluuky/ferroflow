@@ -21,6 +21,7 @@ BUDGET = {
     "fpo": 102400,
     "fpo++": 102400,
     "qf3": 20480,
+    "vrpi": 24000,
 }
 BINARY = Path("target/release/ferroflow")
 
@@ -39,6 +40,8 @@ def run(folder, algo, seed):
         cmd += ["--vec-train", "--envs", "8", "--rollout", "128"]
     if algo == "ppo":
         cmd += ["--lr", "0.0005"]
+    if algo == "vrpi":
+        cmd += ["--save", str(folder / f"deployed-{seed}.bin")]
     start = time.monotonic()
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)
     wall = time.monotonic() - start
@@ -47,6 +50,13 @@ def run(folder, algo, seed):
     curve = [float(v) for v in re.findall(r"ep_return (\S+)", result.stdout)]
     # Require a complete curve at the requested budget (including rollout rounding).
     steps = re.findall(r"(?:steps |step )(\d+)(?:/\d+)? ep_return", result.stdout)
+    if algo == "vrpi":
+        # Exclude QF3 warmup and controller windows. Compare only paired deployments.
+        match = re.search(
+            r"vrpi steps (\d+) heldout before (\S+) after (\S+)", result.stdout
+        )
+        steps = [match[1]] if match else []
+        curve = [float(match[2]), float(match[3])] if match else []
     valid = (
         steps
         and int(steps[-1]) == BUDGET[algo]
@@ -56,8 +66,11 @@ def run(folder, algo, seed):
         and not re.search(
             r"\b(nan|inf)\b", result.stdout + result.stderr, re.IGNORECASE
         )
-        and result.stdout.strip().endswith(
-            f"final avg episodic return: {curve[-1]:.1f}"
+        and (
+            algo == "vrpi"
+            or result.stdout.strip().endswith(
+                f"final avg episodic return: {curve[-1]:.1f}"
+            )
         )
     )
     return {

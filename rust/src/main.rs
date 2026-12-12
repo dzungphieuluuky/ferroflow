@@ -122,6 +122,58 @@ fn main() {
     }
     let algo = arg_value("--algo").unwrap_or_else(|| "ppo".to_string());
     match algo.as_str() {
+        "vrpi" => {
+            use ferroflow::{fpo::VelocityNet, vrpi};
+            assert!(
+                !has_flag("--vec-train"),
+                "VRPI uses single-environment verification windows"
+            );
+            let mut env = boxed_env(&env_name);
+            let mut c = vrpi::Config {
+                seed: cfg.seed,
+                ..Default::default()
+            };
+            if let Some(v) = arg_value("--steps") {
+                c.steps = v.parse().expect("invalid steps");
+            }
+            if let Some(v) = arg_value("--lr") {
+                c.lr = v.parse().expect("invalid lr");
+            }
+            if let Some(v) = arg_value("--vrpi-alpha") {
+                c.alpha = v.parse().expect("invalid clip");
+            }
+            if let Some(v) = arg_value("--reward-scale") {
+                c.reward_scale = v.parse().expect("invalid reward scale");
+            }
+            c.allow_decoder_switch = !has_flag("--keep-decoder");
+            c.success_metric = has_flag("--success-metric");
+            let (base, scale) = if let Some(path) = cfg.load_checkpoint {
+                VelocityNet::load_flow(std::path::Path::new(&path), env.obs_dim(), env.act_dim())
+                    .expect("load pretrained flow")
+            } else {
+                let mut warm = ferroflow::qf3::Config::default();
+                warm.td3.seed = c.seed;
+                warm.td3.total_steps = 8192;
+                println!("Pretraining QF3 for 8192 additional steps");
+                (ferroflow::qf3::train_flow(&warm, &mut *env).1, 1.)
+            };
+            c.initial_scale = scale;
+            let before = vrpi::evaluate(&c, &mut *env, &base, scale, 32);
+            if has_flag("--eval-only") {
+                println!("vrpi heldout {before:.3} scale {scale}");
+                return;
+            }
+            let result = vrpi::train(&c, &mut *env, &base);
+            let after = vrpi::evaluate(&c, &mut *env, &result.flow, result.noise_scale, 32);
+            println!("vrpi steps {} heldout before {before:.3} after {after:.3} gain {:.3} accepts {} restarts {} scale {}",c.steps,after-before,result.accepts,result.restarts,result.noise_scale);
+            if let Some(path) = cfg.save_checkpoint {
+                result
+                    .flow
+                    .save_flow(std::path::Path::new(&path), result.noise_scale)
+                    .expect("save deployment");
+            }
+            return;
+        }
         "dqn" => {
             let mut dcfg = ferroflow::dqn::Config::default();
             if let Some(s) = arg_value("--steps") {
@@ -178,7 +230,12 @@ fn main() {
             } else {
                 let mut env = boxed_env(&env_name);
                 if let Some(q) = flow {
-                    ferroflow::qf3::run(&q, &mut *env)
+                    let (score, flow) = ferroflow::qf3::train_flow(&q, &mut *env);
+                    if let Some(path) = arg_value("--save") {
+                        flow.save_flow(std::path::Path::new(&path), 1.)
+                            .expect("save QF3 flow");
+                    }
+                    score
                 } else {
                     ferroflow::td3::run(&tcfg, &mut *env)
                 }

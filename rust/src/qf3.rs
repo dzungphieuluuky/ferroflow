@@ -51,7 +51,7 @@ impl Config {
 }
 
 // The derivative is zero at either boundary. Do not clip the CFM residual.
-fn proposal(action: f32, gap: f32, time: f32, alpha: f32) -> (f32, f32) {
+pub(crate) fn proposal(action: f32, gap: f32, time: f32, alpha: f32) -> (f32, f32) {
     let remaining = 1. - time;
     (
         action + remaining * gap.clamp(-alpha, alpha),
@@ -113,7 +113,13 @@ impl Policy for Actor {
 }
 
 pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
-    td3::train(&cfg.td3, env, |rng, od, ad| cfg.actor(rng, od, ad))
+    train_flow(cfg, env).0
+}
+
+/// Return the trained velocity network for downstream fine-tuning.
+pub fn train_flow(cfg: &Config, env: &mut dyn Env) -> (f32, VelocityNet) {
+    let (ret, actor) = td3::train(&cfg.td3, env, |rng, od, ad| cfg.actor(rng, od, ad));
+    (ret, actor.flow)
 }
 
 pub fn run_vec(cfg: &Config, env: &mut VecEnv, parallel: bool) -> f32 {

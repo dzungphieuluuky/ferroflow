@@ -43,7 +43,13 @@ impl Default for Config {
     }
 }
 
-fn concat_obs_act(obs: &[f32], act: &[f32], batch: usize, od: usize, ad: usize) -> Vec<f32> {
+pub(crate) fn concat_obs_act(
+    obs: &[f32],
+    act: &[f32],
+    batch: usize,
+    od: usize,
+    ad: usize,
+) -> Vec<f32> {
     let mut out = vec![0.0f32; batch * (od + ad)];
     for k in 0..batch {
         let base = k * (od + ad);
@@ -128,13 +134,13 @@ fn deterministic(rng: &mut Rng, od: usize, ad: usize, cfg: &Config) -> Net {
 }
 
 pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
-    train(cfg, env, |rng, od, ad| deterministic(rng, od, ad, cfg))
+    train(cfg, env, |rng, od, ad| deterministic(rng, od, ad, cfg)).0
 }
 pub(crate) fn train<P: Policy>(
     cfg: &Config,
     env: &mut dyn Env,
     make: impl FnOnce(&mut Rng, usize, usize) -> P,
-) -> f32 {
+) -> (f32, P) {
     let od = env.obs_dim();
     let ad = env.act_dim();
     let bound = env.act_bound();
@@ -263,11 +269,12 @@ pub(crate) fn train<P: Policy>(
         }
     }
     profile.report();
-    if recent.is_empty() {
+    let score = if recent.is_empty() {
         0.0
     } else {
         recent.iter().sum::<f32>() / recent.len() as f32
-    }
+    };
+    (score, actor)
 }
 
 /// Vectorized TD3 over `VecEnv` (supports persistent thread pool with `parallel_steps`).

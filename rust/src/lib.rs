@@ -24,5 +24,6 @@ pub mod td3;
 pub mod telemetry;
 pub mod transport;
 pub mod vec_env;
+pub mod vrpi;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
