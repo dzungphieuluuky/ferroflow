@@ -371,6 +371,168 @@ fn apply_act_inplace(act: Activation, buf: &mut [f32]) {
     }
 }
 
+// Experimental exact arithmetic kernel. Vector lanes represent independent
+// destination elements, never different terms of the same reduction.
+#[cfg(all(feature = "exact-cpu", target_arch = "x86_64"))]
+mod exact_cpu {
+    use std::arch::x86_64::*;
+
+    pub(super) fn try_accumulate(
+        dst: &mut [f32],
+        matrix: &[f32],
+        coeff: &[f32],
+        stride: usize,
+        rows: usize,
+    ) -> bool {
+        let width = dst.len();
+        if width < 32 || rows < 16 || !is_x86_feature_detected!("avx2") {
+            return false;
+        }
+        assert!(stride > 0);
+        assert!(matrix.len() >= rows.checked_mul(width).expect("exact matrix dimensions"));
+        let last = (rows - 1)
+            .checked_mul(stride)
+            .expect("exact coefficient stride");
+        assert!(last < coeff.len());
+        // SAFETY: AVX2 availability and all accessible row/stride bounds were
+        // checked above. Exclusive destination and shared inputs cannot alias.
+        unsafe { accumulate_avx2(dst, matrix, coeff, stride, rows) };
+        true
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn accumulate_avx2(
+        dst: &mut [f32],
+        matrix: &[f32],
+        coeff: &[f32],
+        stride: usize,
+        rows: usize,
+    ) {
+        let width = dst.len();
+        let vector_width = width / 32 * 32;
+        // SAFETY: every block is 32 elements wholly inside dst and each
+        // matrix row; coefficient offsets were validated by the caller.
+        unsafe {
+            for col in (0..vector_width).step_by(32) {
+                let out = dst.as_mut_ptr().add(col);
+                let mut a = _mm256_loadu_ps(out);
+                let mut b = _mm256_loadu_ps(out.add(8));
+                let mut c = _mm256_loadu_ps(out.add(16));
+                let mut d = _mm256_loadu_ps(out.add(24));
+                for row in 0..rows {
+                    let k = _mm256_set1_ps(*coeff.as_ptr().add(row * stride));
+                    let x = matrix.as_ptr().add(row * width + col);
+                    // Separate rounded multiplication and addition, in the
+                    // original row order. Deliberately no FMA or horizontal sum.
+                    a = _mm256_add_ps(a, _mm256_mul_ps(k, _mm256_loadu_ps(x)));
+                    b = _mm256_add_ps(b, _mm256_mul_ps(k, _mm256_loadu_ps(x.add(8))));
+                    c = _mm256_add_ps(c, _mm256_mul_ps(k, _mm256_loadu_ps(x.add(16))));
+                    d = _mm256_add_ps(d, _mm256_mul_ps(k, _mm256_loadu_ps(x.add(24))));
+                }
+                _mm256_storeu_ps(out, a);
+                _mm256_storeu_ps(out.add(8), b);
+                _mm256_storeu_ps(out.add(16), c);
+                _mm256_storeu_ps(out.add(24), d);
+            }
+        }
+        // Preserve the same arithmetic for non-vector-aligned tails.
+        for row in 0..rows {
+            let k = coeff[row * stride];
+            let x = &matrix[row * width + vector_width..(row + 1) * width];
+            for (g, &v) in dst[vector_width..].iter_mut().zip(x) {
+                *g += k * v;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn exact_avx2_additive_gradient_matches_reference_bits() {
+            let mut state = 0x12345678u32;
+            let mut value = || {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                match state & 31 {
+                    0 => -0.0,
+                    1 => f32::from_bits(1),
+                    2 => -f32::from_bits(1),
+                    _ => ((state >> 8) as f32 / 8388608.0 - 1.0) * 3.0,
+                }
+            };
+            let mut exercised = 0;
+            for width in [1, 7, 8, 15, 17, 31, 32, 33, 63, 64, 65, 127, 128] {
+                for rows in [1, 15, 16, 17, 64, 256] {
+                    for stride in [1, 3, 64] {
+                        let matrix: Vec<f32> = (0..width * rows).map(|_| value()).collect();
+                        let coeff: Vec<f32> = (0..rows * stride).map(|_| value()).collect();
+                        let mut reference: Vec<f32> = (0..width).map(|_| value()).collect();
+                        let mut candidate = reference.clone();
+                        for _ in 0..3 {
+                            for row in 0..rows {
+                                for (g, &x) in reference
+                                    .iter_mut()
+                                    .zip(&matrix[row * width..(row + 1) * width])
+                                {
+                                    *g += coeff[row * stride] * x;
+                                }
+                            }
+                            let used =
+                                try_accumulate(&mut candidate, &matrix, &coeff, stride, rows);
+                            assert_eq!(
+                                used,
+                                width >= 32 && rows >= 16 && is_x86_feature_detected!("avx2")
+                            );
+                            if !used {
+                                for row in 0..rows {
+                                    for (g, &x) in candidate
+                                        .iter_mut()
+                                        .zip(&matrix[row * width..(row + 1) * width])
+                                    {
+                                        *g += coeff[row * stride] * x;
+                                    }
+                                }
+                            } else {
+                                exercised += 1;
+                            }
+                            for (i, (&a, &b)) in reference.iter().zip(&candidate).enumerate() {
+                                assert_eq!(
+                                    a.to_bits(),
+                                    b.to_bits(),
+                                    "width={width} rows={rows} stride={stride} element={i}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if is_x86_feature_detected!("avx2") {
+                assert!(exercised > 0);
+            }
+        }
+
+        #[test]
+        fn exact_avx2_checks_matrix_and_coefficient_bounds() {
+            if !is_x86_feature_detected!("avx2") {
+                return;
+            }
+            for (matrix_len, coeff_len) in [(511, 16), (512, 15)] {
+                let result = std::panic::catch_unwind(|| {
+                    try_accumulate(
+                        &mut [0.; 32],
+                        &vec![0.; matrix_len],
+                        &vec![0.; coeff_len],
+                        1,
+                        16,
+                    );
+                });
+                assert!(result.is_err());
+            }
+        }
+    }
+}
+
 impl Lin {
     // Accumulate each weight row across the batch before moving to the next output.
     fn accumulate(&mut self, inp: &[f32], delta: &[f32], batch: usize) {
@@ -401,6 +563,18 @@ impl Lin {
         }
         for o in 0..out_dim {
             let gw_row = &mut self.gw[o * in_dim..(o + 1) * in_dim];
+            #[cfg(all(feature = "exact-cpu", target_arch = "x86_64"))]
+            if batch >= 16
+                && in_dim >= 32
+                && exact_cpu::try_accumulate(gw_row, inp, &delta[o..], out_dim, batch)
+            {
+                let mut gb_acc = 0.0f32;
+                for row in 0..batch {
+                    gb_acc += delta[row * out_dim + o];
+                }
+                self.gb[o] += gb_acc;
+                continue;
+            }
             let mut gb_acc = 0.0f32;
             for row in 0..batch {
                 let d = delta[row * out_dim + o];
@@ -426,6 +600,10 @@ impl Lin {
         for row in 0..batch {
             let gi_row = &mut grad_in[row * in_dim..(row + 1) * in_dim];
             let d_row = &delta[row * out_dim..(row + 1) * out_dim];
+            #[cfg(all(feature = "exact-cpu", target_arch = "x86_64"))]
+            if exact_cpu::try_accumulate(gi_row, &self.w, d_row, 1, out_dim) {
+                continue;
+            }
             for (o, &d) in d_row.iter().enumerate() {
                 let w_row = &self.w[o * in_dim..(o + 1) * in_dim];
                 for (gi, &wv) in gi_row.iter_mut().zip(w_row.iter()) {
