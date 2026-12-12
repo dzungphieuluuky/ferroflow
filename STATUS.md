@@ -120,3 +120,5 @@ These are legacy microbenchmark measurements, not formal release gates. W2 is a 
 ### PE-34 CPU GEMM (in progress)
 
 Bprev: PE-33 documentation commit, with implementation baseline 310ca88. Recover the CPU SGEMM approach from historical commit 4a4c524 without reverting PE-32 deduplication. Target W3 >=2x native release baseline throughput, no material protected W2/W4/W6 regression. Optional default-off gemm and gemm-threaded features; retain scalar path for batches below 16 or small matrices. Validate forward, accumulated weight/bias gradients, input gradients, Adam and malformed slice handling against independent fixtures; run workspace tests and paired benchmarks. Learning and full release gates remain open. No measured improvement yet.
+
+**PE-34 decision: INCONCLUSIVE.** Optional implementation and numerical tests complete; screening W3 up to 2.514x and W2 up to 1.923x. All protected gates inconclusive and all A/A controls noisy. See docs/cpu-gemm-pe34.md. Preserve default scalar backend. Formal performance and learning gates remain open.
