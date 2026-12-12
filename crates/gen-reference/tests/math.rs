@@ -220,3 +220,23 @@ fn stochastic_replay_and_ddpm() -> Result<()> {
     assert!(ddpm_step(&mut x, &[1.], 0.5, 0.1, &[0.]).is_err());
     Ok(())
 }
+
+#[test]
+fn large_masked_loss_preserves_small_terms() -> Result<()> {
+    // A single FP32 running sum discards increments after the large first row.
+    let n = 1024 * 32 * 14;
+    let mut prediction = vec![0.1; n];
+    prediction[0] = 1024.;
+    let mut gradient = vec![0.; n];
+    let loss = diffusion_loss(
+        &prediction,
+        &vec![0.; n],
+        &vec![true; n / 14],
+        1.,
+        &mut gradient,
+    )?;
+    let expected = (1024f64.powi(2) + (n - 1) as f64 * 0.01) / n as f64;
+    assert!((f64::from(loss) - expected).abs() < 1e-5);
+    assert!((gradient[n - 1] - 0.2 / n as f32).abs() < 1e-12);
+    Ok(())
+}

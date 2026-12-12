@@ -49,6 +49,14 @@ def test_runtime():
     a = ff.sample_from_noise(r, obs, view + h)[0]
     b = ff.sample_from_noise(r, obs, view - h)[0]
     np.testing.assert_allclose(g[0, 0, 0], (a-b).sum()/0.002, atol=0.002)
+    mask = np.ones(y.shape[:2], dtype=bool)
+    mask[:, -1] = False
+    grad = np.empty_like(y)
+    value = ff.flow_matching_loss_into(y, view, mask, grad)
+    error = np.where(mask[..., None], y - view, 0.)
+    count = mask.sum() * y.shape[-1]
+    np.testing.assert_allclose(value, (error**2).sum() / count, rtol=1e-6)
+    np.testing.assert_allclose(grad, 2 * error / count, rtol=1e-6)
     assert ff.compute_mmd(y[0], y[0], 1.) == 0
     assert ff.compute_action_jerk(obs, 0.02) == 0
     assert ff.ppo_clip_loss(1., 2., 0.2) == (-2., -2.)

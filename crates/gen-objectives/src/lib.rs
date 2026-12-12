@@ -273,20 +273,26 @@ pub fn diffusion_loss(
     check(weight.is_finite() && weight >= 0.)?;
     let (d, n) = valid(pred.len(), mask)?;
     let scale = weight / n as f32;
-    let mut sum = 0.;
+    // Accumulating hundreds of thousands of positive errors in one f32
+    // loses small terms. Keep the vectorizable per-row loop short.
+    let mut sum = 0.0_f64;
     for (i, g) in grad.chunks_exact_mut(d).enumerate() {
         if !mask[i] {
             g.fill(0.);
             continue;
         }
-        for (j, v) in g.iter_mut().enumerate() {
-            let k = i * d + j;
-            let e = pred[k] - target[k];
-            *v = 2. * scale * e;
-            sum += e * e
+        for (offset, block) in g.chunks_mut(64).enumerate() {
+            let mut partial = 0.0_f32;
+            let start = i * d + offset * 64;
+            for (j, v) in block.iter_mut().enumerate() {
+                let e = pred[start + j] - target[start + j];
+                *v = 2. * scale * e;
+                partial += e * e;
+            }
+            sum += f64::from(partial);
         }
     }
-    Ok(sum * scale)
+    Ok((sum * f64::from(weight) / n as f64) as f32)
 }
 pub use diffusion_loss as flow_matching_loss;
 pub use diffusion_loss as consistency_loss;

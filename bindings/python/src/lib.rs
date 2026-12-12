@@ -198,9 +198,40 @@ fn compute_mmd(
     }
     gen_eval::compute_mmd(x.as_slice()?, y.as_slice()?, x.shape()[1], bandwidth).map_err(error)
 }
+/// FP32 scalar loss and analytic output gradient in a caller-owned buffer.
+#[pyfunction]
+fn flow_matching_loss_into(
+    prediction: PyReadonlyArrayDyn<'_, f32>,
+    target: PyReadonlyArrayDyn<'_, f32>,
+    mask: PyReadonlyArrayDyn<'_, bool>,
+    mut gradient: PyReadwriteArrayDyn<'_, f32>,
+) -> PyResult<f32> {
+    if prediction.ndim() != 3
+        || target.shape() != prediction.shape()
+        || gradient.shape() != prediction.shape()
+        || mask.shape() != &prediction.shape()[..2]
+        || !prediction.is_c_contiguous()
+        || !target.is_c_contiguous()
+        || !gradient.is_c_contiguous()
+        || !mask.is_c_contiguous()
+    {
+        return Err(PyValueError::new_err(
+            "expected contiguous [B,H,A] and bool [B,H]",
+        ));
+    }
+    gen_objectives::flow_matching_loss(
+        prediction.as_slice()?,
+        target.as_slice()?,
+        mask.as_slice()?,
+        1.,
+        gradient.as_slice_mut()?,
+    )
+    .map_err(error)
+}
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<FlowRuntime>()?;
+    m.add_function(wrap_pyfunction!(flow_matching_loss_into, m)?)?;
     m.add_function(wrap_pyfunction!(ppo_clip_loss, m)?)?;
     m.add_function(wrap_pyfunction!(compute_action_jerk, m)?)?;
     m.add_function(wrap_pyfunction!(compute_mmd, m)?)?;

@@ -1,5 +1,5 @@
 """CPU inference and low-dimensional robotics data interfaces."""
-from ._native import FlowRuntime, compute_action_jerk, compute_mmd, ppo_clip_loss
+from ._native import flow_matching_loss_into, FlowRuntime, compute_action_jerk, compute_mmd, ppo_clip_loss
 import numpy as np
 
 

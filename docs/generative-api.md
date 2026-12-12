@@ -48,6 +48,8 @@ fn main() -> gen_core::Result<()> {
 
 ## Python
 
+For differentiable tensor operations and PyTorch training, see the [PyTorch frontend](pytorch.md). The instructions below install the separate native CPU package.
+
 Install from the repository root in a virtual environment with a Rust toolchain. Omit `[datasets]` if only inference is needed.
 
 ```bash

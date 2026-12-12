@@ -2,6 +2,18 @@
 
 FerroFlow is a Rust workspace for training reinforcement learning agents, fine-tuning flow policies, and measuring inference latency. The default CPU trainer uses the Rust standard library, with hand-written neural networks, backpropagation, and Adam. MuJoCo and GPU support are optional.
 
+## PyTorch research frontend
+
+Use [FerroFlow with a PyTorch policy](docs/pytorch.md) to train a flow, compare Euler and Heun sampling, or fine-tune with a flow-loss surrogate. Install the tensor frontend from this checkout without building Rust.
+
+```bash
+python -m pip install -e '.[torch]'
+python python/examples/flow_bc.py
+python python/examples/fpo.py
+```
+
+The examples train on synthetic action chunks. The optional [Rust replay example](python/examples/replay_rust.py) compares full trajectories using the same weights and externally supplied noise across both runtimes.
+
 ## Generative robotics API
 
 [Start with the research guide](docs/generative-api.md) for Rust examples, Python installation, tensor layouts, equations, gradient conventions, and [CPU benchmark results](docs/generative-api.md#cpu-measurements). Supply exact latent noise, compare solvers on a frozen flow, or replan an action chunk while preserving committed commands.

@@ -72,6 +72,11 @@ Bprev 7149a24b9c10492ca7cd4bb04b756bf2f7699ab6. No prior run for this interface.
 
 Default release at W4 dimensions improved from 31,809 to 55,395 chunks/s on the Ryzen 7 PRO 7840U. Paired median +73.8%, 95% CI [+72.7%, +76.3%], max error 7.16e−7. All 30 conditional bandit pairs improved. Formatting, Clippy, 69 workspace tests, research AddressSanitizer tests and Python wheel smoke passed. [Handoff, reproduction and limits](docs/generative-api.md#cpu-measurements). Existing CLI and default sampler unchanged. CUDA and robot evaluation BLOCKED without fixtures.
 
+### PE-28 PyTorch research frontend (EXP-020, CPU passed)
+Bprev c10eabc0c6ed342156d89b4168c68cc5a242c9aa. No prior PyTorch frontend run. W3-style flow loss and W4-style sampling. Hypothesis native tensor expressions support autograd while matching Rust. Primary gate max absolute error <=1e-5 on fixed FP32 primitive fixtures, plus gradient checks and positive held-out improvements for BC and FPO on seeds 1–3. Measure eager/compiled/Rust timings without a speedup claim. Scope Python package, reference fixtures, examples, benchmarks, CI and docs. CUDA tests BLOCKED on this CPU-only machine.
+
+Maximum FP32 fixture error 1.91e−6. Shared PyTorch/Rust trajectory error ≤2.99e−7. Three seeds improved in both examples. W3-shaped masked loss and output gradient medians were 140.67 µs eager, 70.63 µs compiled and 16.43 µs Rust. 70 Rust tests and 11 frontend CPU tests passed. CUDA test skipped. [Handoff, limits, commands and rollback](docs/pytorch.md#pe-28-measurements).
+
 ### PE-29 Continuous batching (EXP-021, Vulkan target passed)
 Bprev c10eabc0c6ed342156d89b4168c68cc5a242c9aa, no previous scheduler run. W4-shaped FFIF Euler flow, W6-style request lifecycle. Hypothesis refilling each step improves geometric mean Vulkan requests/s by ≥30% over fixed admission waves with finished rows compacted. Identical 16-slot runner, fixed noise, 16/32/64/128/256 closed-loop environments, mixed 4/8/16/32 steps plus homogeneous controls. Require CPU parity ≤1e-5 and GPU ≤1e-4 against single-request sampling, bounded pool, exactly one terminal result per accepted request including cancellation. Verify queue pressure, long reuse, failure recovery, paired timings and workspace gates. Scope ferroflow-runtime, optional gpu feature, benchmark and docs.
 
