@@ -45,6 +45,31 @@ fn boxed_env(name: &str) -> Box<dyn Env> {
                 panic!("halfcheetah env needs build with --features mujoco")
             }
         }
+        "walker2d" => {
+            #[cfg(feature = "mujoco")]
+            {
+                let xml = arg_value("--xml").unwrap_or_else(|| {
+                    format!("{}/assets/walker2d.xml", env!("CARGO_MANIFEST_DIR"))
+                });
+                Box::new(ferroflow::hopper::Walker2d::new(&xml).expect("load walker2d xml"))
+            }
+            #[cfg(not(feature = "mujoco"))]
+            {
+                panic!("walker2d env needs build with --features mujoco")
+            }
+        }
+        "ant" => {
+            #[cfg(feature = "mujoco")]
+            {
+                let xml = arg_value("--xml")
+                    .unwrap_or_else(|| format!("{}/assets/ant.xml", env!("CARGO_MANIFEST_DIR")));
+                Box::new(ferroflow::hopper::Ant::new(&xml).expect("load ant xml"))
+            }
+            #[cfg(not(feature = "mujoco"))]
+            {
+                panic!("ant env needs build with --features mujoco")
+            }
+        }
         _ => Box::new(Pendulum::new(200)),
     }
 }
@@ -123,8 +148,17 @@ fn main() {
             if let Some(s) = arg_value("--lr") {
                 tcfg.lr = s.parse().unwrap_or(tcfg.lr);
             }
-            let mut env = boxed_env(&env_name);
-            let ret = ferroflow::td3::run(&tcfg, &mut *env);
+            let ret = if has_flag("--vec-train") {
+                let n_envs: usize = arg_value("--envs")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(8);
+                let envs: Vec<Box<dyn Env>> = (0..n_envs).map(|_| boxed_env(&env_name)).collect();
+                let mut venv = ferroflow::vec_env::VecEnv::new(envs);
+                ferroflow::td3::run_vec(&tcfg, &mut venv, has_flag("--par"))
+            } else {
+                let mut env = boxed_env(&env_name);
+                ferroflow::td3::run(&tcfg, &mut *env)
+            };
             println!("final avg episodic return: {:.1}", ret);
             return;
         }
@@ -139,8 +173,17 @@ fn main() {
             if let Some(s) = arg_value("--lr") {
                 scfg.policy_lr = s.parse().unwrap_or(scfg.policy_lr);
             }
-            let mut env = boxed_env(&env_name);
-            let ret = ferroflow::sac::run(&scfg, &mut *env);
+            let ret = if has_flag("--vec-train") {
+                let n_envs: usize = arg_value("--envs")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(8);
+                let envs: Vec<Box<dyn Env>> = (0..n_envs).map(|_| boxed_env(&env_name)).collect();
+                let mut venv = ferroflow::vec_env::VecEnv::new(envs);
+                ferroflow::sac::run_vec(&scfg, &mut venv, has_flag("--par"))
+            } else {
+                let mut env = boxed_env(&env_name);
+                ferroflow::sac::run(&scfg, &mut *env)
+            };
             println!("final avg episodic return: {:.1}", ret);
             return;
         }
