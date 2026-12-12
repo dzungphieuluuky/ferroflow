@@ -20,3 +20,16 @@ Artifacts: `artifacts/runs/pe37-batched-rollout-1797088514`.
 ## Stage B: resident update inputs (preregistered)
 
 Keep one immutable prepared rollout on the training device, including packed CFM path/time/observation features, velocity targets, original observations, old losses and returns. Gather rows by the shared driver's shuffled indices. Keep minibatch advantage normalization on the CPU in its existing arithmetic and order. Never reuse a cache across rollouts; clear it after the final epoch. Opt-in constructor enables Stage A and Stage B together. The logical persistent tensor byte budget is 64 MiB (not a claim about backend allocator or temporary peak usage); unsupported sizes fall back to ordinary uploads. No changes to FP32 optimizer, update count, sampling, RNG draws or policy version. Fixed-input indexed selection, gradient and parameter parity <=1e-5 Flex and <=1e-4 WGPU, including shuffled/duplicate indices, short minibatches and cache invalidation. Real environment smoke on both devices. Primary exploratory metric: median WGPU throughput >=1.10x Stage A, positive paired bootstrap lower bound, same five independent alternating pairs and short diagnostic configuration as EXP-032. Flex reported separately. Learning and formal performance gates remain outstanding.
+
+### Stage B results (EXP-033)
+
+All 20 runs independently reparsed. Workspace 81/81, Flex 13/13, hardware WGPU 3/3 tests passed. All 672 resident GPU gradient/parameter comparisons had zero absolute error.
+
+- wgpu: median 1.011157x, CI [0.9787973085351245, 1.060306430856362], CV 0.0314/0.0250, screen pass False.
+- flex: median 0.848010x, CI [0.7524962611767095, 0.9507282871948162], CV 0.0546/0.0624, screen pass False.
+
+Selected learning candidate: `wgpu-batched`. Artifacts: `artifacts/runs/pe37-resident-updates-1797089058`. Neither Stage A nor B is promoted to default.
+
+## PE-37 learning validation (preregistered)
+
+Reuse PE-36: five paired seeds, 204800 training transitions, 1600 updates, 11 snapshots, 30 held-out episodes per snapshot. Compare contemporary unbatched WGPU against Stage A and, only if Stage B passed its incremental performance screen, Stage B. Alternate pair order or balance three-mode order. Require identical initial actor hash and initial episode returns, finite snapshots, exact budgets, positive median learning gain, and paired final-return lower confidence bound >= minus the original fixed margin of 16.2736044. Report AUC, throughput, time-to-target censoring and snapshot parity. Stage B must also pass learning against Stage A. Pendulum screening only, not release or robotics validation.
