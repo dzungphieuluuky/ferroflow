@@ -3,9 +3,9 @@
 High-performance training and inference for reinforcement learning agents in Rust.
 
 Status: version 0.0.1 under active development.
-Default build is **100% `std`-only** (zero external dependencies) with optional features for MuJoCo (`--features mujoco`) and hardware-agnostic GPU compute (`--features gpu`, powered by `wgpu` on AMD Vulkan, NVIDIA Vulkan, Apple Metal, and DX12).
+Default build is **100% `std`-only** (zero external dependencies) with an optional MuJoCo feature (`--features mujoco`). Hardware-agnostic CPU/GPU training and inference via Burn live in `crates/gen-burn`.
 
-Sub-crates (namespace reservations): `ferroflow-core`, `ferroflow-envs`, `ferroflow-algos`, `ferroflow-runtime`.
+Companion runtime crate: `ferroflow-runtime`.
 
 ## Layout
 
@@ -14,7 +14,6 @@ Sub-crates (namespace reservations): `ferroflow-core`, `ferroflow-envs`, `ferrof
 - `src/vec_env.rs` - vectorized env wrapper (`VecEnv`) with autoreset and lazy persistent worker thread pool (`VecEnvPool`) for `--par`.
 - `src/mlp.rs` - hand-written MLP (`Tanh` / `ReLU` / `SiLU`), 8-wide SIMD dot products, 4-row blocked matmul, Padé `[7/6]` `fast_tanh`, stack-buffered `forward_eval`, Adam.
 - `src/backend.rs` - `PolicyBackend` trait decoupling PPO from the NN/optimizer implementation, plus `StdBackend`.
-- `src/gpu_backend.rs` - hardware-agnostic `WgpuBackend` (`--features gpu`, WGSL compute shaders for AMD/NVIDIA/Apple GPUs).
 - `src/replay.rs` - flat ring-buffer `ReplayBuffer` for off-policy algorithms.
 - `src/checkpoint.rs` - binary checkpoint save/load (weights, Adam moments, `adam_t`).
 - `src/ppo.rs` - PPO (single-env & `VecEnv`, truncation bootstrapping, running return norm, `target_kl` early stopping, generic over `PolicyBackend`).
@@ -24,17 +23,16 @@ Sub-crates (namespace reservations): `ferroflow-core`, `ferroflow-envs`, `ferrof
 - `src/vrpi.rs` - [VRPI](../docs/vrpi.md) fine-tuning, decoder selection and verified deployment.
 - `src/qf3.rs` - QF3 with a flow actor, filtered Q-gradients and TD3 replay and critics.
 - `src/fpo.rs` - FPO & FPO++ (SiLU `VelocityNet`, Euler sampler, Beta flow-time sampling, CFM Huber/MSE loss, PPO/SPO/ASPO surrogates, `run` & `run_vec`).
-- `src/main.rs` - CLI (`--algo ppo|dqn|td3|sac|qf3|vrpi|fpo|fpo++`, `--env pendulum|hopper|halfcheetah`, `--backend cpu|gpu`, `--vec-train`, `--par`, `--bench`, `--vec-bench`, `--vec-bench-par`, `--gpu-bench`, `--bench-suite`, `--save`, `--load`).
+- `src/main.rs` - CLI (`--algo ppo|dqn|td3|sac|qf3|vrpi|fpo|fpo++`, `--env pendulum|hopper|halfcheetah`, `--vec-train`, `--par`, `--bench`, `--vec-bench`, `--vec-bench-par`, `--bench-suite`, `--save`, `--load`).
 
 ## CPU learning screen
 
-From the workspace root, run the following commands. The screen uses the Rust trainers and a standard-library Python harness for logging and checking results.
+From the workspace root:
 
 ```bash
 cargo build --release --locked -p ferroflow
 target/release/ferroflow --algo qf3 --env pendulum --steps 20480 --seed 1
 target/release/ferroflow --algo vrpi --env pendulum --steps 24000 --seed 1
-python3 scripts/cpu_learning.py --jobs 5
 ```
 
 ## Build and Run
@@ -42,13 +40,13 @@ python3 scripts/cpu_learning.py --jobs 5
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
 
-# Zero-dep CPU build (uses rust/.cargo/config.toml -C target-cpu=native)
-(cd rust && cargo test --release && cargo build --release)
+# Zero-dep CPU build
+cargo test --release -p ferroflow && cargo build --release -p ferroflow
 
-# Full build with MuJoCo + hardware-agnostic wgpu GPU backend
+# Optional build with MuJoCo
 export MUJOCO_DOWNLOAD_DIR="$PWD/.mujoco-dl"
 export LD_LIBRARY_PATH="$PWD/.mujoco-dl/mujoco-3.17.0/lib"
-(cd rust && cargo test --release --features "mujoco,gpu" && cargo build --release --features "mujoco,gpu")
+cargo test --release -p ferroflow --features mujoco && cargo build --release -p ferroflow --features mujoco
 
 # Examples
 ./target/release/ferroflow --algo ppo --env pendulum --vec-train --envs 8 --rollout 128 --steps 512000 --lr 0.0005
@@ -56,8 +54,6 @@ export LD_LIBRARY_PATH="$PWD/.mujoco-dl/mujoco-3.17.0/lib"
 ./target/release/ferroflow --algo td3 --env pendulum --steps 50000
 ./target/release/ferroflow --algo sac --env pendulum --steps 50000
 ./target/release/ferroflow --algo fpo++ --env halfcheetah --vec-train --par --envs 8 --rollout 128 --steps 16384
-./target/release/ferroflow --vec-train --backend gpu --envs 64 --rollout 32 --steps 16384
-./target/release/ferroflow --gpu-bench
 ./target/release/ferroflow --bench-suite --env pendulum --steps 16384 --seeds 3
 ```
 

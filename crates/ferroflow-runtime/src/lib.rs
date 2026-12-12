@@ -10,10 +10,6 @@ mod ddim;
 pub use batching::*;
 #[cfg(feature = "diffusion")]
 pub use ddim::Ddim;
-#[cfg(feature = "gpu")]
-mod vulkan;
-#[cfg(feature = "gpu")]
-pub use vulkan::VulkanRunner;
 
 use std::io;
 use std::path::Path;

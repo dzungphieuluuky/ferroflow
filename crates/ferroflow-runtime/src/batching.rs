@@ -1,10 +1,6 @@
 //! One engine owns one immutable model, sampler convention and tensor shape.
 //! Mixed step counts share a forward pass via independent per-row clocks.
-#[cfg(feature = "gpu")]
-mod resident;
 use super::{FlowInferencePolicy, SamplerScratch, TIME_DIM};
-#[cfg(feature = "gpu")]
-pub use resident::*;
 use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

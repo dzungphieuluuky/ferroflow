@@ -116,38 +116,3 @@ fn reject_malformed_ffif() {
         Err(EngineError::Layout)
     ));
 }
-
-#[cfg(feature = "resident")]
-#[test]
-#[ignore = "requires hardware Vulkan"]
-fn export_to_resident_rollouts() {
-    use ferroflow_runtime::ResidentRunner;
-    let d = &Device::flex().autodiff();
-    let mut model = FlowMlp::from_ffif(&FlowInferencePolicy::new_seeded(2, 4, 16, 42), d)
-        .unwrap()
-        .train();
-    let obs = Tensor::from_data([[0.2f32, 0.4]], d);
-    let noise = Tensor::full([1, 2, 2], 0.1, d);
-    let loss = model
-        .sample_from_noise(&obs, noise.clone(), 4)
-        .square()
-        .mean();
-    let g = GradientsParams::from_grads(loss.backward(), &model);
-    model = AdamConfig::new().init().step(0.001, model, g);
-    let runner = ResidentRunner::new(&model.valid().to_ffif(), 2, 3).unwrap();
-    let mut e = runner.engine(3, Admission::Continuous).unwrap();
-    for k in [4, 8, 5] {
-        e.submit(k, &[0.2, 0.4], &[0.1; 4], k as usize).unwrap();
-    }
-    let mut out = [0.; 4];
-    let mut done = 0;
-    while e.advance(32).unwrap() > 0 {
-        while let Some(event) = e.poll(&mut out).unwrap() {
-            assert_eq!(event.outcome, Outcome::Completed);
-            let expected = flat(model.sample_from_noise(&obs, noise.clone(), event.steps));
-            assert!(out.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-4));
-            done += 1;
-        }
-    }
-    assert_eq!(done, 3);
-}

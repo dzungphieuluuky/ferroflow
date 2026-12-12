@@ -2,7 +2,8 @@
 //!
 //! Status: under active development. Version 0.0.1 reserves the crate namespace.
 //! CPU trainers use analytic environments and manual backpropagation.
-//! The `mujoco` and `gpu` features enable optional simulation and compute backends.
+//! Optional MuJoCo simulation is enabled via the `mujoco` feature;
+//! backend-agnostic CPU/GPU training lives in `gen-burn`.
 
 pub mod backend;
 pub mod checkpoint;
@@ -12,8 +13,6 @@ pub mod dqn;
 pub mod env;
 pub mod fpo;
 pub mod gen_policy;
-#[cfg(feature = "gpu")]
-pub mod gpu_backend;
 #[cfg(feature = "mujoco")]
 pub mod hopper;
 pub mod mlp;

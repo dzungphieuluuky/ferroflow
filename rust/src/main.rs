@@ -82,17 +82,6 @@ fn main() {
     cfg.load_checkpoint = arg_value("--load");
     cfg.save_checkpoint = arg_value("--save");
     let env_name = arg_value("--env").unwrap_or_else(|| "pendulum".to_string());
-    if has_flag("--gpu-bench") {
-        #[cfg(feature = "gpu")]
-        {
-            ferroflow::gpu_backend::run_gpu_bench();
-            return;
-        }
-        #[cfg(not(feature = "gpu"))]
-        {
-            panic!("--gpu-bench requires build with --features gpu");
-        }
-    }
     let algo = arg_value("--algo").unwrap_or_else(|| "ppo".to_string());
     match algo.as_str() {
         "vrpi" => {
@@ -342,27 +331,7 @@ fn main() {
         cfg.parallel_steps = has_flag("--par");
         let envs = environments(&env_name, option("--envs", 8));
         let mut venv = ferroflow::vec_env::VecEnv::new(envs);
-        let final_ret = if arg_value("--backend").as_deref() == Some("gpu") {
-            #[cfg(feature = "gpu")]
-            {
-                let mut rng = Rng::new(cfg.seed);
-                let mut gbe = ferroflow::gpu_backend::WgpuBackend::new(
-                    &mut rng,
-                    venv.obs_dim(),
-                    venv.act_dim(),
-                    venv.act_bound(),
-                )
-                .expect("init WgpuBackend");
-                println!("using gpu backend: {}", gbe.device_summary());
-                ppo::run_vec_with_backend(&cfg, &mut venv, &mut gbe, &mut rng)
-            }
-            #[cfg(not(feature = "gpu"))]
-            {
-                panic!("--backend gpu requires build with --features gpu")
-            }
-        } else {
-            ppo::run_vec(&cfg, &mut venv)
-        };
+        let final_ret = ppo::run_vec(&cfg, &mut venv);
         println!("final avg episodic return: {:.1}", final_ret);
         return;
     }

@@ -1,23 +1,24 @@
 # Train with Burn and deploy through FerroFlow
 
-Enable a backend in `gen-burn`. Burn 0.22 uses `Tensor<D>` and chooses the backend from the tensor's `Device`. The default workspace compiles this crate with no dependencies. The native Rust trainers, CPU inference and resident Vulkan execution remain available independently.
+Enable one or more backends in `gen-burn`. Burn 0.22 uses `Tensor<D>` and chooses the backend dynamically from the tensor's `Device`. The default workspace compiles this crate with no dependencies.
 
 | Feature | Device | Use |
 |---|---|---|
-| `cpu` | `Device::flex()` | Portable CPU training and testing |
-| `wgpu` | `Device::wgpu(DeviceKind::DefaultDevice)` | WGPU training or inference |
-| `cuda` | `Device::cuda(0)` | NVIDIA backend, requires CUDA and the CubeCL LLVM toolchain |
+| `cpu` | `Device::flex()` | Portable CPU training and inference |
+| `wgpu` | `Device::wgpu(DeviceKind::DefaultDevice)` | Cross-vendor GPU (AMD Radeon, NVIDIA, Metal, DX12) |
+| `vulkan` | `Device::vulkan(DeviceKind::DefaultDevice)` | Direct Vulkan backend (AMD Radeon, NVIDIA, Intel) |
+| `rocm` | `Device::rocm(0)` | Native AMD ROCm/HIP backend |
+| `cuda` | `Device::cuda(0)` | Native NVIDIA CUDA backend |
+| `metal` | `Device::metal(DeviceKind::DefaultDevice)` | Native Apple Metal backend |
 | `autotune` | Combine with a GPU feature | Let Burn benchmark kernel choices at runtime |
-| `resident` | Combine with `cpu` for the deployment test | Enable the native runtime's GPU feature |
 
 ## First run
 
-From the repository root, use a Python environment with PyTorch for the independent reference check.
+From the repository root:
 
 ```bash
 cargo test --locked -p gen-burn --features cpu
-cargo run --locked -p gen-burn --features cpu --example burn_lab -- cpu bench /tmp/policy.ffif > /tmp/cpu.txt
-python scripts/burn_parity.py cpu /tmp/cpu.txt
+cargo run --locked -p gen-burn --features cpu --example burn_lab -- cpu bench /tmp/policy.ffif
 ```
 
 For a GPU, replace the feature and first argument with `wgpu` or `cuda`. The `integrated` argument selects WGPU integrated adapter zero. The [example](examples/burn_lab.rs) exercises fixed-noise sampling, masked objectives, gradient comparisons, continuous batching, Adam updates and trained export. Omitting `bench` runs only the numerical fixtures and sampler check.
@@ -54,10 +55,6 @@ Import a seeded model or existing weights with `FlowMlp::from_ffif(&policy, &dev
 
 `GenerativePolicy`, `VelocityField` and `StochasticTransition` expose independent capabilities. A black-box sampler can implement only `sample_from_noise`. The differentiable Euler solver accepts any velocity field. The FFIF adapter flattens H × D and concatenates eight sinusoidal features and the observation.
 
-For mixed K, pass `model.runner(batch)?` to the [continuous scheduler](../ferroflow-runtime/README.md). This takes a frozen snapshot. Each tick crosses the host boundary. To keep sampling on the GPU, call `model.valid().to_ffif()` once per refresh and use [ResidentRunner](../ferroflow-runtime/README.md#gpu-resident-euler-sampling) with a compatible two-hidden-layer SiLU model. This copies weights between runtimes once per refresh. Never change the model of an in-flight request.
-
-```bash
-cargo test --locked -p gen-burn --features cpu,resident --test training -- --include-ignored
-```
+For mixed K, pass `model.runner(batch)?` to the [continuous scheduler](../ferroflow-runtime/README.md). This freezes a snapshot on the model's Burn device. For dependency-free CPU serving, call `model.valid().to_ffif()` and load the `FFIF` policy in `ferroflow-runtime`. Never change the model of an in-flight request.
 
 See [PE-31 measurements and reproduction](../../docs/burn-training.md).

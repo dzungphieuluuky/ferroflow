@@ -10,9 +10,11 @@ default = []
 training = ["dep:burn", "dep:ferroflow-runtime"]
 cpu = ["training", "burn/flex"]
 wgpu = ["training", "burn/wgpu"]
+vulkan = ["training", "burn/vulkan"]
+rocm = ["training", "burn/rocm"]
 cuda = ["training", "burn/cuda"]
+metal = ["training", "burn/metal"]
 autotune = ["training", "burn/autotune"]
-resident = ["dep:ferroflow-runtime", "ferroflow-runtime/gpu"]
 
 [dependencies]
 burn = { version = "=0.22.0", optional = true, default-features = false, features = ["std", "optim"] }

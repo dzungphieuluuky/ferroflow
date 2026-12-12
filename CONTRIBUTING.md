@@ -11,11 +11,11 @@ cargo xtask bench run --workload W0 --seed 42
 
 Keep the default CPU build dependency-light. Gate simulator or GPU changes behind the corresponding Cargo feature. Include a focused regression test with a bug fix.
 
-For training changes, rebuild the release binary and run the affected algorithms through the [learning harness](scripts/cpu_learning.py). For example, to check PPO, run
+For training changes, rebuild the release binary and verify the affected algorithms across seeds, plus the Burn backend checks:
 
 ```bash
 cargo build --release --locked -p ferroflow
-python3 scripts/cpu_learning.py --algos ppo
+cargo test --locked -p gen-burn --features cpu
 ```
 
 For performance changes, identify the baseline revision, [workload](benchmarks/workloads), hardware, seeds, measurement boundary, and acceptance criteria. Include the reproduction commands, raw results, and limitations in the pull request. Keep generated logs and checkpoints under `artifacts/runs/`.

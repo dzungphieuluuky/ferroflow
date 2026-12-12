@@ -220,9 +220,17 @@ fn main() {
         Some("wgpu") => Device::wgpu(DeviceKind::DefaultDevice),
         #[cfg(feature = "wgpu")]
         Some("integrated") => Device::wgpu(DeviceKind::IntegratedGpu(0)),
+        #[cfg(feature = "wgpu")]
+        Some("discrete") => Device::wgpu(DeviceKind::DiscreteGpu(0)),
+        #[cfg(feature = "vulkan")]
+        Some("vulkan") => Device::vulkan(DeviceKind::DefaultDevice),
+        #[cfg(feature = "rocm")]
+        Some("rocm") => Device::rocm(0),
         #[cfg(feature = "cuda")]
         Some("cuda") => Device::cuda(0),
-        _ => panic!("choose an enabled device: cpu, wgpu or cuda"),
+        #[cfg(feature = "metal")]
+        Some("metal") => Device::metal(DeviceKind::DefaultDevice),
+        _ => panic!("choose an enabled device: cpu, wgpu, integrated, discrete, vulkan, rocm, cuda, or metal"),
     };
     eprintln!("device {device:?}");
     fixtures(&device);
