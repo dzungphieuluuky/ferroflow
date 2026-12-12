@@ -412,6 +412,8 @@ pub trait FpoBackend {
     fn values(&self, observations: &[f32], batch: usize) -> Vec<f32>;
     fn cfm_losses(&self, cfg: &Config, samples: FpoSamples<'_>, frozen: bool) -> Vec<f32>;
     fn freeze_old(&mut self);
+    /// Complete queued backend work before timing or evaluation boundaries.
+    fn synchronize(&self) {}
     fn update(&mut self, cfg: &Config, batch: FpoBatch<'_>, lr: f32);
 }
 
@@ -585,6 +587,7 @@ fn train_backend<B: FpoBackend>(
     let mut storage =
         TrajectoryStorage::new(RolloutShape::new(steps_per_env, n_envs, od, ad).unwrap());
     let mut updates = 0usize;
+    backend.synchronize();
     let start = Instant::now();
     let mut observer_time = std::time::Duration::ZERO;
     let t = Instant::now();
@@ -723,6 +726,7 @@ fn train_backend<B: FpoBackend>(
             }
         }
 
+        backend.synchronize();
         let t = Instant::now();
         observe(&backend, (iter + 1) * batch, updates, rollout.average());
         observer_time += t.elapsed();

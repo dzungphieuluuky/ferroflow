@@ -142,3 +142,5 @@ Bprev `07af584`. PE-35 screen EXP-029 is recorded but not a generative RL baseli
 **PE-36 stage A:** Native shared-driver extraction passed 12 fixed trajectory probes and all 288 update trace comparisons. Production workspace formatting, strict Clippy and tests passed. Burn backend not yet integrated.
 
 **PE-36 stage B objective:** CPU scalar-oracle screen passed all 30 FPO++ configurations, including explicit clamp/tie derivatives and stop-gradient checks. Optional rl feature only; full actor-critic and device-resident optimizer integration pending.
+
+**PE-36 stage C:** Burn FPO++ actor-critic adapter passed CPU fixed-batch gradient/Adam parity and actual vectorized Pendulum smoke. Optional feature only. WGPU hardware parity, matched multi-seed learning and sustained throughput remain open.

@@ -54,7 +54,7 @@ pub fn solve_euler<F: VelocityField + ?Sized>(
 /// Trainable FFIF SiLU policy. Parameters use Burn's [input, output] layout.
 #[derive(Module, Debug)]
 pub struct FlowMlp {
-    layers: Vec<Linear>,
+    pub(crate) layers: Vec<Linear>,
     observation: usize,
     latent: usize,
     frequencies: Tensor<2>,

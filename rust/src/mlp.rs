@@ -79,6 +79,10 @@ impl Lin {
             *v = 0.0;
         }
     }
+    /// Read-only weight and bias gradients, in native output-major layout.
+    pub fn gradients(&self) -> (&[f32], &[f32]) {
+        (&self.gw, &self.gb)
+    }
     pub fn grad_norm_sq(&self) -> f32 {
         let mut s = 0.0f32;
         for v in self.gw.iter() {
