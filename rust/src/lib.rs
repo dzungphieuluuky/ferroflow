@@ -9,6 +9,7 @@ pub mod checkpoint;
 pub mod dqn;
 pub mod env;
 pub mod fpo;
+pub mod gen_policy;
 #[cfg(feature = "gpu")]
 pub mod gpu_backend;
 #[cfg(feature = "mujoco")]

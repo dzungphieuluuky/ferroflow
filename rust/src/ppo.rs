@@ -514,4 +514,36 @@ mod tests {
         assert!(adv[2] == 1.0);
         assert!(ret[0] == 3.0);
     }
+
+    #[test]
+    fn old_policy_ratio_is_one_at_unchanged_params() {
+        use crate::backend::{PolicyBackend, PpoBatch, PpoUpdateParams, StdBackend};
+        let mut rng = Rng::new(7);
+        let mut be = StdBackend::new(&mut rng, 3, 1, vec![2.0]);
+        let obs = vec![0.1, -0.2, 0.3, -0.4, 0.5, -0.6];
+        let (act, logp, val) = be.act_batch(&mut rng, &obs, 2);
+        let batch = PpoBatch {
+            batch_size: 2,
+            obs: &obs,
+            act: &act,
+            old_logp: &logp,
+            old_val: &val,
+            adv: &[1.0, -1.0],
+            ret: &val,
+        };
+        let params = PpoUpdateParams {
+            lr: 0.0,
+            clip: 0.2,
+            vf_coef: 0.5,
+            ent_coef: 0.0,
+            max_grad_norm: 0.5,
+            clip_vloss: false,
+        };
+        let st = be.ppo_update(&batch, &params);
+        assert!(
+            st.approx_kl.abs() < 1e-6,
+            "expected ~0 KL, got {}",
+            st.approx_kl
+        );
+    }
 }

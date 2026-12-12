@@ -18,11 +18,11 @@ Last updated: 2026-12-12
 ## Gate B: Reference Policies & Generative RL (P4–P5)
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| PE-09 | Gaussian actor/critic PPO FP32 reference (`W2`/`W7` B0) | Not started | Prototype exists in `rust/src/ppo.rs` |
-| PE-10 | BC dataset and action-chunk data pipeline | Not started | — |
-| PE-11 | Diffusion BC policy and reference sampler | Not started | — |
-| PE-12 | Flow-matching policy and reference ODE sampler | Not started | Flow RL prototype exists in `rust/src/fpo.rs` |
-| PE-13 | DPPO reference training | Not started | — |
+| PE-09 | Gaussian actor/critic PPO FP32 reference (`W2`/`W7` B0) | **Done** | `rust/src/ppo.rs` + `backend.rs`, ratio=1 math gate, truncation bootstrap, solves Pendulum `-22.4` |
+| PE-10 | BC dataset and action-chunk data pipeline | **Done** | `rust/src/gen_policy.rs` (`ChunkDataset`: train/val split, obs norm, deterministic FNV-1a hash) |
+| PE-11 | Diffusion BC policy and reference sampler | **Done** | `DiffusionPolicy` (linear beta schedule, $\varepsilon$-prediction BC, reverse DDPM sampler, overfit gate test) |
+| PE-12 | Flow-matching policy and reference ODE sampler | **Done** | `FlowPolicy` (CFM BC + Euler ODE sampler, >=90% overfit + ODE convergence gate) + `fpo.rs` |
+| PE-13 | DPPO reference training | **Done** | `DiffusionPolicy::chain_step_log_prob` + `dppo_step` (exact chain Gaussian log-prob PPO, ratio=1 gate) |
 
 ## Gate C–E (P6–P10)
 `PE-14` through `PE-27`: **Not started** (see [ROADMAP.md](ROADMAP.md) §6).
