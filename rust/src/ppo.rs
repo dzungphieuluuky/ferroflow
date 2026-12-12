@@ -190,7 +190,39 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
 ) -> f32 {
     train(cfg, Envs::Batch(venv, cfg.parallel_steps), backend, rng)
 }
+/// Exact-budget PPO with a read-only observer at initialization and after every update.
+/// The observer owns any evaluation environments and RNGs; its time is excluded
+/// from the reported training time. The ordinary PPO entry points retain their
+/// historical full-rollout budget behavior.
+pub fn run_vec_observed(
+    cfg: &Config,
+    venv: &mut crate::vec_env::VecEnv,
+    backend: &mut StdBackend,
+    rng: &mut Rng,
+    observe: impl FnMut(&StdBackend, usize, f64),
+) -> f32 {
+    train_observed(
+        cfg,
+        Envs::Batch(venv, cfg.parallel_steps),
+        backend,
+        rng,
+        true,
+        observe,
+    )
+}
+
 fn train<B: PolicyBackend>(cfg: &Config, envs: Envs<'_>, backend: &mut B, rng: &mut Rng) -> f32 {
+    train_observed(cfg, envs, backend, rng, false, |_, _, _| {})
+}
+
+fn train_observed<B: PolicyBackend>(
+    cfg: &Config,
+    envs: Envs<'_>,
+    backend: &mut B,
+    rng: &mut Rng,
+    exact_budget: bool,
+    mut observe: impl FnMut(&B, usize, f64),
+) -> f32 {
     let (od, ad, n_envs) = envs.shape();
     let single = envs.single();
     assert_eq!(backend.obs_dim(), od, "backend obs dim mismatch");
@@ -203,7 +235,16 @@ fn train<B: PolicyBackend>(cfg: &Config, envs: Envs<'_>, backend: &mut B, rng: &
     let (mut rollout, mut obs) = Collector::start(envs, rng);
     let steps_per_env = cfg.rollout_steps;
     let batch = steps_per_env * n_envs;
-    let total_iters = cfg.total_steps / batch;
+    let total_iters = if exact_budget {
+        assert!(n_envs > 0 && steps_per_env > 0 && cfg.minibatch > 0 && cfg.epochs > 0);
+        assert!(
+            cfg.total_steps > 0 && cfg.total_steps.is_multiple_of(n_envs),
+            "exact budget must be a positive multiple of environment count"
+        );
+        cfg.total_steps.div_ceil(batch)
+    } else {
+        cfg.total_steps / batch
+    };
     let mut global = 0usize;
     let mut rew_norm = RewardNormalizer::new(n_envs, cfg.gamma);
     let mut storage =
@@ -212,8 +253,28 @@ fn train<B: PolicyBackend>(cfg: &Config, envs: Envs<'_>, backend: &mut B, rng: &
     let mut order: Vec<usize> = (0..batch).collect();
     let (mut logps, mut vals) = (vec![0.], vec![0.]);
     let start = Instant::now();
+    let mut observer_time = std::time::Duration::ZERO;
+    if exact_budget {
+        let t = Instant::now();
+        observe(backend, 0, 0.0);
+        observer_time += t.elapsed();
+    }
     for iter in 0..total_iters {
-        for step in 0..steps_per_env {
+        let steps_this = if exact_budget {
+            steps_per_env.min((cfg.total_steps - global) / n_envs)
+        } else {
+            steps_per_env
+        };
+        let batch = steps_this * n_envs;
+        if steps_this != steps_per_env {
+            storage =
+                TrajectoryStorage::new(RolloutShape::new(steps_this, n_envs, od, ad).unwrap());
+            // The preceding order is a shuffled permutation of a larger batch.
+            // Rebuild it rather than truncating to potentially invalid indices.
+            order.clear();
+            order.extend(0..batch);
+        }
+        for step in 0..steps_this {
             // Scalar backends may implement act and act_batch differently.
             let actions;
             if single {
@@ -221,7 +282,23 @@ fn train<B: PolicyBackend>(cfg: &Config, envs: Envs<'_>, backend: &mut B, rng: &
             } else {
                 (actions, logps, vals) = backend.act_batch(rng, &obs, n_envs);
             }
+            if exact_budget {
+                assert!(
+                    obs.iter()
+                        .chain(&actions)
+                        .chain(&logps)
+                        .chain(&vals)
+                        .all(|v| v.is_finite()),
+                    "nonfinite policy rollout"
+                );
+            }
             let next = rollout.step(&actions, rng, None);
+            if exact_budget {
+                assert!(
+                    next.iter().chain(&rollout.rewards).all(|v| v.is_finite()),
+                    "nonfinite environment rollout"
+                );
+            }
             if cfg.norm_reward {
                 for (i, r) in rollout.rewards.iter_mut().enumerate() {
                     *r = rew_norm.normalize(i, *r, rollout.dones[i] == 1.);
@@ -252,6 +329,16 @@ fn train<B: PolicyBackend>(cfg: &Config, envs: Envs<'_>, backend: &mut B, rng: &
         storage
             .compute_gae(&last_values, cfg.gamma, cfg.gae_lambda)
             .unwrap();
+        if exact_budget {
+            assert!(
+                last_values
+                    .iter()
+                    .chain(&storage.adv)
+                    .chain(&storage.ret)
+                    .all(|v| v.is_finite()),
+                "nonfinite PPO targets"
+            );
+        }
         let lr_now = cfg.lr * (1.0 - iter as f32 / total_iters as f32);
         let params = PpoUpdateParams {
             lr: lr_now,
@@ -270,6 +357,14 @@ fn train<B: PolicyBackend>(cfg: &Config, envs: Envs<'_>, backend: &mut B, rng: &
                 let end = (start_idx + cfg.minibatch).min(batch);
                 let mb = &order[start_idx..end];
                 let st = update_minibatch(backend, &storage, &mut mb_scratch, mb, &params);
+                if exact_budget {
+                    assert!(
+                        [st.pg_loss, st.vf_loss, st.entropy, st.approx_kl]
+                            .iter()
+                            .all(|v| v.is_finite()),
+                        "nonfinite PPO update"
+                    );
+                }
                 kl_sum += st.approx_kl;
                 mb_count += 1;
                 start_idx = end;
@@ -279,6 +374,12 @@ fn train<B: PolicyBackend>(cfg: &Config, envs: Envs<'_>, backend: &mut B, rng: &
                     break;
                 }
             }
+        }
+        if exact_budget {
+            let train_s = start.elapsed().saturating_sub(observer_time).as_secs_f64();
+            let t = Instant::now();
+            observe(backend, global, train_s);
+            observer_time += t.elapsed();
         }
         if iter % 10 == 9 || iter + 1 == total_iters {
             let mean_ret = rollout.average();
@@ -297,9 +398,12 @@ fn train<B: PolicyBackend>(cfg: &Config, envs: Envs<'_>, backend: &mut B, rng: &
                 mean_ret,
                 v_mse,
                 backend.log_std_mean(),
-                start.elapsed().as_secs_f64()
+                start.elapsed().saturating_sub(observer_time).as_secs_f64()
             );
         }
+    }
+    if exact_budget {
+        assert_eq!(global, cfg.total_steps);
     }
     if let Some(p) = &cfg.save_checkpoint {
         backend
@@ -380,6 +484,79 @@ mod tests {
         };
         let ret = run_vec(&cfg, &mut venv);
         assert!(ret.is_finite());
+    }
+
+    fn observed_test_env() -> crate::vec_env::VecEnv {
+        use crate::env::Pendulum;
+        crate::vec_env::VecEnv::new(
+            (0..4)
+                .map(|_| Box::new(Pendulum::new(200)) as Box<dyn Env>)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn observed_training_preserves_full_rollout_updates() {
+        let cfg = Config {
+            total_steps: 128,
+            rollout_steps: 16,
+            epochs: 1,
+            minibatch: 16,
+            ..Default::default()
+        };
+        let mut a = observed_test_env();
+        let mut b = observed_test_env();
+        let mut ra = Rng::new(cfg.seed);
+        let mut rb = Rng::new(cfg.seed);
+        let mut ba = StdBackend::new(&mut ra, a.obs_dim(), a.act_dim(), a.act_bound());
+        let mut bb = StdBackend::new(&mut rb, b.obs_dim(), b.act_dim(), b.act_bound());
+        let legacy = run_vec_with_backend(&cfg, &mut a, &mut ba, &mut ra);
+        let mut observed = Vec::new();
+        let result = run_vec_observed(&cfg, &mut b, &mut bb, &mut rb, |policy, steps, seconds| {
+            assert!(seconds.is_finite() && seconds >= 0.0);
+            let mut independent_rng = Rng::new(99991);
+            let _ = policy.act(&mut independent_rng, &[0.0, 1.0, 0.0]);
+            observed.push(steps);
+        });
+        assert_eq!(observed, [0, 64, 128]);
+        assert_eq!(legacy.to_bits(), result.to_bits());
+        assert_eq!(ra.next_u64(), rb.next_u64());
+        assert_eq!(ba.adam_t.to_bits(), bb.adam_t.to_bits());
+        assert_eq!(ba.net.log_std.to_bits(), bb.net.log_std.to_bits());
+        for (la, lb) in ba
+            .net
+            .actor
+            .layers
+            .iter()
+            .chain(&ba.net.critic.layers)
+            .zip(bb.net.actor.layers.iter().chain(&bb.net.critic.layers))
+        {
+            assert_eq!(la.w, lb.w);
+            assert_eq!(la.b, lb.b);
+            assert_eq!(la.mw, lb.mw);
+            assert_eq!(la.vw, lb.vw);
+        }
+    }
+
+    #[test]
+    fn observed_training_collects_final_partial_rollout() {
+        let cfg = Config {
+            total_steps: 132,
+            rollout_steps: 16,
+            epochs: 1,
+            minibatch: 16,
+            ..Default::default()
+        };
+        let mut env = observed_test_env();
+        let mut rng = Rng::new(cfg.seed);
+        let mut backend = StdBackend::new(&mut rng, env.obs_dim(), env.act_dim(), env.act_bound());
+        let mut steps = Vec::new();
+        let ret = run_vec_observed(&cfg, &mut env, &mut backend, &mut rng, |_, n, _| {
+            steps.push(n)
+        });
+        assert_eq!(steps, [0, 64, 128, 132]);
+        assert!(ret.is_finite());
+        assert_eq!(backend.adam_t, 10.0);
     }
 
     #[test]
