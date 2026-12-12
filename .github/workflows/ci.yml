@@ -18,3 +18,19 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo xtask bench run --workload W0 --seed 42
+
+  python-cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo fmt --manifest-path bindings/python/Cargo.toml -- --check
+      - run: cargo clippy --manifest-path bindings/python/Cargo.toml --locked --all-targets -- -D warnings
+      - run: python -m pip install './bindings/python[datasets]'
+      - run: python bindings/python/test_smoke.py

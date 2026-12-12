@@ -82,7 +82,7 @@ impl ChunkDataset {
     }
 }
 
-fn time_embed(t: f32) -> [f32; TIME_DIM] {
+pub fn time_embed(t: f32) -> [f32; TIME_DIM] {
     let mut out = [0.0f32; TIME_DIM];
     let half = TIME_DIM / 2;
     for i in 0..half {

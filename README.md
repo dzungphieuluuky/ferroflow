@@ -2,6 +2,18 @@
 
 FerroFlow is a Rust workspace for training reinforcement learning agents, fine-tuning flow policies, and measuring inference latency. The default CPU trainer uses the Rust standard library, with hand-written neural networks, backpropagation, and Adam. MuJoCo and GPU support are optional.
 
+## Generative robotics API
+
+[Start with the research guide](docs/generative-api.md) for Rust examples, Python installation, tensor layouts, equations, gradient conventions, and [CPU benchmark results](docs/generative-api.md#cpu-measurements). Supply exact latent noise, compare solvers on a frozen flow, or replan an action chunk while preserving committed commands.
+
+```bash
+cargo run --release -p gen-reference --example replan
+cargo run --release -p gen-reference --example learning
+python3 scripts/research_smoke.py
+```
+
+The learning example runs six small conditional bandit experiments. The optional Python wheel exposes CPU inference and low-dimensional dataset readers. The examples use synthetic inputs and require no robot or GPU.
+
 ## Train your first policy
 
 Run these commands from the repository root with Rust installed through rustup. The [toolchain file](rust-toolchain.toml) pins the compiler version.

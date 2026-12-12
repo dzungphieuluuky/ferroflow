@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "rust",
+    "crates/gen-*",
     "crates/ferroflow-core",
     "crates/ferroflow-envs",
     "crates/ferroflow-algos",
