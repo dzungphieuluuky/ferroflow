@@ -1,0 +1,19 @@
+{
+  "id": "dzung271828/ferroflow-gate-c-rtx-pro-6000",
+  "title": "FerroFlow Gate C RTX PRO 6000",
+  "code_file": "ferroflow_gate_c_rtx6000.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_internet": "false",
+  "machine_shape": "NvidiaRtxPro6000",
+  "competition_sources": [
+    "generalist-gaming-agent"
+  ],
+  "dataset_sources": [],
+  "kernel_sources": [
+    "springlaugh/phase-4b-toolchain-t4"
+  ],
+  "model_sources": []
+}

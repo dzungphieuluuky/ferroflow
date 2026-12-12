@@ -8,4 +8,8 @@ repository = "https://github.com/dzungphieuluuky/ferroflow"
 keywords = ["reinforcement", "inference", "robotics"]
 categories = ["algorithms", "science::robotics"]
 
+[[bin]]
+name = "ferroflow-serve"
+path = "src/main.rs"
+
 [dependencies]

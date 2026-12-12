@@ -1,10 +1,13 @@
 //! FerroFlow developer CLI (`cargo xtask ...`): minimal, fast, std-only
 //! workload runner (W0/W4) and paired bootstrap comparator (ROADMAP.md §2.3).
 
-use ferroflow::env::Rng;
+use ferroflow::backend::{PolicyBackend, PpoBatch, PpoUpdateParams, StdBackend};
+use ferroflow::env::{Env, Pendulum, Rng};
 use ferroflow::fpo::VelocityNet;
+use ferroflow::gen_policy::FlowPolicy;
 use ferroflow::storage::{RolloutShape, TrajectoryStorage};
 use ferroflow::telemetry::proc_rss_kb;
+use ferroflow::vec_env::VecEnv;
 use ferroflow_runtime::{FlowInferencePolicy, SamplerScratch};
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,6 +20,7 @@ fn usage() {
         "Usage:
   cargo xtask bench run --workload <W0..W7> [--config <path>] [--seed <u64>] [--reps <N>]
   cargo xtask bench compare --baseline <run_id> --candidate <run_id>
+  cargo xtask soak [--seconds <u64>]
   cargo xtask validate --suite <numerical|learning>
   cargo xtask profile --workload <W0..W7> --tool <perf|nsys|ncu|flamegraph>
   cargo xtask check"
@@ -229,6 +233,119 @@ fn bench_w0(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
     (cold_ms, samples)
 }
 
+/// W1: Parallel simulator-only stepping (`VecEnvPool`, env_steps/s).
+fn bench_w1(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec<f64>) {
+    let n: usize = cfg.get("n_envs").and_then(|v| v.parse().ok()).unwrap_or(8);
+    let steps: usize = cfg.get("steps").and_then(|v| v.parse().ok()).unwrap_or(500);
+    let t_cold = Instant::now();
+    let envs: Vec<Box<dyn Env>> = (0..n)
+        .map(|_| Box::new(Pendulum::new(200)) as Box<dyn Env>)
+        .collect();
+    let mut ve = VecEnv::new(envs);
+    let mut rng = Rng::new(seed);
+    let _ = ve.reset_all(&mut rng);
+    let zero = vec![0.0f32; n * ve.act_dim()];
+    let _ = ve.step_batch_par(&zero, &mut rng);
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+    let mut samples = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        let t0 = Instant::now();
+        for _ in 0..steps {
+            let _ = std::hint::black_box(ve.step_batch_par(&zero, &mut rng));
+        }
+        samples.push((n * steps) as f64 / t0.elapsed().as_secs_f64());
+    }
+    (cold_ms, samples)
+}
+
+/// W2: Gaussian PPO update throughput (`StdBackend::ppo_update`, transitions/s).
+fn bench_w2(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec<f64>) {
+    let mb: usize = cfg
+        .get("minibatch")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
+    let mut rng = Rng::new(seed);
+    let mut be = StdBackend::new(&mut rng, 17, 6, vec![1.0; 6]);
+    let obs: Vec<f32> = (0..mb * 17).map(|_| rng.uniform(-1.0, 1.0)).collect();
+    let (act, lp, val) = be.act_batch(&mut rng, &obs, mb);
+    let adv: Vec<f32> = (0..mb).map(|_| rng.uniform(-1.0, 1.0)).collect();
+    let ret: Vec<f32> = (0..mb).map(|_| rng.uniform(-1.0, 1.0)).collect();
+    let batch = PpoBatch {
+        batch_size: mb,
+        obs: &obs,
+        act: &act,
+        old_logp: &lp,
+        old_val: &val,
+        adv: &adv,
+        ret: &ret,
+    };
+    let params = PpoUpdateParams {
+        lr: 3e-4,
+        clip: 0.2,
+        vf_coef: 0.5,
+        ent_coef: 0.0,
+        max_grad_norm: 0.5,
+        clip_vloss: false,
+    };
+
+    let t_cold = Instant::now();
+    let _ = be.ppo_update(&batch, &params);
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+    for _ in 0..3 {
+        let _ = be.ppo_update(&batch, &params);
+    }
+
+    let inner = 10usize;
+    let mut samples = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        let t0 = Instant::now();
+        for _ in 0..inner {
+            let _ = std::hint::black_box(be.ppo_update(&batch, &params));
+        }
+        samples.push((mb * inner) as f64 / t0.elapsed().as_secs_f64());
+    }
+    (cold_ms, samples)
+}
+
+/// W3: Generative BC velocity update (`FlowPolicy::train_step`, chunks/s).
+fn bench_w3(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec<f64>) {
+    let od: usize = cfg
+        .get("obs_dim")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    let ad: usize = cfg
+        .get("act_dim")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let h: usize = cfg
+        .get("horizon")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let width: usize = cfg.get("width").and_then(|v| v.parse().ok()).unwrap_or(64);
+    let batch: usize = cfg.get("batch").and_then(|v| v.parse().ok()).unwrap_or(32);
+    let cd = ad * h;
+    let mut rng = Rng::new(seed);
+    let mut fp = FlowPolicy::new(&mut rng, od, cd, width);
+    let obs: Vec<f32> = (0..batch * od).map(|_| rng.uniform(-1.0, 1.0)).collect();
+    let chk: Vec<f32> = (0..batch * cd).map(|_| rng.uniform(-1.0, 1.0)).collect();
+
+    let t_cold = Instant::now();
+    let _ = fp.train_step(&obs, &chk, batch, 3e-4, &mut rng);
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+    let inner = 4usize;
+    let mut samples = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        let t0 = Instant::now();
+        for _ in 0..inner {
+            let _ = std::hint::black_box(fp.train_step(&obs, &chk, batch, 3e-4, &mut rng));
+        }
+        samples.push((batch * inner) as f64 / t0.elapsed().as_secs_f64());
+    }
+    (cold_ms, samples)
+}
+
 /// W4: Flow velocity ODE sampling (chunks/s, fixed NFE = k_steps).
 fn bench_w4(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec<f64>) {
     let od: usize = cfg
@@ -378,6 +495,18 @@ fn cmd_bench(args: &[String]) -> ExitCode {
                     let (c, s) = bench_w0(&cfg, seed, reps);
                     ("OK", c, s)
                 }
+                "W1" => {
+                    let (c, s) = bench_w1(&cfg, seed, reps);
+                    ("OK", c, s)
+                }
+                "W2" => {
+                    let (c, s) = bench_w2(&cfg, seed, reps);
+                    ("OK", c, s)
+                }
+                "W3" => {
+                    let (c, s) = bench_w3(&cfg, seed, reps);
+                    ("OK", c, s)
+                }
                 "W4" => {
                     let (c, s) = bench_w4(&cfg, seed, reps);
                     ("OK", c, s)
@@ -460,10 +589,52 @@ fn run_cmd(prog: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+fn cmd_soak(args: &[String]) -> ExitCode {
+    let secs: u64 = flag_val(args, "--seconds")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5);
+    let pol = FlowInferencePolicy::new_seeded(64, 256, 64, 42);
+    let mut sc = SamplerScratch::new(&pol, 1);
+    let obs = vec![0.25f32; 64];
+    let noise = vec![0.1f32; 256];
+    let mut out = vec![0.0f32; 256];
+    for _ in 0..200 {
+        pol.sample_batch_in_place(&obs, &noise, 1, 8, &mut out, &mut sc);
+    }
+    let (rss_start, _) = proc_rss_kb();
+    let t0 = Instant::now();
+    let mut decisions = 0u64;
+    while t0.elapsed().as_secs() < secs {
+        pol.sample_batch_in_place(&obs, &noise, 1, 8, &mut out, &mut sc);
+        if !out[0].is_finite() {
+            eprintln!("SOAK FAIL: NaN/Inf detected at decision {decisions}");
+            return ExitCode::FAILURE;
+        }
+        decisions += 1;
+    }
+    let (rss_end, peak_rss) = proc_rss_kb();
+    let growth_kb = rss_end.saturating_sub(rss_start);
+    let growth_pct = if peak_rss > 0 {
+        growth_kb as f64 / peak_rss as f64 * 100.0
+    } else {
+        0.0
+    };
+    println!(
+        "soak PASS: duration={secs}s decisions={decisions} rate={:.0}/s rss_start={rss_start}KB rss_end={rss_end}KB peak={peak_rss}KB growth={growth_pct:.2}%",
+        decisions as f64 / t0.elapsed().as_secs_f64()
+    );
+    if growth_pct > 5.0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("bench") => cmd_bench(&args[1..]),
+        Some("soak") => cmd_soak(&args[1..]),
         Some("validate") => match flag_val(&args[1..], "--suite")
             .as_deref()
             .unwrap_or("numerical")
