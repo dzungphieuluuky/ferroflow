@@ -1,0 +1,23 @@
+[package]
+name = "gen-burn"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Optional differentiable Burn training and rollout adapters for FerroFlow"
+
+[features]
+default = []
+training = ["dep:burn", "dep:ferroflow-runtime"]
+cpu = ["training", "burn/flex"]
+wgpu = ["training", "burn/wgpu"]
+cuda = ["training", "burn/cuda"]
+autotune = ["training", "burn/autotune"]
+resident = ["dep:ferroflow-runtime", "ferroflow-runtime/gpu"]
+
+[dependencies]
+burn = { version = "=0.22.0", optional = true, default-features = false, features = ["std", "optim"] }
+ferroflow-runtime = { path = "../ferroflow-runtime", optional = true }
+
+[[example]]
+name = "burn_lab"
+required-features = ["training"]

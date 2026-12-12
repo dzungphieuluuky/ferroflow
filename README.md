@@ -26,6 +26,14 @@ python3 scripts/research_smoke.py
 
 The learning example runs six small conditional bandit experiments. The optional Python wheel exposes CPU inference and low-dimensional dataset readers. The examples use synthetic inputs and require no robot or GPU.
 
+## Train a policy with Burn
+
+The optional [Burn training layer](crates/gen-burn/README.md) supports differentiable flow, diffusion and policy objectives. Train on CPU, WGPU or CUDA, then export an FFIF snapshot for native rollout collection. The smoke example uses explicit noise and a synthetic training batch.
+
+```bash
+cargo run --locked -p gen-burn --features cpu --example burn_lab -- cpu bench /tmp/flow.ffif
+```
+
 ## Serve mixed sampling budgets
 
 The [continuous batching runtime](crates/ferroflow-runtime/README.md) accepts a different step count per environment and refills freed lanes every tick. Use `CpuRunner` or the optional Vulkan runner. See the [paired CPU and Radeon results](docs/continuous-batching.md) before choosing a backend.

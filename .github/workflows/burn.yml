@@ -1,0 +1,29 @@
+name: Burn CPU parity
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'crates/gen-burn/**'
+      - 'crates/ferroflow-runtime/**'
+      - 'scripts/burn_*.py'
+      - '.github/workflows/burn.yml'
+      - 'Cargo.lock'
+
+jobs:
+  flex:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo clippy --locked -p gen-burn --features cpu --all-targets -- -D warnings
+      - run: cargo test --locked -p gen-burn --features cpu
+      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: cargo run --locked -p gen-burn --features cpu --example burn_lab -- cpu bench > cpu.txt
+      - run: python scripts/burn_parity.py cpu cpu.txt

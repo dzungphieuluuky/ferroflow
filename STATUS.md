@@ -87,6 +87,11 @@ Bprev 5d68db5c06deef11e84959c8e8ce43e144b9393b, PE-29 baseline pe29-1797067362. 
 
 Radeon 780M mixed throughput improved +192.33% (95% CI +186.78% to +197.73%) when advancing to the next completion and +20.50% (+19.08% to +22.67%) with step-level cancellation. All 333,312 measured requests passed, max error 7.15e−7. Opt-in two-hidden-layer Euler only. [Results, reproduction and rollback](docs/resident-vulkan.md).
 
+### PE-31 Optional Burn training (EXP-023, CPU and WGPU passed, CUDA BLOCKED)
+Bprev 2ddd113f81010bd36765e86a203b540094cc60fe, PE-30 run pe30-1797068108. Hypothesis backend-generic training matches reference values and gradients while preserving the CPU default and resident fast path. W3 objective and W4 sampling. Primary metric max absolute FP32 error vs PyTorch ≤1e-5 CPU and ≤1e-4 GPU. Check optimizer loss decreases, fixed noise continuous vs FFIF ≤1e-4, workspace gates, CPU/WGPU throughput and CUDA where available. No speedup claim. Scope optional gen-burn, tests, benchmarks and docs.
+
+W3/W4 smoke passed on Flex and Radeon WGPU. Maximum FP32 error vs PyTorch 1.19e−7 / 2.38e−7, final FFIF action error ≤1.35e−7. Both reduced MSE from 0.334 to 0.211 on one synthetic batch. WGPU autotuning improved median paired update throughput +56.6% with substantial startup cost. 76 workspace tests, seven optional tests including resident Vulkan, format and lint passed. [Measurements and rollback](docs/burn-training.md). [Private CUDA v1](https://www.kaggle.com/code/dzung271828/ferroflow-burn-resident-lab/versions/1) queued for GPU allocation. No CUDA result yet.
+
 ### PE-32 Trainer deduplication (EXP-024, size target missed)
 Bprev 2ddd113f81010bd36765e86a203b540094cc60fe plus pending PE-14/28/31 work. Hypothesis sharing scalar and vector update code reduces maintenance without changing learning. Target 50% fewer hand-written source lines if compatible with public behavior, preserve tests and interfaces. W0/W7 fixed seed scalar/vector CPU smoke with identical telemetry excluding timing, workspace checks. No performance claim.
 
