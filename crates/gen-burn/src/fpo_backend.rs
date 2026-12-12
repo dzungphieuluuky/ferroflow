@@ -1,6 +1,6 @@
 //! Optional FPO++ backend: native RNG and environment orchestration, Burn
 //! forward/backward, joint gradient clipping and persistent Adam on device.
-use crate::{fpo_pp_loss, FlowMlp, GenerativePolicy, VelocityField};
+use crate::{fpo_pp_loss, FlowMlp, GenerativePolicy};
 use burn::{
     module::Param,
     nn::Linear,
@@ -96,14 +96,14 @@ impl ActorCritic {
 }
 
 /// Build matched CFM path/target tensors in native sample-major MC order.
-fn cfm_prediction(
+fn cfm_inputs(
     actor: &FlowMlp,
     cfg: &Config,
     s: FpoSamples<'_>,
     od: usize,
     ad: usize,
     d: &Device,
-) -> (Tensor<3>, Tensor<3>) {
+) -> (Tensor<2>, Tensor<3>) {
     let b = s.batch_size;
     let m = cfg.num_mc;
     assert!(cfg.fpo_pp && b > 0 && m > 0);
@@ -113,14 +113,63 @@ fn cfm_prediction(
     let target = act - eps.clone();
     let path = eps + t.clone() * target.clone();
     let obs = upload(s.observations, [b, 1, od], d) * Tensor::ones([b, m, 1], d);
-    let prediction = actor
-        .velocity(
-            path.reshape([b * m, 1, ad]),
-            t.reshape([b * m]),
-            &obs.reshape([b * m, od]),
-        )
-        .reshape([b, m, ad]);
-    (prediction, target)
+    let packed = actor.pack_input(
+        path.reshape([b * m, 1, ad]),
+        t.reshape([b * m]),
+        &obs.reshape([b * m, od]),
+    );
+    (packed, target)
+}
+
+fn cfm_prediction(
+    actor: &FlowMlp,
+    cfg: &Config,
+    s: FpoSamples<'_>,
+    od: usize,
+    ad: usize,
+    d: &Device,
+) -> (Tensor<3>, Tensor<3>) {
+    let (packed, target) = cfm_inputs(actor, cfg, s, od, ad, d);
+    (
+        actor
+            .forward(packed)
+            .reshape([s.batch_size, cfg.num_mc, ad]),
+        target,
+    )
+}
+
+const RESIDENT_BYTES_LIMIT: usize = 64 * 1024 * 1024;
+fn resident_bytes(b: usize, m: usize, od: usize, ad: usize) -> Option<usize> {
+    if b == 0 || m == 0 || od == 0 || ad == 0 || b > i32::MAX as usize {
+        return None;
+    }
+    let width = od.checked_add(ad)?.checked_add(8)?;
+    b.checked_mul(
+        m.checked_mul(width.checked_add(ad)?.checked_add(1)?)?
+            .checked_add(od)?
+            .checked_add(1)?,
+    )?
+    .checked_mul(4)
+}
+
+/// Detached, immutable input tensors, scoped to exactly one collected rollout.
+struct ResidentRollout {
+    packed: Tensor<3>,
+    target: Tensor<3>,
+    observations: Tensor<2>,
+    old_losses: Tensor<2>,
+    returns: Tensor<2>,
+}
+impl ResidentRollout {
+    fn select(&self, indices: Tensor<1, Int>) -> Self {
+        Self {
+            packed: self.packed.clone().select(0, indices.clone()),
+            target: self.target.clone().select(0, indices.clone()),
+            observations: self.observations.clone().select(0, indices.clone()),
+            old_losses: self.old_losses.clone().select(0, indices.clone()),
+            returns: self.returns.clone().select(0, indices),
+        }
+    }
 }
 
 /// Single FP32 norm across every actor and critic parameter. No scalar
@@ -173,6 +222,8 @@ pub struct BurnFpoBackend {
     ad: usize,
     batched_rollout: bool,
     inference: Option<ActorCritic>,
+    resident_updates: bool,
+    resident: Option<ResidentRollout>,
 }
 impl BurnFpoBackend {
     pub fn new(cfg: &Config, velocity: VelocityNet, critic: Net, device: &Device) -> Self {
@@ -208,11 +259,19 @@ impl BurnFpoBackend {
             ad,
             batched_rollout: false,
             inference: None,
+            resident_updates: false,
+            resident: None,
         }
     }
     /// Experimental rollout-only optimization; optimizer semantics are unchanged.
     pub fn with_batched_rollout(mut self) -> Self {
         self.batched_rollout = true;
+        self
+    }
+    /// Experimental bounded resident input cache, including Stage A rollout batching.
+    pub fn with_resident_updates(mut self) -> Self {
+        self.batched_rollout = true;
+        self.resident_updates = true;
         self
     }
     pub fn actor_snapshot(&self) -> FlowInferencePolicy {
@@ -228,6 +287,49 @@ impl BurnFpoBackend {
                     .into_iter()
                     .all(f32::is_finite)
         })
+    }
+    fn indexed_gradients(
+        &self,
+        cfg: &Config,
+        indices: &[usize],
+        advantages: &[f32],
+    ) -> GradientsParams {
+        let cached = self
+            .resident
+            .as_ref()
+            .expect("prepare resident rollout before indexed update");
+        let [n, m, width] = cached.packed.dims();
+        let b = indices.len();
+        assert!(b > 0 && m == cfg.num_mc && advantages.len() == b);
+        assert!(indices.iter().all(|&i| i < n));
+        let indices = Tensor::<1, Int>::from_data(
+            TensorData::new(
+                indices
+                    .iter()
+                    .map(|&i| i32::try_from(i).expect("index fits i32"))
+                    .collect::<Vec<_>>(),
+                [b],
+            ),
+            &self.train_device,
+        );
+        let mb = cached.select(indices);
+        let pred = self
+            .model
+            .actor
+            .forward(mb.packed.reshape([b * m, width]))
+            .reshape([b, m, self.ad]);
+        let actor = fpo_pp_loss(
+            cfg,
+            pred,
+            mb.target,
+            mb.old_losses,
+            upload(advantages, [b], &self.train_device),
+        );
+        let values = self.model.critic.forward(mb.observations);
+        let critic = (values - mb.returns).square().mean() * (0.5 * cfg.vf_coef);
+        let mut grads = GradientsParams::from_grads((actor + critic).backward(), &self.model);
+        clip_joint(&self.model, &mut grads, cfg.max_grad_norm);
+        grads
     }
     fn gradients(&self, cfg: &Config, batch: FpoBatch<'_>) -> GradientsParams {
         let b = batch.samples.batch_size;
@@ -254,6 +356,10 @@ impl BurnFpoBackend {
 }
 impl FpoBackend for BurnFpoBackend {
     fn begin_rollout(&mut self) {
+        assert!(
+            self.resident.is_none(),
+            "finish resident updates before next rollout"
+        );
         if self.batched_rollout {
             self.inference = Some(self.model.valid());
         }
@@ -370,7 +476,53 @@ impl FpoBackend for BurnFpoBackend {
         self.train_device.sync().expect("Burn training device sync");
         self.device.sync().expect("Burn inference device sync");
     }
+    fn prepare_updates(
+        &mut self,
+        cfg: &Config,
+        samples: FpoSamples<'_>,
+        old_losses: &[f32],
+        returns: &[f32],
+    ) -> bool {
+        assert!(self.resident.is_none(), "resident rollout already prepared");
+        let b = samples.batch_size;
+        let m = cfg.num_mc;
+        if !self.resident_updates
+            || !cfg.fpo_pp
+            || resident_bytes(b, m, self.od, self.ad).is_none_or(|n| n > RESIDENT_BYTES_LIMIT)
+        {
+            return false;
+        }
+        assert_eq!(samples.observations.len(), b * self.od);
+        assert_eq!(samples.actions.len(), b * self.ad);
+        assert_eq!(samples.times.len(), b * m);
+        assert_eq!(samples.noise.len(), b * m * self.ad);
+        assert_eq!(old_losses.len(), b * m);
+        assert_eq!(returns.len(), b);
+        self.inference = None;
+        let d = &self.train_device;
+        let (packed, target) = cfm_inputs(&self.model.actor, cfg, samples, self.od, self.ad, d);
+        self.resident = Some(ResidentRollout {
+            packed: packed.reshape([b, m, self.od + self.ad + 8]).detach(),
+            target: target.detach(),
+            observations: upload(samples.observations, [b, self.od], d).detach(),
+            old_losses: upload(old_losses, [b, m], d).detach(),
+            returns: upload(returns, [b, 1], d).detach(),
+        });
+        true
+    }
+    fn update_indexed(&mut self, cfg: &Config, indices: &[usize], advantages: &[f32], lr: f32) {
+        self.inference = None;
+        let grads = self.indexed_gradients(cfg, indices, advantages);
+        self.model = self.optimizer.step(lr as f64, self.model.clone(), grads);
+    }
+    fn finish_updates(&mut self) {
+        self.resident = None;
+    }
     fn update(&mut self, cfg: &Config, batch: FpoBatch<'_>, lr: f32) {
+        assert!(
+            self.resident.is_none(),
+            "host update while resident rollout is active"
+        );
         self.inference = None;
         let grads = self.gradients(cfg, batch);
         self.model = self.optimizer.step(lr as f64, self.model.clone(), grads);
@@ -521,7 +673,7 @@ mod tests {
             }
         }
     }
-    fn environment_smoke(device: &Device, batched: bool) {
+    fn environment_smoke(device: &Device, batched: bool, resident: bool) {
         let cfg = Config {
             total_steps: 256,
             rollout_steps: 32,
@@ -545,7 +697,9 @@ mod tests {
             true,
             |vel, critic| {
                 let b = BurnFpoBackend::new(&cfg, vel, critic, device);
-                if batched {
+                if resident {
+                    b.with_resident_updates()
+                } else if batched {
                     b.with_batched_rollout()
                 } else {
                     b
@@ -681,6 +835,140 @@ mod tests {
         rollout_batching_parity(&Device::wgpu(DeviceKind::IntegratedGpu(0)), 1e-4, 8);
     }
 
+    fn gather_rows(xs: &[f32], width: usize, indices: &[usize]) -> Vec<f32> {
+        indices
+            .iter()
+            .flat_map(|&i| xs[i * width..(i + 1) * width].iter().copied())
+            .collect()
+    }
+    fn resident_parity(device: &Device, tol: f32, cases: usize) {
+        for case in 0..cases {
+            let (n, od, ad, m) = (9 + case % 7, 3 + case % 3, 1 + case % 3, 4);
+            let cfg = Config {
+                num_mc: m,
+                group_size: 2,
+                hidden_dim: 16,
+                max_grad_norm: if case % 2 == 0 { 0.05 } else { 0. },
+                surrogate: [Surrogate::Ppo, Surrogate::Spo, Surrogate::Aspo][case % 3],
+                ..Config::default()
+            };
+            let mut rng = Rng::new(700 + case as u64);
+            let mut vel = VelocityNet::new(&mut rng, od, ad, 16);
+            let last = vel.net.layers.last_mut().unwrap();
+            for (w, x) in last
+                .w
+                .iter_mut()
+                .zip(data(last.in_dim * last.out_dim, case))
+            {
+                *w = x * 0.03;
+            }
+            let critic = Net::new(&mut rng, &[od, 64, 64, 1]);
+            let mut a = BurnFpoBackend::new(&cfg, vel.clone(), critic.clone(), device)
+                .with_batched_rollout();
+            let mut b = BurnFpoBackend::new(&cfg, vel, critic, device).with_resident_updates();
+            let obs = data(n * od, case + 1);
+            let acts = data(n * ad, case + 2);
+            let times: Vec<_> = data(n * m, case + 3)
+                .into_iter()
+                .map(|x| x * 0.5 + 0.5)
+                .collect();
+            let noise = data(n * m * ad, case + 4);
+            let ret = data(n, case + 5);
+            let samples = FpoSamples {
+                observations: &obs,
+                actions: &acts,
+                times: &times,
+                noise: &noise,
+                batch_size: n,
+            };
+            let old = a.cfm_losses(&cfg, samples, false);
+            assert!(!a.prepare_updates(&cfg, samples, &old, &ret));
+            for epoch in 0..2 {
+                b.begin_rollout();
+                assert!(b.prepare_updates(&cfg, samples, &old, &ret));
+                assert!(b.inference.is_none());
+                for ids in [vec![n - 1, 2, 0, 2, 1], vec![3], vec![n - 2, 4, 5]] {
+                    let len = ids.len();
+                    let obs_b = gather_rows(&obs, od, &ids);
+                    let act_b = gather_rows(&acts, ad, &ids);
+                    let t_b = gather_rows(&times, m, &ids);
+                    let z_b = gather_rows(&noise, m * ad, &ids);
+                    let old_b = gather_rows(&old, m, &ids);
+                    let ret_b = gather_rows(&ret, 1, &ids);
+                    let adv = data(len, case + epoch + 6);
+                    let batch = FpoBatch {
+                        samples: FpoSamples {
+                            observations: &obs_b,
+                            actions: &act_b,
+                            times: &t_b,
+                            noise: &z_b,
+                            batch_size: len,
+                        },
+                        old_losses: &old_b,
+                        advantages: &adv,
+                        returns: &ret_b,
+                    };
+                    let ga = a.gradients(&cfg, batch);
+                    let gb = b.indexed_gradients(&cfg, &ids, &adv);
+                    for (la, lb) in a.model.layers().zip(b.model.layers()) {
+                        compare(
+                            &read(ga.get::<2>(la.weight.id).unwrap()),
+                            &read(gb.get::<2>(lb.weight.id).unwrap()),
+                            tol,
+                            "pe37_resident_weight_gradient",
+                        );
+                        compare(
+                            &read(ga.get::<1>(la.bias.as_ref().unwrap().id).unwrap()),
+                            &read(gb.get::<1>(lb.bias.as_ref().unwrap().id).unwrap()),
+                            tol,
+                            "pe37_resident_bias_gradient",
+                        );
+                    }
+                    a.update(&cfg, batch, 0.0003);
+                    b.update_indexed(&cfg, &ids, &adv, 0.0003);
+                    a.synchronize();
+                    b.synchronize();
+                    for (la, lb) in a.model.layers().zip(b.model.layers()) {
+                        compare(
+                            &read(la.weight.val()),
+                            &read(lb.weight.val()),
+                            tol,
+                            "pe37_resident_weight",
+                        );
+                        compare(
+                            &read(la.bias.as_ref().unwrap().val()),
+                            &read(lb.bias.as_ref().unwrap().val()),
+                            tol,
+                            "pe37_resident_bias",
+                        );
+                    }
+                    assert!(b.parameters_are_finite());
+                }
+                b.finish_updates();
+                assert!(b.resident.is_none());
+            }
+        }
+    }
+    #[test]
+    fn resident_capacity_checks() {
+        assert_eq!(resident_bytes(4096, 8, 3, 1), Some(1900544));
+        assert!(resident_bytes(4096, 8, 64, 256).unwrap() > RESIDENT_BYTES_LIMIT);
+        assert!(resident_bytes(0, 8, 3, 1).is_none());
+        assert!(resident_bytes(1, usize::MAX, 3, 1).is_none());
+        assert!(resident_bytes(usize::MAX, 8, 3, 1).is_none());
+    }
+    #[cfg(feature = "cpu")]
+    #[test]
+    fn flex_resident_indexed_updates() {
+        resident_parity(&Device::flex(), 1e-5, 16);
+    }
+    #[cfg(feature = "wgpu")]
+    #[test]
+    #[ignore = "requires integrated WGPU hardware"]
+    fn wgpu_resident_indexed_updates() {
+        resident_parity(&Device::wgpu(DeviceKind::IntegratedGpu(0)), 1e-4, 4);
+    }
+
     #[cfg(feature = "cpu")]
     #[test]
     fn flex_matches_native_gradients_and_adam() {
@@ -689,8 +977,9 @@ mod tests {
     #[cfg(feature = "cpu")]
     #[test]
     fn flex_vector_environment_training() {
-        environment_smoke(&Device::flex(), false);
-        environment_smoke(&Device::flex(), true);
+        environment_smoke(&Device::flex(), false, false);
+        environment_smoke(&Device::flex(), true, false);
+        environment_smoke(&Device::flex(), true, true);
     }
     #[cfg(feature = "wgpu")]
     #[test]
@@ -698,7 +987,8 @@ mod tests {
     fn wgpu_matches_native_and_trains() {
         let d = Device::wgpu(DeviceKind::IntegratedGpu(0));
         matched_updates(&d, 1e-4);
-        environment_smoke(&d, false);
-        environment_smoke(&d, true);
+        environment_smoke(&d, false, false);
+        environment_smoke(&d, true, false);
+        environment_smoke(&d, true, true);
     }
 }

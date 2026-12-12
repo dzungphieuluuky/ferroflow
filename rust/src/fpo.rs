@@ -439,6 +439,23 @@ pub trait FpoBackend {
     fn freeze_old(&mut self);
     /// Complete queued backend work before timing or evaluation boundaries.
     fn synchronize(&self) {}
+    /// Optionally prepare immutable FPO++ inputs once for all update epochs.
+    /// Return false to use the original host minibatch path.
+    fn prepare_updates(
+        &mut self,
+        _cfg: &Config,
+        _samples: FpoSamples<'_>,
+        _old_losses: &[f32],
+        _returns: &[f32],
+    ) -> bool {
+        false
+    }
+    /// Only called after successful prepare_updates. Indices preserve shuffle order.
+    fn update_indexed(&mut self, _cfg: &Config, _indices: &[usize], _advantages: &[f32], _lr: f32) {
+        panic!("indexed updates unsupported")
+    }
+    /// Release immutable rollout inputs before starting another rollout.
+    fn finish_updates(&mut self) {}
     fn update(&mut self, cfg: &Config, batch: FpoBatch<'_>, lr: f32);
 }
 
@@ -700,6 +717,19 @@ fn train_backend<B: FpoBackend>(
         if !cfg.fpo_pp {
             backend.freeze_old();
         }
+        let resident = cfg.fpo_pp
+            && backend.prepare_updates(
+                cfg,
+                FpoSamples {
+                    observations: &storage.obs,
+                    actions: &storage.act,
+                    times: &s_t,
+                    noise: &s_eps,
+                    batch_size: batch,
+                },
+                &s_cfm_old,
+                &storage.ret,
+            );
         let lr_now = cfg.lr * (1.0 - iter as f32 / total_iters as f32);
         let mut order: Vec<usize> = (0..batch).collect();
 
@@ -710,6 +740,21 @@ fn train_backend<B: FpoBackend>(
                 let end = (start_idx + cfg.minibatch).min(batch);
                 let mb = &order[start_idx..end];
                 let b = mb.len();
+                if resident {
+                    let raw_adv_b: Vec<f32> = mb.iter().map(|&idx| storage.adv[idx]).collect();
+                    let mean_a: f32 = raw_adv_b.iter().sum::<f32>() / b as f32;
+                    let var_a: f32 = raw_adv_b
+                        .iter()
+                        .map(|a| (a - mean_a) * (a - mean_a))
+                        .sum::<f32>()
+                        / b as f32;
+                    let std_a = var_a.sqrt() + 1e-8;
+                    let adv_b: Vec<f32> = raw_adv_b.iter().map(|a| (a - mean_a) / std_a).collect();
+                    backend.update_indexed(cfg, mb, &adv_b, lr_now);
+                    updates += 1;
+                    start_idx = end;
+                    continue;
+                }
                 let mut obs_b = vec![0.0f32; b * od];
                 let mut act_b = vec![0.0f32; b * ad];
                 let mut raw_adv_b = vec![0.0f32; b];
@@ -775,6 +820,9 @@ fn train_backend<B: FpoBackend>(
             }
         }
 
+        if resident {
+            backend.finish_updates();
+        }
         backend.synchronize();
         let t = Instant::now();
         observe(&backend, (iter + 1) * batch, updates, rollout.average());
