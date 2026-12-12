@@ -3,7 +3,8 @@
 
 use ferroflow::env::Rng;
 use ferroflow::fpo::VelocityNet;
-use ferroflow::ppo::gae;
+use ferroflow::storage::{RolloutShape, TrajectoryStorage};
+use ferroflow::telemetry::proc_rss_kb;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -159,13 +160,21 @@ fn classify_verdict(lo: f64, hi: f64, higher_is_better: bool) -> &'static str {
     }
 }
 
-/// W0: CPU rollout storage, batching, advantage normalization, and GAE.
+/// W0: CPU rollout storage, batching, advantage normalization, and GAE (zero-alloc SoA).
 fn bench_w0(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec<f64>) {
     let t: usize = cfg
         .get("rollout_t")
         .and_then(|v| v.parse().ok())
         .unwrap_or(128);
     let n: usize = cfg.get("n_envs").and_then(|v| v.parse().ok()).unwrap_or(32);
+    let od: usize = cfg
+        .get("obs_dim")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    let ad: usize = cfg
+        .get("act_dim")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
     let gamma: f32 = cfg
         .get("gamma")
         .and_then(|v| v.parse().ok())
@@ -175,32 +184,28 @@ fn bench_w0(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
         .and_then(|v| v.parse().ok())
         .unwrap_or(0.95);
     let mut rng = Rng::new(seed);
-    let rew: Vec<f32> = (0..n * t).map(|_| rng.uniform(-1.0, 1.0)).collect();
-    let val: Vec<f32> = (0..n * t).map(|_| rng.uniform(-1.0, 1.0)).collect();
-    let done: Vec<f32> = (0..n * t)
-        .map(|i| if i % 64 == 63 { 1.0 } else { 0.0 })
-        .collect();
+    let mut st = TrajectoryStorage::new(RolloutShape::new(t, n, od, ad).unwrap());
+    for v in st.rew.iter_mut() {
+        *v = rng.uniform(-1.0, 1.0);
+    }
+    for v in st.val.iter_mut() {
+        *v = rng.uniform(-1.0, 1.0);
+    }
+    for (i, d) in st.done.iter_mut().enumerate() {
+        *d = if i % 64 == 63 { 1.0 } else { 0.0 };
+    }
+    let last_vals = vec![0.0f32; n];
 
-    let run_once = || {
-        let mut sum = 0.0f32;
-        for e in 0..n {
-            let (mut adv, _ret) = gae(
-                &rew[e * t..(e + 1) * t],
-                &val[e * t..(e + 1) * t],
-                &done[e * t..(e + 1) * t],
-                0.0,
-                gamma,
-                lam,
-            );
-            let mean: f32 = adv.iter().sum::<f32>() / t as f32;
-            let var: f32 = adv.iter().map(|a| (a - mean) * (a - mean)).sum::<f32>() / t as f32;
-            let inv = 1.0 / (var.sqrt() + 1e-8);
-            for a in adv.iter_mut() {
-                *a = (*a - mean) * inv;
-            }
-            sum += adv[0];
+    let mut run_once = || {
+        st.compute_gae(&last_vals, gamma, lam).unwrap();
+        let len = st.adv.len() as f32;
+        let mean: f32 = st.adv.iter().sum::<f32>() / len;
+        let var: f32 = st.adv.iter().map(|a| (a - mean) * (a - mean)).sum::<f32>() / len;
+        let inv = 1.0 / (var.sqrt() + 1e-8);
+        for a in st.adv.iter_mut() {
+            *a = (*a - mean) * inv;
         }
-        std::hint::black_box(sum);
+        std::hint::black_box(st.adv[0]);
     };
 
     let t_cold = Instant::now();
@@ -320,18 +325,19 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             };
             let med = median(&samples);
             let cv = cv_pct(&samples);
+            let (rss_kb, peak_rss_kb) = proc_rss_kb();
             let samp_str: Vec<String> = samples.iter().map(|v| format!("{v:.3}")).collect();
             let dir = PathBuf::from("artifacts/runs").join(&run_id);
             fs::create_dir_all(&dir).expect("mkdir artifacts");
             let mp = dir.join("manifest.json");
             let body = format!(
-                "{{\n  \"schema_version\": 1,\n  \"run_id\": \"{}\",\n  \"timestamp_unix\": {},\n  \"git_sha\": \"{}\",\n  \"hardware_fingerprint\": \"{}\",\n  \"rustc\": \"{}\",\n  \"workload_id\": \"{}\",\n  \"config_path\": \"{}\",\n  \"config_hash\": \"{}\",\n  \"seed\": {},\n  \"metric\": \"{}\",\n  \"higher_is_better\": {},\n  \"status\": \"{}\",\n  \"cold_ms\": {:.4},\n  \"median\": {:.3},\n  \"cv_pct\": {:.3},\n  \"steady_samples\": [{}]\n}}\n",
+                "{{\n  \"schema_version\": 1,\n  \"run_id\": \"{}\",\n  \"timestamp_unix\": {},\n  \"git_sha\": \"{}\",\n  \"hardware_fingerprint\": \"{}\",\n  \"rustc\": \"{}\",\n  \"workload_id\": \"{}\",\n  \"config_path\": \"{}\",\n  \"config_hash\": \"{}\",\n  \"seed\": {},\n  \"metric\": \"{}\",\n  \"higher_is_better\": {},\n  \"status\": \"{}\",\n  \"cold_ms\": {:.4},\n  \"median\": {:.3},\n  \"cv_pct\": {:.3},\n  \"rss_kb\": {},\n  \"peak_rss_kb\": {},\n  \"steady_samples\": [{}]\n}}\n",
                 esc(&run_id), now_unix(), esc(&cmd_out("git", &["rev-parse", "--short", "HEAD"])),
                 esc(&hw_fingerprint()), esc(&cmd_out("rustc", &["--version"])),
-                esc(&wl), esc(&cfg_path), cfg_hash, seed, esc(&metric), hib, status, cold_ms, med, cv, samp_str.join(", ")
+                esc(&wl), esc(&cfg_path), cfg_hash, seed, esc(&metric), hib, status, cold_ms, med, cv, rss_kb, peak_rss_kb, samp_str.join(", ")
             );
             fs::write(&mp, body).expect("write manifest");
-            println!("run_id={run_id} workload={wl} status={status} cold_ms={cold_ms:.3} median={med:.1} {metric} cv={cv:.2}% manifest={}", mp.display());
+            println!("run_id={run_id} workload={wl} status={status} cold_ms={cold_ms:.3} median={med:.1} {metric} cv={cv:.2}% peak_rss_kb={peak_rss_kb} manifest={}", mp.display());
             ExitCode::SUCCESS
         }
         Some("compare") => {

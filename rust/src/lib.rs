@@ -17,7 +17,9 @@ pub mod mlp;
 pub mod ppo;
 pub mod replay;
 pub mod sac;
+pub mod storage;
 pub mod td3;
+pub mod telemetry;
 pub mod vec_env;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
