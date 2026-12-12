@@ -45,3 +45,16 @@ Artifacts: `artifacts/runs/pe36-phase-profile-1797084927`.
 ## Matched learning screen (preregistered)
 
 Use the 64-lane diagnostic configuration unchanged: analytic Pendulum horizon 200, ASPO FPO++, width 64, K=10, MC=8/group=2, rollout 64, minibatch 256, two epochs, lr=0.002. Five independent training seeds 1-5, balanced backend order as recorded in scripts/pe36_learning.py. Each run collects exactly 204800 transitions and 1600 updates. Evaluate at zero and every 20480 transitions using 30 held-out reset seeds 100001-100030 and independent noise seeds 200001-200030. All snapshots are imported into the same native VelocityNet evaluator; stochastic Euler noise, bounds, raw rewards and episode horizon are identical. Initial actor snapshots and per-episode returns must match exactly across backends for each training seed. Save all snapshots, per-episode returns, timing and exact commands. Check finite parameters at each evaluation; native optimizer state also checked, Burn optimizer moments not independently inspected. Primary learning gate: paired mean final return difference 95% seed-bootstrap lower bound >= negative 5% of the analytic worst-case episode return magnitude (approximately 16.27 points), and positive median learning gains for both reference and candidate. AUC, target -40 first attained and censoring, and completed training throughput are secondary diagnostics. The return scale and target are experimental choices fixed before running. A short two-episode/8192-transition smoke verifies the harness only. This is not the full MuJoCo W7 or a formal sustained performance acceptance test; no promotion or release claim.
+
+## Independent learning results (EXP-031)
+
+All 15 runs completed: 3,072,000 transitions, 24,000 optimizer updates, 165 actor snapshots and 4,950 held-out episodes. Reparsed all raw logs and snapshots; initial actor and episode results match across backends per seed.
+
+| Backend | Median speedup | Speedup 95% CI | Mean return difference | Return difference 95% CI | Learning screen |
+|---|---:|---|---:|---|---|
+| flex | 1.4096x | [1.347720234533666, 1.6047972349007544] | -2.2409 | [-4.205132118600005, -1.0734809937999956] | PASS_SCREEN |
+| wgpu | 0.5934x | [0.5312408812054669, 0.6744620299566503] | -2.4408 | [-4.580582711, -0.385084464199997] | PASS_SCREEN |
+
+Both candidates pass the fixed 16.2736-point non-inferiority screen and show positive median gains, but their mean final returns are below native. No run reached the -40 target. Analytic Pendulum only; MuJoCo W7, optimizer-state parity, sustained performance and release gates remain outstanding. Flex is the leading experimental CPU candidate. WGPU is the target of PE-37 optimization.
+
+Artifacts: `artifacts/runs/pe36-learning-1797085622`.

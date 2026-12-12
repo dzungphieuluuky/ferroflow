@@ -148,3 +148,5 @@ Bprev `07af584`. PE-35 screen EXP-029 is recorded but not a generative RL baseli
 **PE-36 stage D:** Integrated WGPU fixed-batch numerical parity and real environment smoke passed. Matched independent multi-seed learning, performance profiling and CUDA validation remain open.
 
 **PE-36 stage E:** EXP-030 completed all seven diagnostic cases. At 64 lanes, Flex 14,712/s vs native 9,793/s and unfenced WGPU 6,568/s. Flex is the leading experimental backend; no promotion or accepted speedup. Proceed to independent held-out learning evaluation.
+
+**PE-36 stage F:** EXP-031 completed and independently reparsed 15/15 runs. Flex median 1.4096x native, WGPU 0.5934x; both pass preregistered analytic learning screen. Absolute target unmet. PE-36 implementation and diagnostic screen complete; release promotion deferred. Next: PE-37 device-resident training optimization.
