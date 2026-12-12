@@ -100,3 +100,18 @@ Measured on `perf/PE-32-trainer-dedup` with the pending work present on both sid
 AMD Ryzen 7 PRO 7840U / Linux x86_64 / Rust 1.100.1 / MuJoCo 3.17.0. All 36 seeded CLI outputs matched after stripping elapsed time. Eight checkpoints and 8,192 MuJoCo transitions matched byte for byte. Formatting, Clippy, 76 workspace tests, 50 all-feature trainer tests and 45 sanitizer tests passed. A stale shared target needed a rebuild of gen-objectives. Full learning and performance gates remain unmeasured.
 
 Run `cargo build --locked --release -p ferroflow && python3 artifacts/runs/pe32-1797070001/compare.py target/release/ferroflow after && cmp artifacts/runs/pe32-1797070001/before.json artifacts/runs/pe32-1797070001/after.json` with the local run files. See `artifacts/runs/pe32-1797070001/manifest.json` for configuration 55eba242b8476b490debeea0d186d29688cc51f7c6b913157a29bf59cf34f8ab, replay and hashes. Revert the PE-32 commit to roll back the refactor.
+
+
+### PE-33 Roadmap recovery and CPU baseline (screen complete; release gates open)
+
+Bprev `310ca883ca86304a1c57abae1e9b5f1fa5a6e140`. Restored the original roadmap from historical branch commit `4a4c524` and added follow-on tasks. Native release build: Rust 1.100.1, Ryzen 7 PRO 7840U, `RUSTFLAGS=-C target-cpu=native`, workspace-root invocation, locked offline dependencies. Seven within-process repetitions, seed 42. Raw artifacts are local to the PE-33 worktree under `artifacts/runs/pe33-baseline-1797080303/` and these individual manifests:
+
+| Workload | Run ID | Median | CV |
+| - | - | - | - |
+| W0 | w0-1797080311-s42 | 336976923.745 transitions/s | 0.367% |
+| W2 | w2-1797080311-s42 | 261271.545 transitions/s | 0.477% |
+| W3 | w3-1797080311-s42 | 25203.130 chunks/s | 0.490% |
+| W4 | w4-1797080311-s42 | 101084.447 chunks/s | 1.796% |
+| W6 | w6-1797080311-s42 | 0.034 ms p99 | 0.307% |
+
+These are legacy microbenchmark measurements, not formal release gates. W2 is a synthetic PPO update, W3 includes stochastic CFM target generation, W4 uses VelocityNet and ignores the registered horizon, W6 measures consecutive requests instead of open-loop arrival-to-completion latency. The older PyTorch report is not semantically equivalent for W2/W3 and must not be used as proof of a matched speedup. Throughput repetitions are shorter than the roadmap contract. No new speedup or learning claim is made. Historical EXP-012 on commit 4a4c524 reported +248.22% W3 throughput with matrixmultiply, but that commit is not an ancestor of Bprev and must be revalidated before adoption.
