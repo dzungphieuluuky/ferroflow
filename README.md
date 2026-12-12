@@ -14,6 +14,15 @@ python3 scripts/research_smoke.py
 
 The learning example runs six small conditional bandit experiments. The optional Python wheel exposes CPU inference and low-dimensional dataset readers. The examples use synthetic inputs and require no robot or GPU.
 
+## Serve mixed sampling budgets
+
+The [continuous batching runtime](crates/ferroflow-runtime/README.md) accepts a different step count per environment and refills freed lanes every tick. Use `CpuRunner` or the optional Vulkan runner. See the [paired CPU and Radeon results](docs/continuous-batching.md) before choosing a backend.
+
+```bash
+cargo run --release -p ferroflow-runtime --example continuous
+cargo run --release -p ferroflow-runtime --features gpu --example continuous -- --gpu
+```
+
 ## Train your first policy
 
 Run these commands from the repository root with Rust installed through rustup. The [toolchain file](rust-toolchain.toml) pins the compiler version.

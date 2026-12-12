@@ -313,6 +313,12 @@ version = "0.0.1"
 [[package]]
 name = "ferroflow-runtime"
 version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "gen-samplers",
+ "pollster",
+ "wgpu",
+]
 
 [[package]]
 name = "filetime"

@@ -13,3 +13,12 @@ name = "ferroflow-serve"
 path = "src/main.rs"
 
 [dependencies]
+gen-samplers = { path = "../gen-samplers", optional = true }
+wgpu = { version = "24", optional = true }
+pollster = { version = "0.4", optional = true }
+bytemuck = { version = "1", optional = true }
+
+[features]
+default = []
+diffusion = ["dep:gen-samplers"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]

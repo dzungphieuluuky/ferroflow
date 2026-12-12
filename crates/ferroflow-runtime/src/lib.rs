@@ -1,8 +1,19 @@
 //! FerroFlow standalone inference runtime (`PE-20`–`PE-24`):
-//! - Zero trainer/autodiff dependencies (100% std-only).
+//! - Zero trainer/autodiff dependencies. Default CPU build is std-only.
 //! - Versioned binary checkpoint (`FFIF` v1) with schema validation.
 //! - Zero-allocation fixed-shape ODE sampler fast path (`SamplerScratch`).
 //! - Deadline-aware adaptive-K sampling mode with explicit miss reporting.
+
+mod batching;
+#[cfg(feature = "diffusion")]
+mod ddim;
+pub use batching::*;
+#[cfg(feature = "diffusion")]
+pub use ddim::Ddim;
+#[cfg(feature = "gpu")]
+mod vulkan;
+#[cfg(feature = "gpu")]
+pub use vulkan::VulkanRunner;
 
 use std::io;
 use std::path::Path;
