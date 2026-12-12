@@ -4,8 +4,32 @@
 use crate::backend::{PolicyBackend, PpoBatch, PpoUpdateParams, StdBackend};
 use crate::env::{Env, Rng};
 use crate::mlp::ActorCritic;
+use crate::storage::{RolloutShape, TrajectoryStorage};
 use std::path::Path;
 use std::time::Instant;
+
+/// Preallocated reusable minibatch gather buffers (0 allocations per minibatch update).
+struct MinibatchScratch {
+    obs: Vec<f32>,
+    act: Vec<f32>,
+    logp: Vec<f32>,
+    val: Vec<f32>,
+    adv: Vec<f32>,
+    ret: Vec<f32>,
+}
+
+impl MinibatchScratch {
+    fn new(cap: usize, od: usize, ad: usize) -> Self {
+        Self {
+            obs: vec![0.0; cap * od],
+            act: vec![0.0; cap * ad],
+            logp: vec![0.0; cap],
+            val: vec![0.0; cap],
+            adv: vec![0.0; cap],
+            ret: vec![0.0; cap],
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Config {
@@ -161,21 +185,14 @@ pub fn run_with_backend<B: PolicyBackend>(
     let mut recent: Vec<f32> = Vec::new();
     let mut ep_ret = 0.0f32;
     let mut rew_norm = RewardNormalizer::new(1, cfg.gamma);
+    let mut storage = TrajectoryStorage::new(RolloutShape::new(n, 1, od, ad).unwrap());
+    let mut mb_scratch = MinibatchScratch::new(cfg.minibatch.min(n), od, ad);
+    let mut order: Vec<usize> = (0..n).collect();
     let start = Instant::now();
     for iter in 0..total_iters {
-        let mut s_obs = vec![0.0f32; n * od];
-        let mut s_act = vec![0.0f32; n * ad];
-        let mut s_logp = vec![0.0f32; n];
-        let mut s_rew = vec![0.0f32; n];
-        let mut s_done = vec![0.0f32; n];
-        let mut s_val = vec![0.0f32; n];
         for step in 0..n {
             global += 1;
-            s_obs[step * od..(step + 1) * od].copy_from_slice(&obs);
             let (a, logp, _, value) = backend.act(rng, &obs);
-            s_act[step * ad..(step + 1) * ad].copy_from_slice(&a);
-            s_logp[step] = logp;
-            s_val[step] = value;
             let (next, rew, terminated, truncated) = env.step_ex(&a);
             let done = terminated || truncated;
             let scaled_rew = if cfg.norm_reward {
@@ -188,8 +205,10 @@ pub fn run_with_backend<B: PolicyBackend>(
             } else {
                 scaled_rew
             };
-            s_rew[step] = boot_rew;
-            s_done[step] = if done { 1.0 } else { 0.0 };
+            let d_f = if done { 1.0 } else { 0.0 };
+            storage
+                .write_step(step, &obs, &a, &[logp], &[boot_rew], &[d_f], &[value])
+                .unwrap();
             ep_ret += rew;
             obs = next;
             if done {
@@ -202,14 +221,9 @@ pub fn run_with_backend<B: PolicyBackend>(
             }
         }
         let last_value = backend.value(&obs);
-        let (adv, ret) = gae(
-            &s_rew,
-            &s_val,
-            &s_done,
-            last_value,
-            cfg.gamma,
-            cfg.gae_lambda,
-        );
+        storage
+            .compute_gae(&[last_value], cfg.gamma, cfg.gae_lambda)
+            .unwrap();
         let lr_now = cfg.lr * (1.0 - iter as f32 / total_iters as f32);
         let params = PpoUpdateParams {
             lr: lr_now,
@@ -219,7 +233,6 @@ pub fn run_with_backend<B: PolicyBackend>(
             max_grad_norm: cfg.max_grad_norm,
             clip_vloss: cfg.clip_vloss,
         };
-        let mut order: Vec<usize> = (0..n).collect();
         for _epoch in 0..cfg.epochs {
             shuffle(&mut order, rng);
             let mut start_idx = 0usize;
@@ -228,9 +241,7 @@ pub fn run_with_backend<B: PolicyBackend>(
             while start_idx != n {
                 let end = (start_idx + cfg.minibatch).min(n);
                 let mb = &order[start_idx..end];
-                let st = update_minibatch(
-                    backend, mb, od, ad, &s_obs, &s_act, &s_logp, &s_val, &adv, &ret, &params,
-                );
+                let st = update_minibatch(backend, &storage, &mut mb_scratch, mb, &params);
                 kl_sum += st.approx_kl;
                 mb_count += 1;
                 start_idx = end;
@@ -247,9 +258,10 @@ pub fn run_with_backend<B: PolicyBackend>(
             } else {
                 recent.iter().sum::<f32>() / recent.len() as f32
             };
-            let v_mse: f32 = s_val
+            let v_mse: f32 = storage
+                .val
                 .iter()
-                .zip(ret.iter())
+                .zip(storage.ret.iter())
                 .map(|(v, r)| (v - r) * (v - r))
                 .sum::<f32>()
                 / n as f32;
@@ -310,21 +322,15 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
     let mut recent: Vec<f32> = Vec::new();
     let mut ep_ret = vec![0.0f32; n_envs];
     let mut rew_norm = RewardNormalizer::new(n_envs, cfg.gamma);
+    let mut storage =
+        TrajectoryStorage::new(RolloutShape::new(steps_per_env, n_envs, od, ad).unwrap());
+    let mut mb_scratch = MinibatchScratch::new(cfg.minibatch.min(batch), od, ad);
+    let mut order: Vec<usize> = (0..batch).collect();
+    let mut step_rew = vec![0.0f32; n_envs];
     let start = Instant::now();
     for iter in 0..total_iters {
-        let mut s_obs = vec![0.0f32; batch * od];
-        let mut s_act = vec![0.0f32; batch * ad];
-        let mut s_logp = vec![0.0f32; batch];
-        let mut s_rew = vec![0.0f32; batch];
-        let mut s_done = vec![0.0f32; batch];
-        let mut s_val = vec![0.0f32; batch];
         for step in 0..steps_per_env {
-            let base = step * n_envs;
-            s_obs[base * od..(base + n_envs) * od].copy_from_slice(&obs);
             let (actions, logps, vals) = backend.act_batch(rng, &obs, n_envs);
-            s_act[base * ad..(base + n_envs) * ad].copy_from_slice(&actions);
-            s_logp[base..base + n_envs].copy_from_slice(&logps);
-            s_val[base..base + n_envs].copy_from_slice(&vals);
             let (next, rews, dones, trunc_obs) = if cfg.parallel_steps {
                 venv.step_batch_par_ex(&actions, rng)
             } else {
@@ -332,12 +338,11 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
             };
             for e in 0..n_envs {
                 let done = dones[e] == 1.0;
-                s_rew[base + e] = if cfg.norm_reward {
+                step_rew[e] = if cfg.norm_reward {
                     rew_norm.normalize(e, rews[e], done)
                 } else {
                     rews[e]
                 };
-                s_done[base + e] = dones[e];
                 ep_ret[e] += rews[e];
                 if done {
                     recent.push(ep_ret[e]);
@@ -348,31 +353,18 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
                 }
             }
             for (e, fobs) in trunc_obs {
-                s_rew[base + e] += cfg.gamma * backend.value(&fobs);
+                step_rew[e] += cfg.gamma * backend.value(&fobs);
             }
+            storage
+                .write_step(step, &obs, &actions, &logps, &step_rew, &dones, &vals)
+                .unwrap();
             global += n_envs;
             obs = next;
         }
         let last_values = backend.value_batch(&obs, n_envs);
-        let mut adv = vec![0.0f32; batch];
-        let mut ret = vec![0.0f32; batch];
-        for (e, &lv) in last_values.iter().enumerate() {
-            let mut r_e = vec![0.0f32; steps_per_env];
-            let mut v_e = vec![0.0f32; steps_per_env];
-            let mut d_e = vec![0.0f32; steps_per_env];
-            for s in 0..steps_per_env {
-                let idx = s * n_envs + e;
-                r_e[s] = s_rew[idx];
-                v_e[s] = s_val[idx];
-                d_e[s] = s_done[idx];
-            }
-            let (a_e, ret_e) = gae(&r_e, &v_e, &d_e, lv, cfg.gamma, cfg.gae_lambda);
-            for s in 0..steps_per_env {
-                let idx = s * n_envs + e;
-                adv[idx] = a_e[s];
-                ret[idx] = ret_e[s];
-            }
-        }
+        storage
+            .compute_gae(&last_values, cfg.gamma, cfg.gae_lambda)
+            .unwrap();
         let lr_now = cfg.lr * (1.0 - iter as f32 / total_iters as f32);
         let params = PpoUpdateParams {
             lr: lr_now,
@@ -382,7 +374,6 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
             max_grad_norm: cfg.max_grad_norm,
             clip_vloss: cfg.clip_vloss,
         };
-        let mut order: Vec<usize> = (0..batch).collect();
         for _epoch in 0..cfg.epochs {
             shuffle(&mut order, rng);
             let mut start_idx = 0usize;
@@ -391,9 +382,7 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
             while start_idx != batch {
                 let end = (start_idx + cfg.minibatch).min(batch);
                 let mb = &order[start_idx..end];
-                let st = update_minibatch(
-                    backend, mb, od, ad, &s_obs, &s_act, &s_logp, &s_val, &adv, &ret, &params,
-                );
+                let st = update_minibatch(backend, &storage, &mut mb_scratch, mb, &params);
                 kl_sum += st.approx_kl;
                 mb_count += 1;
                 start_idx = end;
@@ -410,9 +399,10 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
             } else {
                 recent.iter().sum::<f32>() / recent.len() as f32
             };
-            let v_mse: f32 = s_val
+            let v_mse: f32 = storage
+                .val
                 .iter()
-                .zip(ret.iter())
+                .zip(storage.ret.iter())
                 .map(|(v, r)| (v - r) * (v - r))
                 .sum::<f32>()
                 / batch as f32;
@@ -449,35 +439,25 @@ fn shuffle(v: &mut [usize], rng: &mut Rng) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn update_minibatch<B: PolicyBackend>(
     backend: &mut B,
+    st: &TrajectoryStorage,
+    sc: &mut MinibatchScratch,
     mb: &[usize],
-    od: usize,
-    ad: usize,
-    s_obs: &[f32],
-    s_act: &[f32],
-    s_logp: &[f32],
-    s_val: &[f32],
-    adv_all: &[f32],
-    ret_all: &[f32],
     params: &PpoUpdateParams,
 ) -> crate::backend::UpdateStats {
     let b = mb.len();
-    let mut obs_b = vec![0.0f32; b * od];
-    let mut act_b = vec![0.0f32; b * ad];
-    let mut logp_b = vec![0.0f32; b];
-    let mut val_b = vec![0.0f32; b];
-    let mut adv_b = vec![0.0f32; b];
-    let mut ret_b = vec![0.0f32; b];
-    for (k, i) in mb.iter().enumerate() {
-        obs_b[k * od..(k + 1) * od].copy_from_slice(&s_obs[i * od..(i + 1) * od]);
-        act_b[k * ad..(k + 1) * ad].copy_from_slice(&s_act[i * ad..(i + 1) * ad]);
-        logp_b[k] = s_logp[*i];
-        val_b[k] = s_val[*i];
-        adv_b[k] = adv_all[*i];
-        ret_b[k] = ret_all[*i];
+    let od = st.shape.obs_dim;
+    let ad = st.shape.act_dim;
+    for (k, &i) in mb.iter().enumerate() {
+        sc.obs[k * od..(k + 1) * od].copy_from_slice(&st.obs[i * od..(i + 1) * od]);
+        sc.act[k * ad..(k + 1) * ad].copy_from_slice(&st.act[i * ad..(i + 1) * ad]);
+        sc.logp[k] = st.logp[i];
+        sc.val[k] = st.val[i];
+        sc.adv[k] = st.adv[i];
+        sc.ret[k] = st.ret[i];
     }
+    let adv_b = &mut sc.adv[..b];
     let mean_a: f32 = adv_b.iter().sum::<f32>() / b as f32;
     let var_a: f32 = adv_b
         .iter()
@@ -490,12 +470,12 @@ fn update_minibatch<B: PolicyBackend>(
     }
     let batch = PpoBatch {
         batch_size: b,
-        obs: &obs_b,
-        act: &act_b,
-        old_logp: &logp_b,
-        old_val: &val_b,
-        adv: &adv_b,
-        ret: &ret_b,
+        obs: &sc.obs[..b * od],
+        act: &sc.act[..b * ad],
+        old_logp: &sc.logp[..b],
+        old_val: &sc.val[..b],
+        adv: &sc.adv[..b],
+        ret: &sc.ret[..b],
     };
     backend.ppo_update(&batch, params)
 }

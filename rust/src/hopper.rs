@@ -201,4 +201,33 @@ mod tests {
         assert!(reward.is_finite());
         assert!(!term);
     }
+
+    #[test]
+    fn mujoco_1000_step_deterministic_replay_parity() {
+        let xml = format!("{}/assets/hopper.xml", env!("CARGO_MANIFEST_DIR"));
+        let mut a = Hopper::new(&xml).expect("hopper a");
+        let mut b = Hopper::new(&xml).expect("hopper b");
+        let mut ra = Rng::new(77);
+        let mut rb = Rng::new(77);
+        assert_eq!(a.reset(&mut ra), b.reset(&mut rb));
+        let mut act_rng = Rng::new(99);
+        for _ in 0..1000 {
+            let act = [
+                act_rng.uniform(-1.0, 1.0),
+                act_rng.uniform(-1.0, 1.0),
+                act_rng.uniform(-1.0, 1.0),
+            ];
+            let (oa, wa, ta, tra) = a.step_ex(&act);
+            let (ob, wb, tb, trb) = b.step_ex(&act);
+            assert_eq!(ta, tb);
+            assert_eq!(tra, trb);
+            assert!((wa - wb).abs() <= 1e-8);
+            for (x, y) in oa.iter().zip(ob.iter()) {
+                assert!((x - y).abs() <= 1e-8);
+            }
+            if ta || tra {
+                assert_eq!(a.reset(&mut ra), b.reset(&mut rb));
+            }
+        }
+    }
 }
