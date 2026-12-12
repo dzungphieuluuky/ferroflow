@@ -11,6 +11,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+pub type StepBatchEx = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<(usize, Vec<f32>)>);
+
 enum WorkerCmd {
     Reset { seed: u64 },
     Step { actions: Vec<f32>, seed: u64 },
@@ -79,7 +81,10 @@ impl VecEnvPool {
                                 }
                                 next_obs[i * od..(i + 1) * od].copy_from_slice(&o);
                             }
-                            if resp_tx.send(WorkerResp::Step(next_obs, rewards, dones, trunc_obs)).is_err() {
+                            if resp_tx
+                                .send(WorkerResp::Step(next_obs, rewards, dones, trunc_obs))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -103,7 +108,8 @@ impl VecEnvPool {
     fn reset_all(&mut self, rng: &mut Rng, n: usize, od: usize) -> Vec<f32> {
         for w in self.workers.iter() {
             let seed = rng.next_u64();
-            w.tx.send(WorkerCmd::Reset { seed }).expect("vec env worker dead");
+            w.tx.send(WorkerCmd::Reset { seed })
+                .expect("vec env worker dead");
         }
         let mut out = Vec::with_capacity(n * od);
         for w in self.workers.iter() {
@@ -122,15 +128,18 @@ impl VecEnvPool {
         n: usize,
         od: usize,
         ad: usize,
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<(usize, Vec<f32>)>) {
+    ) -> StepBatchEx {
         let mut offset = 0usize;
         for w in self.workers.iter() {
             let seed = rng.next_u64();
             let end = offset + w.chunk_len * ad;
             let chunk_act = actions[offset..end].to_vec();
             offset = end;
-            w.tx.send(WorkerCmd::Step { actions: chunk_act, seed })
-                .expect("vec env worker dead");
+            w.tx.send(WorkerCmd::Step {
+                actions: chunk_act,
+                seed,
+            })
+            .expect("vec env worker dead");
         }
         let mut next_obs = Vec::with_capacity(n * od);
         let mut rewards = Vec::with_capacity(n);
@@ -282,11 +291,7 @@ impl VecEnv {
 
     // Extended sequential batched step also returning `(env_idx, final_obs)` for
     // time-limit truncated (non-terminal) episodes so PPO can bootstrap V(s_final).
-    pub fn step_batch_ex(
-        &mut self,
-        actions: &[f32],
-        rng: &mut Rng,
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<(usize, Vec<f32>)>) {
+    pub fn step_batch_ex(&mut self, actions: &[f32], rng: &mut Rng) -> StepBatchEx {
         let n = self.n_envs;
         let od = self.obs_dim;
         let ad = self.act_dim;
@@ -316,16 +321,16 @@ impl VecEnv {
     // Parallel batched step over a persistent worker thread pool (lazily created).
     // Chunk RNG seeds are drawn sequentially from rng before dispatch, so results
     // are deterministic for a given rng state.
-    pub fn step_batch_par(&mut self, actions: &[f32], rng: &mut Rng) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    pub fn step_batch_par(
+        &mut self,
+        actions: &[f32],
+        rng: &mut Rng,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let (o, r, d, _) = self.step_batch_par_ex(actions, rng);
         (o, r, d)
     }
 
-    pub fn step_batch_par_ex(
-        &mut self,
-        actions: &[f32],
-        rng: &mut Rng,
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<(usize, Vec<f32>)>) {
+    pub fn step_batch_par_ex(&mut self, actions: &[f32], rng: &mut Rng) -> StepBatchEx {
         let n = self.n_envs;
         let od = self.obs_dim;
         let ad = self.act_dim;
@@ -382,7 +387,9 @@ mod tests {
     use crate::env::Pendulum;
 
     fn pendulums(n: usize, max_steps: u32) -> Vec<Box<dyn Env>> {
-        (0..n).map(|_| Box::new(Pendulum::new(max_steps)) as Box<dyn Env>).collect()
+        (0..n)
+            .map(|_| Box::new(Pendulum::new(max_steps)) as Box<dyn Env>)
+            .collect()
     }
 
     #[test]

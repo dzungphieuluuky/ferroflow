@@ -10,7 +10,7 @@ use std::time::Instant;
 
 const LOG_STD_MIN: f32 = -5.0;
 const LOG_STD_MAX: f32 = 2.0;
-const HALF_LN_2PI: f32 = 0.9189385332046727;
+const HALF_LN_2PI: f32 = 0.918_938_5;
 
 #[derive(Clone)]
 pub struct Config {
@@ -71,7 +71,13 @@ struct SampledBatch {
     cache: Vec<Vec<f32>>,
 }
 
-fn sample_actor(actor: &Net, obs: &[f32], batch: usize, bound: &[f32], rng: &mut Rng) -> SampledBatch {
+fn sample_actor(
+    actor: &Net,
+    obs: &[f32],
+    batch: usize,
+    bound: &[f32],
+    rng: &mut Rng,
+) -> SampledBatch {
     let ad = bound.len();
     let (out, cache) = actor.forward(obs, batch);
     let mut action = vec![0.0f32; batch * ad];
@@ -105,7 +111,15 @@ fn sample_actor(actor: &Net, obs: &[f32], batch: usize, bound: &[f32], rng: &mut
         }
         log_prob[k] = lp;
     }
-    SampledBatch { action, log_prob, eps, std: std_v, y_t, ls_tanh, cache }
+    SampledBatch {
+        action,
+        log_prob,
+        eps,
+        std: std_v,
+        y_t,
+        ls_tanh,
+        cache,
+    }
 }
 
 pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
@@ -114,9 +128,21 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
     let bound = env.act_bound();
     let mut rng = Rng::new(cfg.seed);
 
-    let mut actor = Net::new_with_act(&mut rng, &[od, cfg.hidden, cfg.hidden, 2 * ad], Activation::ReLU);
-    let mut qf1 = Net::new_with_act(&mut rng, &[od + ad, cfg.hidden, cfg.hidden, 1], Activation::ReLU);
-    let mut qf2 = Net::new_with_act(&mut rng, &[od + ad, cfg.hidden, cfg.hidden, 1], Activation::ReLU);
+    let mut actor = Net::new_with_act(
+        &mut rng,
+        &[od, cfg.hidden, cfg.hidden, 2 * ad],
+        Activation::ReLU,
+    );
+    let mut qf1 = Net::new_with_act(
+        &mut rng,
+        &[od + ad, cfg.hidden, cfg.hidden, 1],
+        Activation::ReLU,
+    );
+    let mut qf2 = Net::new_with_act(
+        &mut rng,
+        &[od + ad, cfg.hidden, cfg.hidden, 1],
+        Activation::ReLU,
+    );
     let mut target_qf1 = qf1.clone();
     let mut target_qf2 = qf2.clone();
 
@@ -136,7 +162,9 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
 
     for step in 0..cfg.total_steps {
         let action = if step < cfg.learning_starts {
-            (0..ad).map(|d| rng.uniform(-bound[d], bound[d])).collect::<Vec<f32>>()
+            (0..ad)
+                .map(|d| rng.uniform(-bound[d], bound[d]))
+                .collect::<Vec<f32>>()
         } else {
             sample_actor(&actor, &obs, 1, &bound, &mut rng).action
         };
@@ -236,8 +264,12 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
                 actor.adam_step(cfg.policy_lr, a_adam_t);
 
                 if cfg.autotune {
-                    let g_la: f32 =
-                        -pi.log_prob.iter().map(|lp| lp + target_entropy).sum::<f32>() / b as f32;
+                    let g_la: f32 = -pi
+                        .log_prob
+                        .iter()
+                        .map(|lp| lp + target_entropy)
+                        .sum::<f32>()
+                        / b as f32;
                     m_alpha = 0.9 * m_alpha + 0.1 * g_la;
                     v_alpha = 0.999 * v_alpha + 0.001 * g_la * g_la;
                     let bc1 = 1.0 - 0.9f32.powf(a_adam_t);
@@ -256,7 +288,11 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
         }
 
         if (step + 1) % (cfg.total_steps / 5).max(1) == 0 {
-            let avg = if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 };
+            let avg = if recent.is_empty() {
+                0.0
+            } else {
+                recent.iter().sum::<f32>() / recent.len() as f32
+            };
             println!(
                 "sac step {}/{} ep_return {:.1} alpha {:.3} elapsed {:.1}s",
                 step + 1,
@@ -267,7 +303,11 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
             );
         }
     }
-    if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 }
+    if recent.is_empty() {
+        0.0
+    } else {
+        recent.iter().sum::<f32>() / recent.len() as f32
+    }
 }
 
 #[cfg(test)]
@@ -278,11 +318,13 @@ mod tests {
     #[test]
     fn sac_pendulum_smoke() {
         let mut env = Pendulum::new(200);
-        let mut cfg = Config::default();
-        cfg.total_steps = 600;
-        cfg.learning_starts = 200;
-        cfg.batch_size = 32;
-        cfg.hidden = 32;
+        let cfg = Config {
+            total_steps: 600,
+            learning_starts: 200,
+            batch_size: 32,
+            hidden: 32,
+            ..Default::default()
+        };
         let ret = run(&cfg, &mut env);
         assert!(ret.is_finite());
     }

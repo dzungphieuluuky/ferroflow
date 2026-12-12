@@ -92,15 +92,19 @@ impl VelocityNet {
             Activation::SiLU,
             0.0,
         );
-        VelocityNet { net, obs_dim, act_dim }
+        VelocityNet {
+            net,
+            obs_dim,
+            act_dim,
+        }
     }
 
     fn build_input(&self, x_t: &[f32], t: &[f32], obs: &[f32], batch: usize) -> Vec<f32> {
         let in_dim = self.act_dim + TIME_DIM + self.obs_dim;
         let half = TIME_DIM / 2;
         let mut freqs = [0.0f32; TIME_DIM / 2];
-        for i in 0..half {
-            freqs[i] = ((2 * i) as f32 * -(10_000.0f32.ln()) / TIME_DIM as f32).exp();
+        for (i, f) in freqs.iter_mut().enumerate() {
+            *f = ((2 * i) as f32 * -(10_000.0f32.ln()) / TIME_DIM as f32).exp();
         }
         let mut inp = vec![0.0f32; batch * in_dim];
         for k in 0..batch {
@@ -118,7 +122,13 @@ impl VelocityNet {
         inp
     }
 
-    pub fn forward(&self, x_t: &[f32], t: &[f32], obs: &[f32], batch: usize) -> (Vec<f32>, Vec<Vec<f32>>) {
+    pub fn forward(
+        &self,
+        x_t: &[f32],
+        t: &[f32],
+        obs: &[f32],
+        batch: usize,
+    ) -> (Vec<f32>, Vec<Vec<f32>>) {
         let inp = self.build_input(x_t, t, obs, batch);
         self.net.forward(&inp, batch)
     }
@@ -127,13 +137,21 @@ impl VelocityNet {
         self.euler_sample_batch(obs, 1, steps, rng)
     }
 
-    pub fn euler_sample_batch(&self, obs: &[f32], batch: usize, steps: usize, rng: &mut Rng) -> Vec<f32> {
+    pub fn euler_sample_batch(
+        &self,
+        obs: &[f32],
+        batch: usize,
+        steps: usize,
+        rng: &mut Rng,
+    ) -> Vec<f32> {
         let mut x: Vec<f32> = (0..batch * self.act_dim).map(|_| rng.normal()).collect();
         let dt = 1.0 / steps as f32;
         let mut t = vec![0.0f32; batch];
         for i in 0..steps {
             let tv = i as f32 * dt;
-            for v in t.iter_mut() { *v = tv; }
+            for v in t.iter_mut() {
+                *v = tv;
+            }
             let inp = self.build_input(&x, &t, obs, batch);
             let v = self.net.forward_eval(&inp, batch);
             for (xi, &vi) in x.iter_mut().zip(v.iter()) {
@@ -153,6 +171,7 @@ fn sample_t_beta(beta: f32, rng: &mut Rng) -> f32 {
     1.0 - t_up
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cfm_eval(
     vel: &VelocityNet,
     actions: &[f32],
@@ -184,7 +203,11 @@ fn cfm_eval(
     let (v_out, cache) = vel.forward(&x_t, t_draw, &obs_flat, bm);
     let mut diff = vec![0.0f32; bm * ad];
     let mut losses = vec![0.0f32; bm];
-    let denom = if sqrt_reduction { (ad as f32).sqrt() } else { ad as f32 };
+    let denom = if sqrt_reduction {
+        (ad as f32).sqrt()
+    } else {
+        ad as f32
+    };
     for k in 0..b {
         for j in 0..m {
             let row = k * m + j;
@@ -228,7 +251,11 @@ fn surrogate_grad_ratio(ratio: f32, adv: f32, clip: f32, surr: Surrogate) -> f32
     if use_ppo {
         let unclipped = ratio * adv;
         let clipped = ratio.clamp(1.0 - clip, 1.0 + clip) * adv;
-        if unclipped > clipped { 0.0 } else { adv }
+        if unclipped > clipped {
+            0.0
+        } else {
+            adv
+        }
     } else {
         adv - (adv.abs() / clip) * (ratio - 1.0)
     }
@@ -244,7 +271,11 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
     let mut critic = Net::new(&mut rng, &[od, 64, 64, 1]);
 
     let m = cfg.num_mc;
-    let group = if cfg.fpo_pp { cfg.group_size.max(1).min(m) } else { m };
+    let group = if cfg.fpo_pp {
+        cfg.group_size.max(1).min(m)
+    } else {
+        m
+    };
     assert_eq!(m % group, 0, "group_size must divide num_mc");
     let n_groups = m / group;
 
@@ -366,21 +397,29 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
                 }
 
                 let mean_a: f32 = raw_adv_b.iter().sum::<f32>() / b as f32;
-                let var_a: f32 =
-                    raw_adv_b.iter().map(|a| (a - mean_a) * (a - mean_a)).sum::<f32>() / b as f32;
+                let var_a: f32 = raw_adv_b
+                    .iter()
+                    .map(|a| (a - mean_a) * (a - mean_a))
+                    .sum::<f32>()
+                    / b as f32;
                 let std_a = var_a.sqrt() + 1e-8;
                 let adv_b: Vec<f32> = raw_adv_b.iter().map(|a| (a - mean_a) / std_a).collect();
 
                 let huber = if cfg.fpo_pp { 0.0 } else { cfg.huber_delta };
                 let sqrt_red = cfg.fpo_pp;
                 if let Some(ref ov) = old_vel {
-                    let (ol, _, _) = cfm_eval(ov, &act_b, &obs_b, &t_b, &eps_b, b, m, huber, sqrt_red);
+                    let (ol, _, _) =
+                        cfm_eval(ov, &act_b, &obs_b, &t_b, &eps_b, b, m, huber, sqrt_red);
                     old_l_b = ol;
                 }
                 let (new_l_b, diff, vcache) =
                     cfm_eval(&vel, &act_b, &obs_b, &t_b, &eps_b, b, m, huber, sqrt_red);
 
-                let denom = if sqrt_red { (ad as f32).sqrt() } else { ad as f32 };
+                let denom = if sqrt_red {
+                    (ad as f32).sqrt()
+                } else {
+                    ad as f32
+                };
                 let mut grad_vout = vec![0.0f32; b * m * ad];
                 for k in 0..b {
                     let max_new = if cfg.fpo_pp && raw_adv_b[k] <= 0.0 {
@@ -406,7 +445,8 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
                             delta.clamp(-cfg.cfm_diff_clamp, cfg.cfm_diff_clamp)
                         };
                         let ratio = safe.exp();
-                        let dsurr_dr = surrogate_grad_ratio(ratio, adv_b[k], cfg.clip, cfg.surrogate);
+                        let dsurr_dr =
+                            surrogate_grad_ratio(ratio, adv_b[k], cfg.clip, cfg.surrogate);
                         // d(-surr)/d(ln_g) = +dsurr_dr * ratio / (b * n_groups) if not clamped
                         let dloss_dln_g = if ln_raw <= max_new {
                             dsurr_dr * ratio / (b * n_groups) as f32
@@ -454,7 +494,11 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
         }
 
         if iter % 5 == 4 || iter + 1 == total_iters {
-            let avg = if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 };
+            let avg = if recent.is_empty() {
+                0.0
+            } else {
+                recent.iter().sum::<f32>() / recent.len() as f32
+            };
             let tag = if cfg.fpo_pp { "fpo++" } else { "fpo" };
             println!(
                 "{} iter {}/{} steps {} ep_return {:.1} elapsed {:.1}s",
@@ -467,7 +511,11 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
             );
         }
     }
-    if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 }
+    if recent.is_empty() {
+        0.0
+    } else {
+        recent.iter().sum::<f32>() / recent.len() as f32
+    }
 }
 
 /// Batched FPO / FPO++ over `VecEnv` (supports persistent thread pool with `parallel_steps`).
@@ -482,7 +530,11 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
     let mut critic = Net::new(&mut rng, &[od, 64, 64, 1]);
 
     let m = cfg.num_mc;
-    let group = if cfg.fpo_pp { cfg.group_size.max(1).min(m) } else { m };
+    let group = if cfg.fpo_pp {
+        cfg.group_size.max(1).min(m)
+    } else {
+        m
+    };
     assert_eq!(m % group, 0, "group_size must divide num_mc");
     let n_groups = m / group;
 
@@ -538,9 +590,9 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
 
             let mut env_acts = vec![0.0f32; n_envs * ad];
             for e in 0..n_envs {
-                for d in 0..ad {
+                for (d, &b) in bound.iter().enumerate() {
                     let idx = e * ad + d;
-                    env_acts[idx] = flow_acts[idx].clamp(-1.0, 1.0) * bound[d];
+                    env_acts[idx] = flow_acts[idx].clamp(-1.0, 1.0) * b;
                 }
             }
             let (next, rews, dones, trunc_obs) = if parallel_steps {
@@ -569,7 +621,7 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
         let last_vals = critic.forward_eval(&obs, n_envs);
         let mut adv = vec![0.0f32; batch];
         let mut ret = vec![0.0f32; batch];
-        for e in 0..n_envs {
+        for (e, &lv) in last_vals.iter().enumerate() {
             let mut r_e = vec![0.0f32; steps_per_env];
             let mut v_e = vec![0.0f32; steps_per_env];
             let mut d_e = vec![0.0f32; steps_per_env];
@@ -579,7 +631,7 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
                 v_e[s] = s_val[idx];
                 d_e[s] = s_done[idx];
             }
-            let (a_e, ret_e) = gae(&r_e, &v_e, &d_e, last_vals[e], cfg.gamma, cfg.gae_lambda);
+            let (a_e, ret_e) = gae(&r_e, &v_e, &d_e, lv, cfg.gamma, cfg.gae_lambda);
             for s in 0..steps_per_env {
                 let idx = s * n_envs + e;
                 adv[idx] = a_e[s];
@@ -628,21 +680,29 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
                 }
 
                 let mean_a: f32 = raw_adv_b.iter().sum::<f32>() / b as f32;
-                let var_a: f32 =
-                    raw_adv_b.iter().map(|a| (a - mean_a) * (a - mean_a)).sum::<f32>() / b as f32;
+                let var_a: f32 = raw_adv_b
+                    .iter()
+                    .map(|a| (a - mean_a) * (a - mean_a))
+                    .sum::<f32>()
+                    / b as f32;
                 let std_a = var_a.sqrt() + 1e-8;
                 let adv_b: Vec<f32> = raw_adv_b.iter().map(|a| (a - mean_a) / std_a).collect();
 
                 let huber = if cfg.fpo_pp { 0.0 } else { cfg.huber_delta };
                 let sqrt_red = cfg.fpo_pp;
                 if let Some(ref ov) = old_vel {
-                    let (ol, _, _) = cfm_eval(ov, &act_b, &obs_b, &t_b, &eps_b, b, m, huber, sqrt_red);
+                    let (ol, _, _) =
+                        cfm_eval(ov, &act_b, &obs_b, &t_b, &eps_b, b, m, huber, sqrt_red);
                     old_l_b = ol;
                 }
                 let (new_l_b, diff, vcache) =
                     cfm_eval(&vel, &act_b, &obs_b, &t_b, &eps_b, b, m, huber, sqrt_red);
 
-                let denom = if sqrt_red { (ad as f32).sqrt() } else { ad as f32 };
+                let denom = if sqrt_red {
+                    (ad as f32).sqrt()
+                } else {
+                    ad as f32
+                };
                 let mut grad_vout = vec![0.0f32; b * m * ad];
                 for k in 0..b {
                     let max_new = if cfg.fpo_pp && raw_adv_b[k] <= 0.0 {
@@ -668,7 +728,8 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
                             delta.clamp(-cfg.cfm_diff_clamp, cfg.cfm_diff_clamp)
                         };
                         let ratio = safe.exp();
-                        let dsurr_dr = surrogate_grad_ratio(ratio, adv_b[k], cfg.clip, cfg.surrogate);
+                        let dsurr_dr =
+                            surrogate_grad_ratio(ratio, adv_b[k], cfg.clip, cfg.surrogate);
                         let dloss_dln_g = if ln_raw <= max_new {
                             dsurr_dr * ratio / (b * n_groups) as f32
                         } else {
@@ -715,7 +776,11 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
         }
 
         if iter % 5 == 4 || iter + 1 == total_iters {
-            let avg = if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 };
+            let avg = if recent.is_empty() {
+                0.0
+            } else {
+                recent.iter().sum::<f32>() / recent.len() as f32
+            };
             let tag = if cfg.fpo_pp { "fpo++(vec)" } else { "fpo(vec)" };
             println!(
                 "{} iter {}/{} steps {} ep_return {:.1} elapsed {:.1}s",
@@ -728,7 +793,11 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
             );
         }
     }
-    if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 }
+    if recent.is_empty() {
+        0.0
+    } else {
+        recent.iter().sum::<f32>() / recent.len() as f32
+    }
 }
 
 #[cfg(test)]
@@ -739,16 +808,18 @@ mod tests {
     #[test]
     fn fpo_and_fpo_pp_pendulum_smoke() {
         let mut env = Pendulum::new(200);
-        let mut cfg = Config::default();
-        cfg.total_steps = 512;
-        cfg.rollout_steps = 256;
-        cfg.epochs = 2;
-        cfg.minibatch = 64;
-        cfg.num_mc = 4;
-        cfg.hidden_dim = 32;
-        cfg.integration_steps = 4;
+        let mut cfg = Config {
+            total_steps: 512,
+            rollout_steps: 256,
+            epochs: 2,
+            minibatch: 64,
+            num_mc: 4,
+            hidden_dim: 32,
+            integration_steps: 4,
+            fpo_pp: false,
+            ..Default::default()
+        };
 
-        cfg.fpo_pp = false;
         let r1 = run(&cfg, &mut env);
         assert!(r1.is_finite());
 

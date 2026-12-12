@@ -14,10 +14,14 @@ pub struct Hopper {
 
 impl Hopper {
     pub fn new(xml_path: &str) -> Result<Self, String> {
-        let model = Box::new(
-            MjModel::from_xml(xml_path).map_err(|e| format!("load {}: {}", xml_path, e))?,
-        );
-        Ok(Hopper { data: MjData::new(model), t: 0, max_steps: 1000, frame_skip: 4 })
+        let model =
+            Box::new(MjModel::from_xml(xml_path).map_err(|e| format!("load {}: {}", xml_path, e))?);
+        Ok(Hopper {
+            data: MjData::new(model),
+            t: 0,
+            max_steps: 1000,
+            frame_skip: 4,
+        })
     }
 
     fn observe(&self) -> Vec<f32> {
@@ -36,9 +40,15 @@ impl Hopper {
 }
 
 impl Env for Hopper {
-    fn obs_dim(&self) -> usize { 11 }
-    fn act_dim(&self) -> usize { 3 }
-    fn act_bound(&self) -> Vec<f32> { vec![1.0, 1.0, 1.0] }
+    fn obs_dim(&self) -> usize {
+        11
+    }
+    fn act_dim(&self) -> usize {
+        3
+    }
+    fn act_bound(&self) -> Vec<f32> {
+        vec![1.0, 1.0, 1.0]
+    }
 
     fn reset(&mut self, rng: &mut Rng) -> Vec<f32> {
         self.data.reset();
@@ -91,10 +101,14 @@ pub struct HalfCheetah {
 
 impl HalfCheetah {
     pub fn new(xml_path: &str) -> Result<Self, String> {
-        let model = Box::new(
-            MjModel::from_xml(xml_path).map_err(|e| format!("load {}: {}", xml_path, e))?,
-        );
-        Ok(HalfCheetah { data: MjData::new(model), t: 0, max_steps: 1000, frame_skip: 5 })
+        let model =
+            Box::new(MjModel::from_xml(xml_path).map_err(|e| format!("load {}: {}", xml_path, e))?);
+        Ok(HalfCheetah {
+            data: MjData::new(model),
+            t: 0,
+            max_steps: 1000,
+            frame_skip: 5,
+        })
     }
 
     fn observe(&self) -> Vec<f32> {
@@ -107,9 +121,15 @@ impl HalfCheetah {
 }
 
 impl Env for HalfCheetah {
-    fn obs_dim(&self) -> usize { 17 }
-    fn act_dim(&self) -> usize { 6 }
-    fn act_bound(&self) -> Vec<f32> { vec![1.0; 6] }
+    fn obs_dim(&self) -> usize {
+        17
+    }
+    fn act_dim(&self) -> usize {
+        6
+    }
+    fn act_bound(&self) -> Vec<f32> {
+        vec![1.0; 6]
+    }
 
     fn reset(&mut self, rng: &mut Rng) -> Vec<f32> {
         self.data.reset();

@@ -24,7 +24,10 @@ struct Cur<'a> {
 
 impl Cur<'_> {
     fn take(&mut self, n: usize) -> io::Result<&[u8]> {
-        let end = self.pos.checked_add(n).ok_or_else(|| invalid("offset overflow"))?;
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| invalid("offset overflow"))?;
         if end > self.b.len() {
             return Err(invalid("unexpected end of checkpoint"));
         }
@@ -44,11 +47,13 @@ impl Cur<'_> {
         Ok(f32::from_le_bytes([r[0], r[1], r[2], r[3]]))
     }
     fn vec_f32(&mut self, count: usize) -> io::Result<Vec<f32>> {
-        let nbytes = count.checked_mul(4).ok_or_else(|| invalid("vec size overflow"))?;
+        let nbytes = count
+            .checked_mul(4)
+            .ok_or_else(|| invalid("vec size overflow"))?;
         let raw = self.take(nbytes)?;
         let mut out = Vec::with_capacity(count);
-        for c in raw.chunks_exact(4) {
-            out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        for &c in raw.as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(c));
         }
         Ok(out)
     }
@@ -97,7 +102,9 @@ fn load_net(c: &mut Cur) -> io::Result<Net> {
         }
         let nin = in_dim as usize;
         let nout = out_dim as usize;
-        let nw = nin.checked_mul(nout).ok_or_else(|| invalid("layer size overflow"))?;
+        let nw = nin
+            .checked_mul(nout)
+            .ok_or_else(|| invalid("layer size overflow"))?;
         let w = c.vec_f32(nw)?;
         let b = c.vec_f32(nout)?;
         let mw = c.vec_f32(nw)?;
@@ -106,7 +113,10 @@ fn load_net(c: &mut Cur) -> io::Result<Net> {
         let vb = c.vec_f32(nout)?;
         layers.push(Lin::from_state(nin, nout, w, b, mw, mb, vw, vb));
     }
-    Ok(Net { layers, act: crate::mlp::Activation::Tanh })
+    Ok(Net {
+        layers,
+        act: crate::mlp::Activation::Tanh,
+    })
 }
 
 pub fn save(net: &ActorCritic, adam_t: f32, path: &Path) -> io::Result<()> {
@@ -148,7 +158,10 @@ pub fn load(path: &Path) -> io::Result<(ActorCritic, f32)> {
     if c.pos != data.len() {
         return Err(invalid("trailing bytes in checkpoint"));
     }
-    Ok((ActorCritic::from_parts(actor, critic, log_std, act_bound, m_log_std, v_log_std), adam_t))
+    Ok((
+        ActorCritic::from_parts(actor, critic, log_std, act_bound, m_log_std, v_log_std),
+        adam_t,
+    ))
 }
 #[cfg(test)]
 mod tests {
@@ -161,10 +174,18 @@ mod tests {
 
     fn perturb(net: &mut Net) {
         for l in net.layers.iter_mut() {
-            for v in l.mw.iter_mut() { *v = 0.25; }
-            for v in l.mb.iter_mut() { *v = -0.5; }
-            for v in l.vw.iter_mut() { *v = 0.75; }
-            for v in l.vb.iter_mut() { *v = 1.25; }
+            for v in l.mw.iter_mut() {
+                *v = 0.25;
+            }
+            for v in l.mb.iter_mut() {
+                *v = -0.5;
+            }
+            for v in l.vw.iter_mut() {
+                *v = 0.75;
+            }
+            for v in l.vb.iter_mut() {
+                *v = 1.25;
+            }
         }
     }
 

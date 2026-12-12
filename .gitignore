@@ -134,3 +134,4 @@ venv.bak/
 .spike-target/
 .mujoco-dl/
 MUJOCO_LOG.TXT
+artifacts/

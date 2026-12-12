@@ -41,7 +41,8 @@ pub trait PolicyBackend {
     fn act_dim(&self) -> usize;
     fn act_bound(&self) -> &[f32];
     fn act(&self, rng: &mut Rng, obs: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32);
-    fn act_batch(&self, rng: &mut Rng, obs: &[f32], batch: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>);
+    fn act_batch(&self, rng: &mut Rng, obs: &[f32], batch: usize)
+        -> (Vec<f32>, Vec<f32>, Vec<f32>);
     fn value(&self, obs: &[f32]) -> f32;
     fn value_batch(&self, obs: &[f32], batch: usize) -> Vec<f32>;
     fn ppo_update(&mut self, batch: &PpoBatch<'_>, params: &PpoUpdateParams) -> UpdateStats;
@@ -81,7 +82,12 @@ impl PolicyBackend for StdBackend {
         self.net.act(rng, obs)
     }
 
-    fn act_batch(&self, rng: &mut Rng, obs: &[f32], batch: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    fn act_batch(
+        &self,
+        rng: &mut Rng,
+        obs: &[f32],
+        batch: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         self.net.act_batch(rng, obs, batch)
     }
 
@@ -105,17 +111,18 @@ impl PolicyBackend for StdBackend {
         let mut grad_log_std = 0.0f32;
         let mut pg_loss_sum = 0.0f32;
         let mut approx_kl_sum = 0.0f32;
-        let half_ln_2pi = 0.9189385332046727f32;
-        let entropy_per_dim = 0.5 * (2.0 * std::f32::consts::PI * std::f32::consts::E).ln() + log_std;
+        let half_ln_2pi = 0.918_938_5_f32;
+        let entropy_per_dim =
+            0.5 * (2.0 * std::f32::consts::PI * std::f32::consts::E).ln() + log_std;
         let entropy = entropy_per_dim * ad as f32;
 
         for k in 0..b {
             let mut new_logp = 0.0f32;
             let mut means = vec![0.0f32; ad];
-            for d in 0..ad {
+            for (d, m) in means.iter_mut().enumerate() {
                 let idx = k * ad + d;
                 let mean = raw[idx];
-                means[d] = mean;
+                *m = mean;
                 let z = (batch.act[idx] - mean) / std;
                 new_logp += -0.5 * z * z - log_std - half_ln_2pi;
             }
@@ -127,11 +134,11 @@ impl PolicyBackend for StdBackend {
             pg_loss_sum += -unclipped.min(clipped);
             let active = if unclipped > clipped { 0.0 } else { 1.0 };
             let dlogp = -active * batch.adv[k] * ratio / b as f32;
-            for d in 0..ad {
+            for (d, &m) in means.iter().enumerate() {
                 let idx = k * ad + d;
-                let z = (batch.act[idx] - means[d]) / std;
+                let z = (batch.act[idx] - m) / std;
                 grad_log_std += dlogp * (z * z - 1.0);
-                let dmean = dlogp * (batch.act[idx] - means[d]) / (std * std);
+                let dmean = dlogp * (batch.act[idx] - m) / (std * std);
                 grad_raw[idx] = dmean;
             }
         }
@@ -148,7 +155,8 @@ impl PolicyBackend for StdBackend {
         for k in 0..b {
             let e = vals[k] - batch.ret[k];
             let dval = if params.clip_vloss {
-                let vc = batch.old_val[k] + (vals[k] - batch.old_val[k]).clamp(-params.clip, params.clip);
+                let vc = batch.old_val[k]
+                    + (vals[k] - batch.old_val[k]).clamp(-params.clip, params.clip);
                 let ec = vc - batch.ret[k];
                 vf_loss_sum += 0.5 * (e * e).max(ec * ec);
                 if ec * ec > e * e {
@@ -195,16 +203,28 @@ impl PolicyBackend for StdBackend {
         let ad = self.act_dim();
         let (loaded, t) = crate::checkpoint::load(path)?;
         if loaded.actor.layers[0].in_dim != od {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "checkpoint obs dim mismatch"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint obs dim mismatch",
+            ));
         }
         if loaded.actor.layers.last().unwrap().out_dim != ad {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "checkpoint act dim mismatch"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint act dim mismatch",
+            ));
         }
         if loaded.critic.layers.last().unwrap().out_dim != 1 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "checkpoint critic dim mismatch"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint critic dim mismatch",
+            ));
         }
         if loaded.act_bound.len() != ad {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "checkpoint act_bound mismatch"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint act_bound mismatch",
+            ));
         }
         self.net = loaded;
         self.adam_t = t.max(1.0);

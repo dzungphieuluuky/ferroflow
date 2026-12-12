@@ -241,7 +241,9 @@ impl WgpuContext {
 
         let mut encoder = self
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mlp_fwd") });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("mlp_fwd"),
+            });
         let last = gnet.layers.len() - 1;
         let mut src_is_a = true;
         for (li, layer) in gnet.layers.iter().enumerate() {
@@ -251,21 +253,42 @@ impl WgpuContext {
                 out_dim: layer.out_dim as u32,
                 apply_tanh: if li != last { 1 } else { 0 },
             };
-            let p_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("params"),
-                contents: bytemuck::bytes_of(&p),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let (in_buf, out_buf) = if src_is_a { (&buf_a, &buf_b) } else { (&buf_b, &buf_a) };
+            let p_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("params"),
+                    contents: bytemuck::bytes_of(&p),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            let (in_buf, out_buf) = if src_is_a {
+                (&buf_a, &buf_b)
+            } else {
+                (&buf_b, &buf_a)
+            };
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("linear_bg"),
                 layout: &self.bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: in_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: layer.w_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: layer.b_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: out_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: p_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: in_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: layer.w_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: layer.b_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: out_buf.as_entire_binding(),
+                    },
                 ],
             });
             {
@@ -311,8 +334,15 @@ impl WgpuContext {
     pub fn bench_forward(&self, net: &Net, batch: usize, reps: usize) -> (f64, f64) {
         let gnet = GpuNet::from_net(&self.device, net);
         let in_dim = net.layers[0].in_dim;
-        let max_dim = net.layers.iter().map(|l| l.in_dim.max(l.out_dim)).max().unwrap_or(1);
-        let x: Vec<f32> = (0..batch * in_dim).map(|i| ((i % 89) as f32) * 0.01 - 0.4).collect();
+        let max_dim = net
+            .layers
+            .iter()
+            .map(|l| l.in_dim.max(l.out_dim))
+            .max()
+            .unwrap_or(1);
+        let x: Vec<f32> = (0..batch * in_dim)
+            .map(|i| ((i % 89) as f32) * 0.01 - 0.4)
+            .collect();
         let buf_bytes = (batch * max_dim * 4) as u64;
         let buf_a = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bench_a"),
@@ -338,21 +368,42 @@ impl WgpuContext {
                 out_dim: layer.out_dim as u32,
                 apply_tanh: if li != last { 1 } else { 0 },
             };
-            let p_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("p"),
-                contents: bytemuck::bytes_of(&p),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let (in_buf, out_buf) = if src_is_a { (&buf_a, &buf_b) } else { (&buf_b, &buf_a) };
+            let p_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("p"),
+                    contents: bytemuck::bytes_of(&p),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            let (in_buf, out_buf) = if src_is_a {
+                (&buf_a, &buf_b)
+            } else {
+                (&buf_b, &buf_a)
+            };
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bg"),
                 layout: &self.bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: in_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: layer.w_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: layer.b_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: out_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: p_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: in_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: layer.w_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: layer.b_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: out_buf.as_entire_binding(),
+                    },
                 ],
             });
             bgs.push((bg, layer.out_dim as u32));
@@ -360,7 +411,9 @@ impl WgpuContext {
         }
 
         let dispatch_once = || {
-            let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
             for (bg, out_dim) in bgs.iter() {
                 let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
                 cpass.set_pipeline(&self.pipeline);
@@ -397,7 +450,12 @@ pub struct WgpuBackend {
 }
 
 impl WgpuBackend {
-    pub fn new(rng: &mut Rng, obs_dim: usize, act_dim: usize, act_bound: Vec<f32>) -> Result<Self, String> {
+    pub fn new(
+        rng: &mut Rng,
+        obs_dim: usize,
+        act_dim: usize,
+        act_bound: Vec<f32>,
+    ) -> Result<Self, String> {
         let ctx = WgpuContext::new()?;
         let cpu = StdBackend::new(rng, obs_dim, act_dim, act_bound);
         let gpu_actor = GpuNet::from_net(&ctx.device, &cpu.net.actor);
@@ -417,15 +475,26 @@ impl WgpuBackend {
 }
 
 impl PolicyBackend for WgpuBackend {
-    fn obs_dim(&self) -> usize { self.cpu.obs_dim() }
-    fn act_dim(&self) -> usize { self.cpu.act_dim() }
-    fn act_bound(&self) -> &[f32] { self.cpu.act_bound() }
+    fn obs_dim(&self) -> usize {
+        self.cpu.obs_dim()
+    }
+    fn act_dim(&self) -> usize {
+        self.cpu.act_dim()
+    }
+    fn act_bound(&self) -> &[f32] {
+        self.cpu.act_bound()
+    }
 
     fn act(&self, rng: &mut Rng, obs: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32) {
         self.cpu.act(rng, obs)
     }
 
-    fn act_batch(&self, rng: &mut Rng, obs: &[f32], batch: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    fn act_batch(
+        &self,
+        rng: &mut Rng,
+        obs: &[f32],
+        batch: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         if batch < self.gpu_batch_threshold {
             return self.cpu.act_batch(rng, obs, batch);
         }
@@ -450,7 +519,9 @@ impl PolicyBackend for WgpuBackend {
         (actions, logps, vals)
     }
 
-    fn value(&self, obs: &[f32]) -> f32 { self.cpu.value(obs) }
+    fn value(&self, obs: &[f32]) -> f32 {
+        self.cpu.value(obs)
+    }
 
     fn value_batch(&self, obs: &[f32], batch: usize) -> Vec<f32> {
         if batch < self.gpu_batch_threshold {
@@ -461,12 +532,16 @@ impl PolicyBackend for WgpuBackend {
 
     fn ppo_update(&mut self, batch: &PpoBatch<'_>, params: &PpoUpdateParams) -> UpdateStats {
         let st = self.cpu.ppo_update(batch, params);
-        self.gpu_actor.sync_from(&self.ctx.queue, &self.cpu.net.actor);
-        self.gpu_critic.sync_from(&self.ctx.queue, &self.cpu.net.critic);
+        self.gpu_actor
+            .sync_from(&self.ctx.queue, &self.cpu.net.actor);
+        self.gpu_critic
+            .sync_from(&self.ctx.queue, &self.cpu.net.critic);
         st
     }
 
-    fn log_std_mean(&self) -> f32 { self.cpu.log_std_mean() }
+    fn log_std_mean(&self) -> f32 {
+        self.cpu.log_std_mean()
+    }
 
     fn save_checkpoint(&self, path: &Path) -> io::Result<()> {
         self.cpu.save_checkpoint(path)
@@ -474,8 +549,10 @@ impl PolicyBackend for WgpuBackend {
 
     fn load_checkpoint(&mut self, path: &Path) -> io::Result<()> {
         self.cpu.load_checkpoint(path)?;
-        self.gpu_actor.sync_from(&self.ctx.queue, &self.cpu.net.actor);
-        self.gpu_critic.sync_from(&self.ctx.queue, &self.cpu.net.critic);
+        self.gpu_actor
+            .sync_from(&self.ctx.queue, &self.cpu.net.actor);
+        self.gpu_critic
+            .sync_from(&self.ctx.queue, &self.cpu.net.critic);
         Ok(())
     }
 }
@@ -489,7 +566,9 @@ pub fn run_gpu_bench() {
     for bs in [64usize, 512, 2048, 8192] {
         let reps = (100_000 / bs).clamp(50, 1000);
         let (g_rows, g_ms) = ctx.bench_forward(&net, bs, reps);
-        let x: Vec<f32> = (0..bs * 11).map(|i| ((i % 89) as f32) * 0.01 - 0.4).collect();
+        let x: Vec<f32> = (0..bs * 11)
+            .map(|i| ((i % 89) as f32) * 0.01 - 0.4)
+            .collect();
         let t0 = Instant::now();
         let mut sink = 0.0f32;
         for _ in 0..reps {
@@ -502,7 +581,12 @@ pub fn run_gpu_bench() {
         let c_ms = c_s / reps as f64 * 1000.0;
         println!(
             "{},{:.0},{:.4},{:.0},{:.4},{:.2}x",
-            bs, g_rows, g_ms, c_rows, c_ms, g_rows / c_rows
+            bs,
+            g_rows,
+            g_ms,
+            c_rows,
+            c_ms,
+            g_rows / c_rows
         );
     }
 }
@@ -520,7 +604,9 @@ mod tests {
         let mut rng = Rng::new(7);
         let net = Net::new(&mut rng, &[11, 64, 64, 3]);
         let gnet = GpuNet::from_net(&ctx.device, &net);
-        let x: Vec<f32> = (0..64 * 11).map(|i| ((i % 37) as f32) * 0.05 - 0.9).collect();
+        let x: Vec<f32> = (0..64 * 11)
+            .map(|i| ((i % 37) as f32) * 0.05 - 0.9)
+            .collect();
         let y_cpu = net.forward_eval(&x, 64);
         let y_gpu = ctx.forward_gpu(&gnet, &x, 64);
         assert_eq!(y_cpu.len(), y_gpu.len());

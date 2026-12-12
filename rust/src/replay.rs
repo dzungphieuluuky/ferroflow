@@ -80,6 +80,12 @@ impl ReplayBuffer {
             rew[k] = self.rew[idx];
             done[k] = self.done[idx];
         }
-        ReplayBatch { obs, next_obs, act, rew, done }
+        ReplayBatch {
+            obs,
+            next_obs,
+            act,
+            rew,
+            done,
+        }
     }
 }

@@ -102,7 +102,11 @@ pub fn gae(
     let mut adv = vec![0.0f32; n];
     let mut last = 0.0f32;
     for i in (0..n).rev() {
-        let next_v = if i + 1 == n { last_value } else { values[i + 1] };
+        let next_v = if i + 1 == n {
+            last_value
+        } else {
+            values[i + 1]
+        };
         let next_nd = 1.0 - dones[i];
         let delta = rewards[i] + gamma * next_v * next_nd - values[i];
         last = delta + gamma * lambda * next_nd * last;
@@ -146,7 +150,9 @@ pub fn run_with_backend<B: PolicyBackend>(
     assert_eq!(backend.obs_dim(), od, "backend obs dim mismatch");
     assert_eq!(backend.act_dim(), ad, "backend act dim mismatch");
     if let Some(p) = &cfg.load_checkpoint {
-        backend.load_checkpoint(Path::new(p)).expect("load checkpoint");
+        backend
+            .load_checkpoint(Path::new(p))
+            .expect("load checkpoint");
     }
     let mut obs = env.reset(rng);
     let n = cfg.rollout_steps;
@@ -196,7 +202,14 @@ pub fn run_with_backend<B: PolicyBackend>(
             }
         }
         let last_value = backend.value(&obs);
-        let (adv, ret) = gae(&s_rew, &s_val, &s_done, last_value, cfg.gamma, cfg.gae_lambda);
+        let (adv, ret) = gae(
+            &s_rew,
+            &s_val,
+            &s_done,
+            last_value,
+            cfg.gamma,
+            cfg.gae_lambda,
+        );
         let lr_now = cfg.lr * (1.0 - iter as f32 / total_iters as f32);
         let params = PpoUpdateParams {
             lr: lr_now,
@@ -215,7 +228,9 @@ pub fn run_with_backend<B: PolicyBackend>(
             while start_idx != n {
                 let end = (start_idx + cfg.minibatch).min(n);
                 let mb = &order[start_idx..end];
-                let st = update_minibatch(backend, mb, od, ad, &s_obs, &s_act, &s_logp, &s_val, &adv, &ret, &params);
+                let st = update_minibatch(
+                    backend, mb, od, ad, &s_obs, &s_act, &s_logp, &s_val, &adv, &ret, &params,
+                );
                 kl_sum += st.approx_kl;
                 mb_count += 1;
                 start_idx = end;
@@ -227,8 +242,17 @@ pub fn run_with_backend<B: PolicyBackend>(
             }
         }
         if iter % 10 == 9 || iter + 1 == total_iters {
-            let mean_ret = if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 };
-            let v_mse: f32 = s_val.iter().zip(ret.iter()).map(|(v, r)| (v - r) * (v - r)).sum::<f32>() / n as f32;
+            let mean_ret = if recent.is_empty() {
+                0.0
+            } else {
+                recent.iter().sum::<f32>() / recent.len() as f32
+            };
+            let v_mse: f32 = s_val
+                .iter()
+                .zip(ret.iter())
+                .map(|(v, r)| (v - r) * (v - r))
+                .sum::<f32>()
+                / n as f32;
             println!(
                 "iter {}/{} steps {} ep_return {:.1} v_mse {:.1} log_std {:.2} elapsed {:.1}s",
                 iter + 1,
@@ -242,9 +266,15 @@ pub fn run_with_backend<B: PolicyBackend>(
         }
     }
     if let Some(p) = &cfg.save_checkpoint {
-        backend.save_checkpoint(Path::new(p)).expect("save checkpoint");
+        backend
+            .save_checkpoint(Path::new(p))
+            .expect("save checkpoint");
     }
-    if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 }
+    if recent.is_empty() {
+        0.0
+    } else {
+        recent.iter().sum::<f32>() / recent.len() as f32
+    }
 }
 
 // Batched PPO over a VecEnv. cfg.rollout_steps is steps per env per
@@ -268,7 +298,9 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
     assert_eq!(backend.obs_dim(), od, "backend obs dim mismatch");
     assert_eq!(backend.act_dim(), ad, "backend act dim mismatch");
     if let Some(p) = &cfg.load_checkpoint {
-        backend.load_checkpoint(Path::new(p)).expect("load checkpoint");
+        backend
+            .load_checkpoint(Path::new(p))
+            .expect("load checkpoint");
     }
     let mut obs = venv.reset_all(rng);
     let steps_per_env = cfg.rollout_steps;
@@ -324,7 +356,7 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
         let last_values = backend.value_batch(&obs, n_envs);
         let mut adv = vec![0.0f32; batch];
         let mut ret = vec![0.0f32; batch];
-        for e in 0..n_envs {
+        for (e, &lv) in last_values.iter().enumerate() {
             let mut r_e = vec![0.0f32; steps_per_env];
             let mut v_e = vec![0.0f32; steps_per_env];
             let mut d_e = vec![0.0f32; steps_per_env];
@@ -334,7 +366,7 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
                 v_e[s] = s_val[idx];
                 d_e[s] = s_done[idx];
             }
-            let (a_e, ret_e) = gae(&r_e, &v_e, &d_e, last_values[e], cfg.gamma, cfg.gae_lambda);
+            let (a_e, ret_e) = gae(&r_e, &v_e, &d_e, lv, cfg.gamma, cfg.gae_lambda);
             for s in 0..steps_per_env {
                 let idx = s * n_envs + e;
                 adv[idx] = a_e[s];
@@ -359,7 +391,9 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
             while start_idx != batch {
                 let end = (start_idx + cfg.minibatch).min(batch);
                 let mb = &order[start_idx..end];
-                let st = update_minibatch(backend, mb, od, ad, &s_obs, &s_act, &s_logp, &s_val, &adv, &ret, &params);
+                let st = update_minibatch(
+                    backend, mb, od, ad, &s_obs, &s_act, &s_logp, &s_val, &adv, &ret, &params,
+                );
                 kl_sum += st.approx_kl;
                 mb_count += 1;
                 start_idx = end;
@@ -371,8 +405,17 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
             }
         }
         if iter % 10 == 9 || iter + 1 == total_iters {
-            let mean_ret = if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 };
-            let v_mse: f32 = s_val.iter().zip(ret.iter()).map(|(v, r)| (v - r) * (v - r)).sum::<f32>() / batch as f32;
+            let mean_ret = if recent.is_empty() {
+                0.0
+            } else {
+                recent.iter().sum::<f32>() / recent.len() as f32
+            };
+            let v_mse: f32 = s_val
+                .iter()
+                .zip(ret.iter())
+                .map(|(v, r)| (v - r) * (v - r))
+                .sum::<f32>()
+                / batch as f32;
             println!(
                 "iter {}/{} steps {} ep_return {:.1} v_mse {:.1} log_std {:.2} elapsed {:.1}s",
                 iter + 1,
@@ -386,9 +429,15 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
         }
     }
     if let Some(p) = &cfg.save_checkpoint {
-        backend.save_checkpoint(Path::new(p)).expect("save checkpoint");
+        backend
+            .save_checkpoint(Path::new(p))
+            .expect("save checkpoint");
     }
-    if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 }
+    if recent.is_empty() {
+        0.0
+    } else {
+        recent.iter().sum::<f32>() / recent.len() as f32
+    }
 }
 
 fn shuffle(v: &mut [usize], rng: &mut Rng) {
@@ -430,7 +479,11 @@ fn update_minibatch<B: PolicyBackend>(
         ret_b[k] = ret_all[*i];
     }
     let mean_a: f32 = adv_b.iter().sum::<f32>() / b as f32;
-    let var_a: f32 = adv_b.iter().map(|a| (a - mean_a) * (a - mean_a)).sum::<f32>() / b as f32;
+    let var_a: f32 = adv_b
+        .iter()
+        .map(|a| (a - mean_a) * (a - mean_a))
+        .sum::<f32>()
+        / b as f32;
     let std_a = var_a.sqrt() + 1e-8;
     for a in adv_b.iter_mut() {
         *a = (*a - mean_a) / std_a;
@@ -455,13 +508,17 @@ mod tests {
     fn run_vec_smoke_pendulum() {
         use crate::env::Pendulum;
         use crate::vec_env::VecEnv;
-        let envs: Vec<Box<dyn Env>> = (0..4).map(|_| Box::new(Pendulum::new(200)) as Box<dyn Env>).collect();
+        let envs: Vec<Box<dyn Env>> = (0..4)
+            .map(|_| Box::new(Pendulum::new(200)) as Box<dyn Env>)
+            .collect();
         let mut venv = VecEnv::new(envs);
-        let mut cfg = Config::default();
-        cfg.total_steps = 4096;
-        cfg.rollout_steps = 64;
-        cfg.epochs = 2;
-        cfg.minibatch = 32;
+        let cfg = Config {
+            total_steps: 4096,
+            rollout_steps: 64,
+            epochs: 2,
+            minibatch: 32,
+            ..Default::default()
+        };
         let ret = run_vec(&cfg, &mut venv);
         assert!(ret.is_finite());
     }

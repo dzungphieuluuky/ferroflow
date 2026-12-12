@@ -10,10 +10,8 @@ fn arg_value(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1usize;
     while i != args.len() {
-        if args[i] == name {
-            if i + 1 != args.len() {
-                return Some(args[i + 1].clone());
-            }
+        if args[i] == name && i + 1 != args.len() {
+            return Some(args[i + 1].clone());
         }
         i += 1;
     }
@@ -37,8 +35,9 @@ fn boxed_env(name: &str) -> Box<dyn Env> {
         "halfcheetah" => {
             #[cfg(feature = "mujoco")]
             {
-                let xml = arg_value("--xml")
-                    .unwrap_or_else(|| format!("{}/assets/half_cheetah.xml", env!("CARGO_MANIFEST_DIR")));
+                let xml = arg_value("--xml").unwrap_or_else(|| {
+                    format!("{}/assets/half_cheetah.xml", env!("CARGO_MANIFEST_DIR"))
+                });
                 Box::new(ferroflow::hopper::HalfCheetah::new(&xml).expect("load halfcheetah xml"))
             }
             #[cfg(not(feature = "mujoco"))]
@@ -100,18 +99,30 @@ fn main() {
     match algo.as_str() {
         "dqn" => {
             let mut dcfg = ferroflow::dqn::Config::default();
-            if let Some(s) = arg_value("--steps") { dcfg.total_steps = s.parse().unwrap_or(dcfg.total_steps); }
-            if let Some(s) = arg_value("--seed") { dcfg.seed = s.parse().unwrap_or(dcfg.seed); }
-            if let Some(s) = arg_value("--lr") { dcfg.lr = s.parse().unwrap_or(dcfg.lr); }
+            if let Some(s) = arg_value("--steps") {
+                dcfg.total_steps = s.parse().unwrap_or(dcfg.total_steps);
+            }
+            if let Some(s) = arg_value("--seed") {
+                dcfg.seed = s.parse().unwrap_or(dcfg.seed);
+            }
+            if let Some(s) = arg_value("--lr") {
+                dcfg.lr = s.parse().unwrap_or(dcfg.lr);
+            }
             let ret = ferroflow::dqn::run_cartpole(&dcfg);
             println!("final avg episodic return: {:.1}", ret);
             return;
         }
         "td3" => {
             let mut tcfg = ferroflow::td3::Config::default();
-            if let Some(s) = arg_value("--steps") { tcfg.total_steps = s.parse().unwrap_or(tcfg.total_steps); }
-            if let Some(s) = arg_value("--seed") { tcfg.seed = s.parse().unwrap_or(tcfg.seed); }
-            if let Some(s) = arg_value("--lr") { tcfg.lr = s.parse().unwrap_or(tcfg.lr); }
+            if let Some(s) = arg_value("--steps") {
+                tcfg.total_steps = s.parse().unwrap_or(tcfg.total_steps);
+            }
+            if let Some(s) = arg_value("--seed") {
+                tcfg.seed = s.parse().unwrap_or(tcfg.seed);
+            }
+            if let Some(s) = arg_value("--lr") {
+                tcfg.lr = s.parse().unwrap_or(tcfg.lr);
+            }
             let mut env = boxed_env(&env_name);
             let ret = ferroflow::td3::run(&tcfg, &mut *env);
             println!("final avg episodic return: {:.1}", ret);
@@ -119,23 +130,41 @@ fn main() {
         }
         "sac" => {
             let mut scfg = ferroflow::sac::Config::default();
-            if let Some(s) = arg_value("--steps") { scfg.total_steps = s.parse().unwrap_or(scfg.total_steps); }
-            if let Some(s) = arg_value("--seed") { scfg.seed = s.parse().unwrap_or(scfg.seed); }
-            if let Some(s) = arg_value("--lr") { scfg.policy_lr = s.parse().unwrap_or(scfg.policy_lr); }
+            if let Some(s) = arg_value("--steps") {
+                scfg.total_steps = s.parse().unwrap_or(scfg.total_steps);
+            }
+            if let Some(s) = arg_value("--seed") {
+                scfg.seed = s.parse().unwrap_or(scfg.seed);
+            }
+            if let Some(s) = arg_value("--lr") {
+                scfg.policy_lr = s.parse().unwrap_or(scfg.policy_lr);
+            }
             let mut env = boxed_env(&env_name);
             let ret = ferroflow::sac::run(&scfg, &mut *env);
             println!("final avg episodic return: {:.1}", ret);
             return;
         }
         "fpo" | "fpo_pp" | "fpo++" => {
-            let mut fcfg = ferroflow::fpo::Config::default();
-            fcfg.fpo_pp = algo != "fpo";
-            if let Some(s) = arg_value("--steps") { fcfg.total_steps = s.parse().unwrap_or(fcfg.total_steps); }
-            if let Some(s) = arg_value("--seed") { fcfg.seed = s.parse().unwrap_or(fcfg.seed); }
-            if let Some(s) = arg_value("--lr") { fcfg.lr = s.parse().unwrap_or(fcfg.lr); }
-            if let Some(s) = arg_value("--rollout") { fcfg.rollout_steps = s.parse().unwrap_or(fcfg.rollout_steps); }
+            let mut fcfg = ferroflow::fpo::Config {
+                fpo_pp: algo != "fpo",
+                ..Default::default()
+            };
+            if let Some(s) = arg_value("--steps") {
+                fcfg.total_steps = s.parse().unwrap_or(fcfg.total_steps);
+            }
+            if let Some(s) = arg_value("--seed") {
+                fcfg.seed = s.parse().unwrap_or(fcfg.seed);
+            }
+            if let Some(s) = arg_value("--lr") {
+                fcfg.lr = s.parse().unwrap_or(fcfg.lr);
+            }
+            if let Some(s) = arg_value("--rollout") {
+                fcfg.rollout_steps = s.parse().unwrap_or(fcfg.rollout_steps);
+            }
             let ret = if has_flag("--vec-train") {
-                let n_envs: usize = arg_value("--envs").and_then(|v| v.parse().ok()).unwrap_or(8);
+                let n_envs: usize = arg_value("--envs")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(8);
                 let envs: Vec<Box<dyn Env>> = (0..n_envs).map(|_| boxed_env(&env_name)).collect();
                 let mut venv = ferroflow::vec_env::VecEnv::new(envs);
                 ferroflow::fpo::run_vec(&fcfg, &mut venv, has_flag("--par"))
@@ -149,44 +178,58 @@ fn main() {
         _ => {}
     }
     if has_flag("--bench-suite") {
-        let steps: usize = arg_value("--steps").and_then(|v| v.parse().ok()).unwrap_or(16_384);
-        let seeds: usize = arg_value("--seeds").and_then(|v| v.parse().ok()).unwrap_or(3);
+        let steps: usize = arg_value("--steps")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16_384);
+        let seeds: usize = arg_value("--seeds")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3);
         println!("algo,env,seed,steps,return,elapsed_s,steps_per_s");
         for algo_name in ["ppo", "td3", "sac", "fpo", "fpo++"] {
             for s in 1..=(seeds as u64) {
                 let t0 = std::time::Instant::now();
                 let ret = match algo_name {
                     "ppo" => {
-                        let mut c = Config::default();
-                        c.seed = s;
-                        c.total_steps = steps;
-                        c.rollout_steps = 128;
-                        c.parallel_steps = env_name != "pendulum";
-                        let envs: Vec<Box<dyn Env>> = (0..8).map(|_| boxed_env(&env_name)).collect();
+                        let c = Config {
+                            seed: s,
+                            total_steps: steps,
+                            rollout_steps: 128,
+                            parallel_steps: env_name != "pendulum",
+                            ..Default::default()
+                        };
+                        let envs: Vec<Box<dyn Env>> =
+                            (0..8).map(|_| boxed_env(&env_name)).collect();
                         let mut venv = ferroflow::vec_env::VecEnv::new(envs);
                         ppo::run_vec(&c, &mut venv)
                     }
                     "td3" => {
-                        let mut c = ferroflow::td3::Config::default();
-                        c.seed = s;
-                        c.total_steps = steps;
+                        let c = ferroflow::td3::Config {
+                            seed: s,
+                            total_steps: steps,
+                            ..Default::default()
+                        };
                         let mut env = boxed_env(&env_name);
                         ferroflow::td3::run(&c, &mut *env)
                     }
                     "sac" => {
-                        let mut c = ferroflow::sac::Config::default();
-                        c.seed = s;
-                        c.total_steps = steps;
+                        let c = ferroflow::sac::Config {
+                            seed: s,
+                            total_steps: steps,
+                            ..Default::default()
+                        };
                         let mut env = boxed_env(&env_name);
                         ferroflow::sac::run(&c, &mut *env)
                     }
                     "fpo" | "fpo++" => {
-                        let mut c = ferroflow::fpo::Config::default();
-                        c.seed = s;
-                        c.total_steps = steps;
-                        c.rollout_steps = 128;
-                        c.fpo_pp = algo_name == "fpo++";
-                        let envs: Vec<Box<dyn Env>> = (0..8).map(|_| boxed_env(&env_name)).collect();
+                        let c = ferroflow::fpo::Config {
+                            seed: s,
+                            total_steps: steps,
+                            rollout_steps: 128,
+                            fpo_pp: algo_name == "fpo++",
+                            ..Default::default()
+                        };
+                        let envs: Vec<Box<dyn Env>> =
+                            (0..8).map(|_| boxed_env(&env_name)).collect();
                         let mut venv = ferroflow::vec_env::VecEnv::new(envs);
                         ferroflow::fpo::run_vec(&c, &mut venv, env_name != "pendulum")
                     }
@@ -214,7 +257,10 @@ fn main() {
         let mut obs = env.reset(&mut rng);
         for i in 0..12 {
             let (a, _lp, mean, val) = net.act(&mut rng, &obs);
-            println!("step{} obs={:?} mean={:.3} act={:.3} val={:.3} raw_theta={:.3} raw_omega={:.3}", i, obs, mean[0], a[0], val, env.theta, env.omega);
+            println!(
+                "step{} obs={:?} mean={:.3} act={:.3} val={:.3} raw_theta={:.3} raw_omega={:.3}",
+                i, obs, mean[0], a[0], val, env.theta, env.omega
+            );
             let (next, _r, _d) = env.step(a[0]);
             obs = next;
         }
@@ -222,29 +268,41 @@ fn main() {
     }
     if let Some(s) = arg_value("--vec-bench-par") {
         let batch_steps: usize = s.parse().unwrap_or(10_000);
-        let n_envs: usize = arg_value("--envs").and_then(|v| v.parse().ok()).unwrap_or(8);
+        let n_envs: usize = arg_value("--envs")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
         let mut envs: Vec<Box<dyn Env>> = Vec::new();
         for _ in 0..n_envs {
             envs.push(boxed_env(&env_name));
         }
         let (sps, ms) = ferroflow::vec_env::bench_batch_par(envs, batch_steps, cfg.seed);
-        println!("vec-env-par {} envs: {:.0} env-steps/s {:.4} ms/batch-step ({} batch steps)", n_envs, sps, ms, batch_steps);
+        println!(
+            "vec-env-par {} envs: {:.0} env-steps/s {:.4} ms/batch-step ({} batch steps)",
+            n_envs, sps, ms, batch_steps
+        );
         return;
     }
     if let Some(s) = arg_value("--vec-bench") {
         let batch_steps: usize = s.parse().unwrap_or(10_000);
-        let n_envs: usize = arg_value("--envs").and_then(|v| v.parse().ok()).unwrap_or(8);
+        let n_envs: usize = arg_value("--envs")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
         let mut envs: Vec<Box<dyn Env>> = Vec::new();
         for _ in 0..n_envs {
             envs.push(boxed_env(&env_name));
         }
         let (sps, ms) = ferroflow::vec_env::bench_batch(envs, batch_steps, cfg.seed);
-        println!("vec-env {} envs: {:.0} env-steps/s {:.4} ms/batch-step ({} batch steps)", n_envs, sps, ms, batch_steps);
+        println!(
+            "vec-env {} envs: {:.0} env-steps/s {:.4} ms/batch-step ({} batch steps)",
+            n_envs, sps, ms, batch_steps
+        );
         return;
     }
     if has_flag("--vec-train") {
         cfg.parallel_steps = has_flag("--par");
-        let n_envs: usize = arg_value("--envs").and_then(|v| v.parse().ok()).unwrap_or(8);
+        let n_envs: usize = arg_value("--envs")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
         let mut envs: Vec<Box<dyn Env>> = Vec::new();
         for _ in 0..n_envs {
             envs.push(boxed_env(&env_name));
@@ -278,7 +336,10 @@ fn main() {
     if let Some(s) = arg_value("--bench") {
         let steps: usize = s.parse().unwrap_or(10_000);
         let (sps, ms) = ppo::bench_single_env(&mut *env, steps, cfg.seed);
-        println!("single-env loop: {:.0} steps/s {:.4} ms/step ({} steps)", sps, ms, steps);
+        println!(
+            "single-env loop: {:.0} steps/s {:.4} ms/step ({} steps)",
+            sps, ms, steps
+        );
         return;
     }
     let final_ret = ppo::run(&cfg, &mut *env);

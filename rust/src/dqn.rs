@@ -70,7 +70,11 @@ pub fn run_cartpole(cfg: &Config) -> f32 {
     let mut env = CartPole::new(500);
     let od = 4usize;
     let n_act = 2usize;
-    let mut q_net = Net::new_with_act(&mut rng, &[od, cfg.hidden, cfg.hidden, n_act], Activation::ReLU);
+    let mut q_net = Net::new_with_act(
+        &mut rng,
+        &[od, cfg.hidden, cfg.hidden, n_act],
+        Activation::ReLU,
+    );
     let mut target_net = q_net.clone();
     let mut rb = ReplayBuffer::new(cfg.buffer_size, od, 1);
 
@@ -132,7 +136,11 @@ pub fn run_cartpole(cfg: &Config) -> f32 {
         }
 
         if (step + 1) % (cfg.total_steps / 5).max(1) == 0 {
-            let avg = if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 };
+            let avg = if recent.is_empty() {
+                0.0
+            } else {
+                recent.iter().sum::<f32>() / recent.len() as f32
+            };
             println!(
                 "dqn step {}/{} ep_return {:.1} eps {:.2} elapsed {:.1}s",
                 step + 1,
@@ -143,7 +151,11 @@ pub fn run_cartpole(cfg: &Config) -> f32 {
             );
         }
     }
-    if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 }
+    if recent.is_empty() {
+        0.0
+    } else {
+        recent.iter().sum::<f32>() / recent.len() as f32
+    }
 }
 
 #[cfg(test)]
@@ -152,11 +164,13 @@ mod tests {
 
     #[test]
     fn dqn_cartpole_smoke() {
-        let mut cfg = Config::default();
-        cfg.total_steps = 1_500;
-        cfg.learning_starts = 200;
-        cfg.batch_size = 32;
-        cfg.hidden = 32;
+        let cfg = Config {
+            total_steps: 1_500,
+            learning_starts: 200,
+            batch_size: 32,
+            hidden: 32,
+            ..Default::default()
+        };
         let ret = run_cartpole(&cfg);
         assert!(ret.is_finite() && ret > 0.0);
     }

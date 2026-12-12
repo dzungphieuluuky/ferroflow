@@ -59,9 +59,21 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
     let bound = env.act_bound();
     let mut rng = Rng::new(cfg.seed);
 
-    let mut actor = Net::new_with_act(&mut rng, &[od, cfg.hidden, cfg.hidden, ad], Activation::ReLU);
-    let mut qf1 = Net::new_with_act(&mut rng, &[od + ad, cfg.hidden, cfg.hidden, 1], Activation::ReLU);
-    let mut qf2 = Net::new_with_act(&mut rng, &[od + ad, cfg.hidden, cfg.hidden, 1], Activation::ReLU);
+    let mut actor = Net::new_with_act(
+        &mut rng,
+        &[od, cfg.hidden, cfg.hidden, ad],
+        Activation::ReLU,
+    );
+    let mut qf1 = Net::new_with_act(
+        &mut rng,
+        &[od + ad, cfg.hidden, cfg.hidden, 1],
+        Activation::ReLU,
+    );
+    let mut qf2 = Net::new_with_act(
+        &mut rng,
+        &[od + ad, cfg.hidden, cfg.hidden, 1],
+        Activation::ReLU,
+    );
     let mut target_actor = actor.clone();
     let mut target_qf1 = qf1.clone();
     let mut target_qf2 = qf2.clone();
@@ -112,11 +124,11 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
             let next_raw = target_actor.forward_eval(&batch.next_obs, b);
             let mut next_act = vec![0.0f32; b * ad];
             for k in 0..b {
-                for d in 0..ad {
+                for (d, &bd) in bound.iter().enumerate() {
                     let idx = k * ad + d;
-                    let noise = (rng.normal() * cfg.policy_noise * bound[d])
-                        .clamp(-cfg.noise_clip * bound[d], cfg.noise_clip * bound[d]);
-                    next_act[idx] = (next_raw[idx].tanh() * bound[d] + noise).clamp(-bound[d], bound[d]);
+                    let noise = (rng.normal() * cfg.policy_noise * bd)
+                        .clamp(-cfg.noise_clip * bd, cfg.noise_clip * bd);
+                    next_act[idx] = (next_raw[idx].tanh() * bd + noise).clamp(-bd, bd);
                 }
             }
             let next_sa = concat_obs_act(&batch.next_obs, &next_act, b, od, ad);
@@ -147,11 +159,11 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
                 let mut pi_act = vec![0.0f32; b * ad];
                 let mut t_val = vec![0.0f32; b * ad];
                 for k in 0..b {
-                    for d in 0..ad {
+                    for (d, &bd) in bound.iter().enumerate() {
                         let idx = k * ad + d;
                         let t = raw[idx].tanh();
                         t_val[idx] = t;
-                        pi_act[idx] = t * bound[d];
+                        pi_act[idx] = t * bd;
                     }
                 }
                 let pi_sa = concat_obs_act(&batch.obs, &pi_act, b, od, ad);
@@ -182,7 +194,11 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
         }
 
         if (step + 1) % (cfg.total_steps / 5).max(1) == 0 {
-            let avg = if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 };
+            let avg = if recent.is_empty() {
+                0.0
+            } else {
+                recent.iter().sum::<f32>() / recent.len() as f32
+            };
             println!(
                 "td3 step {}/{} ep_return {:.1} elapsed {:.1}s",
                 step + 1,
@@ -192,7 +208,11 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
             );
         }
     }
-    if recent.is_empty() { 0.0 } else { recent.iter().sum::<f32>() / recent.len() as f32 }
+    if recent.is_empty() {
+        0.0
+    } else {
+        recent.iter().sum::<f32>() / recent.len() as f32
+    }
 }
 
 #[cfg(test)]
@@ -203,11 +223,13 @@ mod tests {
     #[test]
     fn td3_pendulum_smoke() {
         let mut env = Pendulum::new(200);
-        let mut cfg = Config::default();
-        cfg.total_steps = 600;
-        cfg.learning_starts = 200;
-        cfg.batch_size = 32;
-        cfg.hidden = 32;
+        let cfg = Config {
+            total_steps: 600,
+            learning_starts: 200,
+            batch_size: 32,
+            hidden: 32,
+            ..Default::default()
+        };
         let ret = run(&cfg, &mut env);
         assert!(ret.is_finite());
     }

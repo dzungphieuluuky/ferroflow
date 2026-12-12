@@ -1,0 +1,8 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "FerroFlow benchmark, validation, and profiling developer CLI (ROADMAP.md §2.3)."
+
+[dependencies]

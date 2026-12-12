@@ -12,7 +12,13 @@ impl Rng {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
         let state = z ^ (z >> 31);
-        Rng { state: if state == 0 { 0x9E3779B97F4A7C15 } else { state } }
+        Rng {
+            state: if state == 0 {
+                0x9E3779B97F4A7C15
+            } else {
+                state
+            },
+        }
     }
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
@@ -52,7 +58,12 @@ pub const MAX_TORQUE: f32 = 2.0;
 
 impl Pendulum {
     pub fn new(max_steps: u32) -> Self {
-        Pendulum { theta: 0.0, omega: 0.0, t: 0, max_steps }
+        Pendulum {
+            theta: 0.0,
+            omega: 0.0,
+            t: 0,
+            max_steps,
+        }
     }
     pub fn observe(&self) -> [f32; 3] {
         [self.theta.cos(), self.theta.sin(), self.omega / 8.0]
@@ -66,7 +77,8 @@ impl Pendulum {
     pub fn step(&mut self, action: f32) -> ([f32; 3], f32, bool) {
         let u = action.clamp(-MAX_TORQUE, MAX_TORQUE);
         let new_omega = self.omega
-            + (3.0 * G / (2.0 * LENGTH) * self.theta.sin() + 3.0 / (MASS * LENGTH * LENGTH) * u) * DT;
+            + (3.0 * G / (2.0 * LENGTH) * self.theta.sin() + 3.0 / (MASS * LENGTH * LENGTH) * u)
+                * DT;
         self.omega = new_omega.clamp(-8.0, 8.0);
         self.theta += self.omega * DT;
         self.theta = (self.theta + std::f32::consts::PI).rem_euclid(2.0 * std::f32::consts::PI)
@@ -93,10 +105,18 @@ pub trait Env: Send {
 }
 
 impl Env for Pendulum {
-    fn obs_dim(&self) -> usize { 3 }
-    fn act_dim(&self) -> usize { 1 }
-    fn act_bound(&self) -> Vec<f32> { vec![MAX_TORQUE] }
-    fn reset(&mut self, rng: &mut Rng) -> Vec<f32> { self.reset(rng).to_vec() }
+    fn obs_dim(&self) -> usize {
+        3
+    }
+    fn act_dim(&self) -> usize {
+        1
+    }
+    fn act_bound(&self) -> Vec<f32> {
+        vec![MAX_TORQUE]
+    }
+    fn reset(&mut self, rng: &mut Rng) -> Vec<f32> {
+        self.reset(rng).to_vec()
+    }
     fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool) {
         let (obs, reward, done) = Pendulum::step(self, action[0]);
         (obs.to_vec(), reward, done)
@@ -116,7 +136,11 @@ pub struct CartPole {
 
 impl CartPole {
     pub fn new(max_steps: u32) -> Self {
-        CartPole { state: [0.0; 4], t: 0, max_steps }
+        CartPole {
+            state: [0.0; 4],
+            t: 0,
+            max_steps,
+        }
     }
     pub fn reset(&mut self, rng: &mut Rng) -> [f32; 4] {
         for s in self.state.iter_mut() {
@@ -160,10 +184,18 @@ impl CartPole {
 }
 
 impl Env for CartPole {
-    fn obs_dim(&self) -> usize { 4 }
-    fn act_dim(&self) -> usize { 2 }
-    fn act_bound(&self) -> Vec<f32> { vec![1.0, 1.0] }
-    fn reset(&mut self, rng: &mut Rng) -> Vec<f32> { self.reset(rng).to_vec() }
+    fn obs_dim(&self) -> usize {
+        4
+    }
+    fn act_dim(&self) -> usize {
+        2
+    }
+    fn act_bound(&self) -> Vec<f32> {
+        vec![1.0, 1.0]
+    }
+    fn reset(&mut self, rng: &mut Rng) -> Vec<f32> {
+        self.reset(rng).to_vec()
+    }
     fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool) {
         let (obs, rew, term, trunc) = self.step_ex(action);
         (obs, rew, term || trunc)

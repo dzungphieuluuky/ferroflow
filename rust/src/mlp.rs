@@ -46,6 +46,7 @@ impl Lin {
             b: vec![0.0; out_dim],
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_state(
         in_dim: usize,
         out_dim: usize,
@@ -57,25 +58,48 @@ impl Lin {
         vb: Vec<f32>,
     ) -> Self {
         let n = in_dim * out_dim;
-        Lin { in_dim, out_dim, w, b, gw: vec![0.0; n], gb: vec![0.0; out_dim], mw, mb, vw, vb }
+        Lin {
+            in_dim,
+            out_dim,
+            w,
+            b,
+            gw: vec![0.0; n],
+            gb: vec![0.0; out_dim],
+            mw,
+            mb,
+            vw,
+            vb,
+        }
     }
     pub fn zero_grad(&mut self) {
-        for v in self.gw.iter_mut() { *v = 0.0; }
-        for v in self.gb.iter_mut() { *v = 0.0; }
+        for v in self.gw.iter_mut() {
+            *v = 0.0;
+        }
+        for v in self.gb.iter_mut() {
+            *v = 0.0;
+        }
     }
     pub fn grad_norm_sq(&self) -> f32 {
         let mut s = 0.0f32;
-        for v in self.gw.iter() { s += v * v; }
-        for v in self.gb.iter() { s += v * v; }
+        for v in self.gw.iter() {
+            s += v * v;
+        }
+        for v in self.gb.iter() {
+            s += v * v;
+        }
         s
     }
     pub fn scale_grad(&mut self, scale: f32) {
-        for v in self.gw.iter_mut() { *v *= scale; }
-        for v in self.gb.iter_mut() { *v *= scale; }
+        for v in self.gw.iter_mut() {
+            *v *= scale;
+        }
+        for v in self.gb.iter_mut() {
+            *v *= scale;
+        }
     }
     pub fn adam_step(&mut self, lr: f32, t: f32) {
-        adam_apply(&mut self.w, &mut self.gw, &mut self.mw, &mut self.vw, lr, t);
-        adam_apply(&mut self.b, &mut self.gb, &mut self.mb, &mut self.vb, lr, t);
+        adam_apply(&mut self.w, &self.gw, &mut self.mw, &mut self.vw, lr, t);
+        adam_apply(&mut self.b, &self.gb, &mut self.mb, &mut self.vb, lr, t);
     }
     pub fn copy_params_from(&mut self, other: &Lin) {
         self.w.copy_from_slice(&other.w);
@@ -125,11 +149,9 @@ fn fast_tanh(x: f32) -> f32 {
 #[inline(always)]
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let mut s = [0.0f32; 8];
-    let ac = a.chunks_exact(8);
-    let bc = b.chunks_exact(8);
-    let ar = ac.remainder();
-    let br = bc.remainder();
-    for (x, y) in ac.zip(bc) {
+    let (ac, ar) = a.as_chunks::<8>();
+    let (bc, br) = b.as_chunks::<8>();
+    for (x, y) in ac.iter().zip(bc.iter()) {
         s[0] += x[0] * y[0];
         s[1] += x[1] * y[1];
         s[2] += x[2] * y[2];
@@ -256,13 +278,17 @@ impl Net {
         Net { layers, act }
     }
     pub fn zero_grad(&mut self) {
-        for l in self.layers.iter_mut() { l.zero_grad(); }
+        for l in self.layers.iter_mut() {
+            l.zero_grad();
+        }
     }
     pub fn grad_norm_sq(&self) -> f32 {
         self.layers.iter().map(|l| l.grad_norm_sq()).sum()
     }
     pub fn scale_grad(&mut self, scale: f32) {
-        for l in self.layers.iter_mut() { l.scale_grad(scale); }
+        for l in self.layers.iter_mut() {
+            l.scale_grad(scale);
+        }
     }
     pub fn clip_grad_norm(&mut self, max_norm: f32) -> f32 {
         let norm = self.grad_norm_sq().sqrt();
@@ -272,7 +298,9 @@ impl Net {
         norm
     }
     pub fn adam_step(&mut self, lr: f32, t: f32) {
-        for l in self.layers.iter_mut() { l.adam_step(lr, t); }
+        for l in self.layers.iter_mut() {
+            l.adam_step(lr, t);
+        }
     }
     pub fn copy_params_from(&mut self, other: &Net) {
         for (dst, src) in self.layers.iter_mut().zip(other.layers.iter()) {
@@ -360,7 +388,13 @@ impl Net {
         (cur, cache)
     }
     // grad_out is d loss / d final pre-activation. Returns d loss / d input.
-    pub fn backward(&mut self, cache: &[Vec<f32>], batch: usize, grad_out: &[f32], last_tanh: bool) -> Vec<f32> {
+    pub fn backward(
+        &mut self,
+        cache: &[Vec<f32>],
+        batch: usize,
+        grad_out: &[f32],
+        last_tanh: bool,
+    ) -> Vec<f32> {
         let n_layers = self.layers.len();
         let mut delta: Vec<f32> = grad_out.to_vec();
         if last_tanh {
@@ -371,7 +405,10 @@ impl Net {
             }
         }
         for li in (0..n_layers).rev() {
-            let (in_dim, out_dim) = { let l = &self.layers[li]; (l.in_dim, l.out_dim) };
+            let (in_dim, out_dim) = {
+                let l = &self.layers[li];
+                (l.in_dim, l.out_dim)
+            };
             let inp = &cache[2 * li];
             let mut grad_in = vec![0.0f32; batch * in_dim];
             {
@@ -467,9 +504,19 @@ impl ActorCritic {
         m_log_std: f32,
         v_log_std: f32,
     ) -> Self {
-        ActorCritic { actor, critic, log_std, act_bound, grad_log_std: 0.0, m_log_std, v_log_std }
+        ActorCritic {
+            actor,
+            critic,
+            log_std,
+            act_bound,
+            grad_log_std: 0.0,
+            m_log_std,
+            v_log_std,
+        }
     }
-    pub fn std_dev(&self) -> f32 { self.log_std.exp() }
+    pub fn std_dev(&self) -> f32 {
+        self.log_std.exp()
+    }
     pub fn mean_value(&self, obs: &[f32]) -> (Vec<f32>, f32) {
         let mean = self.actor.forward_eval(obs, 1);
         let val = self.critic.forward_eval(obs, 1);
@@ -483,13 +530,18 @@ impl ActorCritic {
         for m in mean.iter() {
             let a = m + std * rng.normal();
             let z = (a - m) / std;
-            logp += -0.5 * z * z - self.log_std - 0.9189385332046727;
+            logp += -0.5 * z * z - self.log_std - 0.918_938_5;
             action.push(a);
         }
         (action, logp, mean, value)
     }
     // Batched act: obs is flat batch by obs_dim. Returns flat actions, logp per row, value per row.
-    pub fn act_batch(&self, rng: &mut Rng, obs: &[f32], batch: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    pub fn act_batch(
+        &self,
+        rng: &mut Rng,
+        obs: &[f32],
+        batch: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let od = self.actor.layers[0].in_dim;
         let ad = self.act_bound.len();
         assert_eq!(obs.len(), batch * od, "act_batch obs size mismatch");
@@ -505,7 +557,7 @@ impl ActorCritic {
                 let mean = raw[idx];
                 let a = mean + std * rng.normal();
                 let z = (a - mean) / std;
-                logp += -0.5 * z * z - self.log_std - 0.9189385332046727;
+                logp += -0.5 * z * z - self.log_std - 0.918_938_5;
                 actions.push(a);
             }
             logps.push(logp);
@@ -517,7 +569,9 @@ impl ActorCritic {
         self.critic.zero_grad();
         self.grad_log_std = 0.0;
     }
-    pub fn add_log_std_grad(&mut self, g: f32) { self.grad_log_std += g; }
+    pub fn add_log_std_grad(&mut self, g: f32) {
+        self.grad_log_std += g;
+    }
     pub fn clip_grad_norm(&mut self, max_norm: f32) -> f32 {
         let norm_sq = self.actor.grad_norm_sq()
             + self.critic.grad_norm_sq()
@@ -595,7 +649,11 @@ mod grad_tests {
                     assert!(
                         (analytic - numeric).abs() <= tol,
                         "{:?} layer {} idx {} analytic {} numeric {}",
-                        act, li, j, analytic, numeric
+                        act,
+                        li,
+                        j,
+                        analytic,
+                        numeric
                     );
                 }
             }
