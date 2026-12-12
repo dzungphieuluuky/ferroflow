@@ -6,6 +6,8 @@
 
 pub mod backend;
 pub mod checkpoint;
+mod collector;
+mod critics;
 pub mod dqn;
 pub mod env;
 pub mod fpo;

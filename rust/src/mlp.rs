@@ -275,6 +275,63 @@ fn apply_act_inplace(act: Activation, buf: &mut [f32]) {
     }
 }
 
+impl Lin {
+    // Accumulate each weight row across the batch before moving to the next output.
+    fn accumulate(&mut self, inp: &[f32], delta: &[f32], batch: usize) {
+        let (in_dim, out_dim) = (self.in_dim, self.out_dim);
+        for o in 0..out_dim {
+            let gw_row = &mut self.gw[o * in_dim..(o + 1) * in_dim];
+            let mut gb_acc = 0.0f32;
+            for row in 0..batch {
+                let d = delta[row * out_dim + o];
+                gb_acc += d;
+                let x_row = &inp[row * in_dim..(row + 1) * in_dim];
+                for (g, &xv) in gw_row.iter_mut().zip(x_row.iter()) {
+                    *g += d * xv;
+                }
+            }
+            self.gb[o] += gb_acc;
+        }
+    }
+    fn input_gradient(&self, delta: &[f32], grad_in: &mut [f32], batch: usize) {
+        let (in_dim, out_dim) = (self.in_dim, self.out_dim);
+        for row in 0..batch {
+            let gi_row = &mut grad_in[row * in_dim..(row + 1) * in_dim];
+            let d_row = &delta[row * out_dim..(row + 1) * out_dim];
+            for (o, &d) in d_row.iter().enumerate() {
+                let w_row = &self.w[o * in_dim..(o + 1) * in_dim];
+                for (gi, &wv) in gi_row.iter_mut().zip(w_row.iter()) {
+                    *gi += d * wv;
+                }
+            }
+        }
+    }
+}
+impl Activation {
+    fn backward(self, grad_in: &mut [f32], pre: &[f32], post: &[f32]) {
+        match self {
+            Activation::Tanh => {
+                for (gi, &o) in grad_in.iter_mut().zip(post.iter()) {
+                    *gi *= 1.0 - o * o;
+                }
+            }
+            Activation::ReLU => {
+                for (gi, &z) in grad_in.iter_mut().zip(pre.iter()) {
+                    if z <= 0.0 {
+                        *gi = 0.0;
+                    }
+                }
+            }
+            Activation::SiLU => {
+                for (gi, &z) in grad_in.iter_mut().zip(pre.iter()) {
+                    let sig = 1.0 / (1.0 + (-z).exp());
+                    *gi *= sig * (1.0 + z * (1.0 - sig));
+                }
+            }
+        }
+    }
+}
+
 impl Net {
     pub fn new(rng: &mut Rng, dims: &[usize]) -> Self {
         Self::new_with_act(rng, dims, Activation::Tanh)
@@ -397,53 +454,12 @@ impl Net {
                     &mut sc.delta_a[..batch * in_dim],
                 )
             };
-            for o in 0..out_dim {
-                let gw_row = &mut layer.gw[o * in_dim..(o + 1) * in_dim];
-                let mut gb_acc = 0.0f32;
-                for row in 0..batch {
-                    let d = delta[row * out_dim + o];
-                    gb_acc += d;
-                    let x_row = &inp[row * in_dim..(row + 1) * in_dim];
-                    for (g, &xv) in gw_row.iter_mut().zip(x_row.iter()) {
-                        *g += d * xv;
-                    }
-                }
-                layer.gb[o] += gb_acc;
-            }
+            layer.accumulate(inp, delta, batch);
             if li > 0 {
-                grad_in.fill(0.0);
-                for row in 0..batch {
-                    let gi_row = &mut grad_in[row * in_dim..(row + 1) * in_dim];
-                    let d_row = &delta[row * out_dim..(row + 1) * out_dim];
-                    for (o, &d) in d_row.iter().enumerate() {
-                        let w_row = &layer.w[o * in_dim..(o + 1) * in_dim];
-                        for (gi, &wv) in gi_row.iter_mut().zip(w_row.iter()) {
-                            *gi += d * wv;
-                        }
-                    }
-                }
-                let pre = &sc.pre[li - 1][..batch * in_dim];
-                let post = &sc.post[li - 1][..batch * in_dim];
-                match self.act {
-                    Activation::Tanh => {
-                        for (gi, &o) in grad_in.iter_mut().zip(post.iter()) {
-                            *gi *= 1.0 - o * o;
-                        }
-                    }
-                    Activation::ReLU => {
-                        for (gi, &z) in grad_in.iter_mut().zip(pre.iter()) {
-                            if z <= 0.0 {
-                                *gi = 0.0;
-                            }
-                        }
-                    }
-                    Activation::SiLU => {
-                        for (gi, &z) in grad_in.iter_mut().zip(pre.iter()) {
-                            let sig = 1.0 / (1.0 + (-z).exp());
-                            *gi *= sig * (1.0 + z * (1.0 - sig));
-                        }
-                    }
-                }
+                grad_in.fill(0.);
+                layer.input_gradient(delta, grad_in, batch);
+                self.act
+                    .backward(grad_in, &sc.pre[li - 1], &sc.post[li - 1]);
                 a_is_delta = !a_is_delta;
             }
         }
@@ -461,68 +477,54 @@ impl Net {
         let last = self.layers.len() - 1;
         let final_len = batch * self.layers[last].out_dim;
         if needed <= 512 {
-            let mut buf_a = [0.0f32; 512];
-            let mut buf_b = [0.0f32; 512];
-            buf_a[..x.len()].copy_from_slice(x);
-            let mut a_is_cur = true;
-            for (li, layer) in self.layers.iter().enumerate() {
-                let in_len = batch * layer.in_dim;
-                let out_len = batch * layer.out_dim;
-                if a_is_cur {
-                    linear_forward(layer, &buf_a[..in_len], &mut buf_b[..out_len], batch);
-                    if li != last {
-                        apply_act_inplace(self.act, &mut buf_b[..out_len]);
-                    }
-                } else {
-                    linear_forward(layer, &buf_b[..in_len], &mut buf_a[..out_len], batch);
-                    if li != last {
-                        apply_act_inplace(self.act, &mut buf_a[..out_len]);
-                    }
-                }
-                a_is_cur = !a_is_cur;
-            }
-            return if a_is_cur {
-                buf_a[..final_len].to_vec()
-            } else {
-                buf_b[..final_len].to_vec()
-            };
+            let mut a = [0.; 512];
+            let mut b = [0.; 512];
+            self.eval_into(x, batch, &mut a, &mut b);
+            let out = if last.is_multiple_of(2) { &a } else { &b };
+            return out[..final_len].to_vec();
         }
-        let mut buf_a = vec![0.0f32; needed];
-        let mut buf_b = vec![0.0f32; needed];
-        buf_a[..x.len()].copy_from_slice(x);
-        for (li, layer) in self.layers.iter().enumerate() {
-            let out_len = batch * layer.out_dim;
-            let in_len = batch * layer.in_dim;
-            linear_forward(layer, &buf_a[..in_len], &mut buf_b[..out_len], batch);
-            if li != last {
-                apply_act_inplace(self.act, &mut buf_b[..out_len]);
+        let mut a = vec![0.; needed];
+        let mut b = vec![0.; needed];
+        self.eval_into(x, batch, &mut a, &mut b);
+        let mut out = if last.is_multiple_of(2) { a } else { b };
+        out.truncate(final_len);
+        out
+    }
+    fn eval_into<'a>(
+        &self,
+        x: &[f32],
+        batch: usize,
+        mut dst: &'a mut [f32],
+        mut src: &'a mut [f32],
+    ) {
+        src[..x.len()].copy_from_slice(x);
+        for (i, layer) in self.layers.iter().enumerate() {
+            let input = &src[..batch * layer.in_dim];
+            let output = &mut dst[..batch * layer.out_dim];
+            linear_forward(layer, input, output, batch);
+            if i + 1 != self.layers.len() {
+                apply_act_inplace(self.act, output);
             }
-            std::mem::swap(&mut buf_a, &mut buf_b);
+            std::mem::swap(&mut src, &mut dst);
         }
-        buf_a.truncate(final_len);
-        buf_a
     }
     // Returns (final pre-activation, cache: [input, pre_0, post_0, ..., final]).
     pub fn forward(&self, x: &[f32], batch: usize) -> (Vec<f32>, Vec<Vec<f32>>) {
         let mut cache: Vec<Vec<f32>> = Vec::with_capacity(self.layers.len() * 2 + 1);
         cache.push(x.to_vec());
-        let mut cur = x.to_vec();
-        let last = self.layers.len() - 1;
         for (li, layer) in self.layers.iter().enumerate() {
-            let mut pre = vec![0.0f32; batch * layer.out_dim];
-            linear_forward(layer, &cur, &mut pre, batch);
-            if li != last {
-                let mut post = vec![0.0f32; pre.len()];
+            let mut pre = vec![0.; batch * layer.out_dim];
+            linear_forward(layer, cache.last().unwrap(), &mut pre, batch);
+            if li + 1 == self.layers.len() {
+                cache.push(pre);
+            } else {
+                let mut post = vec![0.; pre.len()];
                 apply_act(self.act, &pre, &mut post);
                 cache.push(pre);
-                cache.push(post.clone());
-                cur = post;
-            } else {
-                cache.push(pre.clone());
-                cur = pre;
+                cache.push(post);
             }
         }
-        (cur, cache)
+        (cache.last().unwrap().clone(), cache)
     }
     // grad_out is d loss / d final pre-activation. Returns d loss / d input.
     pub fn backward(
@@ -542,72 +544,17 @@ impl Net {
             }
         }
         for li in (0..n_layers).rev() {
-            let (in_dim, out_dim) = {
-                let l = &self.layers[li];
-                (l.in_dim, l.out_dim)
-            };
+            let layer = &mut self.layers[li];
             let inp = &cache[2 * li];
-            let mut grad_in = vec![0.0f32; batch * in_dim];
-            {
-                let layer = &mut self.layers[li];
-                // Separate weight/bias grad pass (keeps gw_row hot in L1/registers across batch)
-                for o in 0..out_dim {
-                    let gw_row = &mut layer.gw[o * in_dim..(o + 1) * in_dim];
-                    let mut gb_acc = 0.0f32;
-                    for row in 0..batch {
-                        let d = delta[row * out_dim + o];
-                        gb_acc += d;
-                        let x_row = &inp[row * in_dim..(row + 1) * in_dim];
-                        for (g, &x) in gw_row.iter_mut().zip(x_row.iter()) {
-                            *g += d * x;
-                        }
-                    }
-                    layer.gb[o] += gb_acc;
-                }
-                // Separate input grad pass (clean AVX-512 FMA vectorization over in_dim)
-                for row in 0..batch {
-                    let gi_row = &mut grad_in[row * in_dim..(row + 1) * in_dim];
-                    let d_row = &delta[row * out_dim..(row + 1) * out_dim];
-                    for o in 0..out_dim {
-                        let d = d_row[o];
-                        let w_row = &layer.w[o * in_dim..(o + 1) * in_dim];
-                        for (gi, &w) in gi_row.iter_mut().zip(w_row.iter()) {
-                            *gi += d * w;
-                        }
-                    }
-                }
-            }
+            layer.accumulate(inp, &delta, batch);
+            let mut grad_in = vec![0.; batch * layer.in_dim];
+            layer.input_gradient(&delta, &mut grad_in, batch);
             if li > 0 {
-                let pre = &cache[2 * li - 1];
-                let post = &cache[2 * li];
-                match self.act {
-                    Activation::Tanh => {
-                        for i in 0..grad_in.len() {
-                            let o = post[i];
-                            grad_in[i] *= 1.0 - o * o;
-                        }
-                    }
-                    Activation::ReLU => {
-                        for i in 0..grad_in.len() {
-                            if pre[i] <= 0.0 {
-                                grad_in[i] = 0.0;
-                            }
-                        }
-                    }
-                    Activation::SiLU => {
-                        for i in 0..grad_in.len() {
-                            let z = pre[i];
-                            let sig = 1.0 / (1.0 + (-z).exp());
-                            grad_in[i] *= sig * (1.0 + z * (1.0 - sig));
-                        }
-                    }
-                }
-                delta = grad_in;
-            } else {
-                return grad_in;
+                self.act.backward(&mut grad_in, &cache[2 * li - 1], inp);
             }
+            delta = grad_in;
         }
-        vec![0.0; batch * self.layers[0].in_dim]
+        delta
     }
 }
 

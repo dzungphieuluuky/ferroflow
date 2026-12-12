@@ -511,7 +511,7 @@ impl PolicyBackend for WgpuBackend {
                 let mean = raw[k * ad + d];
                 let a = mean + std * rng.normal();
                 let z = (a - mean) / std;
-                logp += -0.5 * z * z - log_std - 0.9189385332046727;
+                logp += -0.5 * z * z - log_std - 0.918_938_5;
                 actions.push(a);
             }
             logps.push(logp);

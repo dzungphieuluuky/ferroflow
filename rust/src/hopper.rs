@@ -1,340 +1,144 @@
-// Hopper environment via mujoco-rs. Enable with cargo feature `mujoco`.
-// Observation (11): qpos[1..] concatenated with qvel, clipped to [-10, 10]. Gymnasium convention.
-// Reward: forward velocity + healthy bonus - 0.001 * sum(action^2). Frame skip 4.
-
+//! MuJoCo locomotion environments. All four tasks use a 1000-step time limit.
 use crate::env::{Env, Rng};
 use mujoco_rs::prelude::*;
 
-pub struct Hopper {
+#[derive(Clone, Copy)]
+enum Task {
+    Hopper,
+    Walker2d,
+    HalfCheetah,
+    Ant,
+}
+
+struct Simulation {
     data: MjData<Box<MjModel>>,
+    task: Task,
     t: u32,
-    max_steps: u32,
-    frame_skip: usize,
 }
 
-impl Hopper {
-    pub fn new(xml_path: &str) -> Result<Self, String> {
-        let model =
-            Box::new(MjModel::from_xml(xml_path).map_err(|e| format!("load {}: {}", xml_path, e))?);
-        Ok(Hopper {
-            data: MjData::new(model),
-            t: 0,
-            max_steps: 1000,
-            frame_skip: 4,
-        })
-    }
-
+impl Simulation {
     fn observe(&self) -> Vec<f32> {
-        let mut obs = Vec::with_capacity(11);
-        for v in self.data.qpos()[1..].iter().chain(self.data.qvel().iter()) {
-            obs.push((*v as f32).clamp(-10.0, 10.0));
-        }
-        obs
-    }
-
-    fn healthy(&self) -> bool {
-        let z = self.data.qpos()[1];
-        let angle = self.data.qpos()[2].abs();
-        z > 0.7 && 0.2 > angle
-    }
-}
-
-impl Env for Hopper {
-    fn obs_dim(&self) -> usize {
-        11
-    }
-    fn act_dim(&self) -> usize {
-        3
-    }
-    fn act_bound(&self) -> Vec<f32> {
-        vec![1.0, 1.0, 1.0]
-    }
-
-    fn reset(&mut self, rng: &mut Rng) -> Vec<f32> {
-        self.data.reset();
-        let nq = self.data.qpos().len();
-        let nv = self.data.qvel().len();
-        let q0: Vec<f64> = self.data.qpos().to_vec();
-        let v0: Vec<f64> = self.data.qvel().to_vec();
-        for i in 0..nq {
-            self.data.qpos_mut()[i] = q0[i] + rng.uniform(-0.005, 0.005) as f64;
-        }
-        for i in 0..nv {
-            self.data.qvel_mut()[i] = v0[i] + rng.uniform(-0.005, 0.005) as f64;
-        }
-        self.t = 0;
-        self.observe()
-    }
-
-    fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool) {
-        let (obs, reward, terminated, truncated) = self.step_ex(action);
-        (obs, reward, terminated || truncated)
-    }
-
-    fn step_ex(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool, bool) {
-        let x_before = self.data.qpos()[0];
-        let ctrl: Vec<f64> = action.iter().map(|a| a.clamp(-1.0, 1.0) as f64).collect();
-        self.data.ctrl_mut().copy_from_slice(&ctrl);
-        for _ in 0..self.frame_skip {
-            self.data.step();
-        }
-        let x_after = self.data.qpos()[0];
-        let dt = self.data.model().opt().timestep * self.frame_skip as f64;
-        let fwd = (x_after - x_before) / dt;
-        let ctrl_cost: f64 = ctrl.iter().map(|u| u * u).sum::<f64>() * 0.001;
-        let healthy = self.healthy();
-        let reward = (fwd + if healthy { 1.0 } else { 0.0 } - ctrl_cost) as f32;
-        self.t += 1;
-        let terminated = !healthy;
-        let truncated = healthy && self.t >= self.max_steps;
-        (self.observe(), reward, terminated, truncated)
-    }
-}
-
-/// HalfCheetah environment via mujoco-rs (17D obs, 6D action, frame skip 5).
-pub struct HalfCheetah {
-    data: MjData<Box<MjModel>>,
-    t: u32,
-    max_steps: u32,
-    frame_skip: usize,
-}
-
-impl HalfCheetah {
-    pub fn new(xml_path: &str) -> Result<Self, String> {
-        let model =
-            Box::new(MjModel::from_xml(xml_path).map_err(|e| format!("load {}: {}", xml_path, e))?);
-        Ok(HalfCheetah {
-            data: MjData::new(model),
-            t: 0,
-            max_steps: 1000,
-            frame_skip: 5,
-        })
-    }
-
-    fn observe(&self) -> Vec<f32> {
-        let mut obs = Vec::with_capacity(17);
-        for v in self.data.qpos()[1..].iter().chain(self.data.qvel().iter()) {
-            obs.push(*v as f32);
-        }
-        obs
-    }
-}
-
-impl Env for HalfCheetah {
-    fn obs_dim(&self) -> usize {
-        17
-    }
-    fn act_dim(&self) -> usize {
-        6
-    }
-    fn act_bound(&self) -> Vec<f32> {
-        vec![1.0; 6]
-    }
-
-    fn reset(&mut self, rng: &mut Rng) -> Vec<f32> {
-        self.data.reset();
-        let nq = self.data.qpos().len();
-        let nv = self.data.qvel().len();
-        let q0: Vec<f64> = self.data.qpos().to_vec();
-        let v0: Vec<f64> = self.data.qvel().to_vec();
-        for i in 0..nq {
-            self.data.qpos_mut()[i] = q0[i] + rng.uniform(-0.1, 0.1) as f64;
-        }
-        for i in 0..nv {
-            self.data.qvel_mut()[i] = v0[i] + (rng.normal() * 0.1) as f64;
-        }
-        self.t = 0;
-        self.observe()
-    }
-
-    fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool) {
-        let (obs, rew, term, trunc) = self.step_ex(action);
-        (obs, rew, term || trunc)
-    }
-
-    fn step_ex(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool, bool) {
-        let x_before = self.data.qpos()[0];
-        let ctrl: Vec<f64> = action.iter().map(|a| a.clamp(-1.0, 1.0) as f64).collect();
-        self.data.ctrl_mut().copy_from_slice(&ctrl);
-        for _ in 0..self.frame_skip {
-            self.data.step();
-        }
-        let x_after = self.data.qpos()[0];
-        let dt = self.data.model().opt().timestep * self.frame_skip as f64;
-        let fwd = (x_after - x_before) / dt;
-        let ctrl_cost: f64 = ctrl.iter().map(|u| u * u).sum::<f64>() * 0.1;
-        let reward = (fwd - ctrl_cost) as f32;
-        self.t += 1;
-        let truncated = self.t >= self.max_steps;
-        (self.observe(), reward, false, truncated)
-    }
-}
-
-/// Walker2d environment via mujoco-rs (17D obs, 6D action, frame skip 4).
-pub struct Walker2d {
-    data: MjData<Box<MjModel>>,
-    t: u32,
-    max_steps: u32,
-    frame_skip: usize,
-}
-
-impl Walker2d {
-    pub fn new(xml_path: &str) -> Result<Self, String> {
-        let model =
-            Box::new(MjModel::from_xml(xml_path).map_err(|e| format!("load {}: {}", xml_path, e))?);
-        Ok(Self {
-            data: MjData::new(model),
-            t: 0,
-            max_steps: 1000,
-            frame_skip: 4,
-        })
-    }
-    fn observe(&self) -> Vec<f32> {
-        self.data.qpos()[1..]
+        let skip = if matches!(self.task, Task::Ant) { 2 } else { 1 };
+        let clip = matches!(self.task, Task::Hopper | Task::Walker2d);
+        self.data.qpos()[skip..]
             .iter()
-            .chain(self.data.qvel().iter())
-            .map(|&v| (v as f32).clamp(-10.0, 10.0))
+            .chain(self.data.qvel())
+            .map(|&v| {
+                if clip {
+                    (v as f32).clamp(-10., 10.)
+                } else {
+                    v as f32
+                }
+            })
             .collect()
     }
     fn healthy(&self) -> bool {
-        let z = self.data.qpos()[1];
-        let ang = self.data.qpos()[2].abs();
-        z > 0.8 && z < 2.0 && ang < 1.0
-    }
-}
-
-impl Env for Walker2d {
-    fn obs_dim(&self) -> usize {
-        17
-    }
-    fn act_dim(&self) -> usize {
-        6
-    }
-    fn act_bound(&self) -> Vec<f32> {
-        vec![1.0; 6]
+        let q = self.data.qpos();
+        match self.task {
+            Task::Hopper => q[1] > 0.7 && q[2].abs() < 0.2,
+            Task::Walker2d => q[1] > 0.8 && q[1] < 2. && q[2].abs() < 1.,
+            Task::HalfCheetah => true,
+            Task::Ant => {
+                q[2] > 0.2 && q[2] < 1. && q.iter().chain(self.data.qvel()).all(|v| v.is_finite())
+            }
+        }
     }
     fn reset(&mut self, rng: &mut Rng) -> Vec<f32> {
         self.data.reset();
-        let (q0, v0) = (self.data.qpos().to_vec(), self.data.qvel().to_vec());
-        for (i, &q) in q0.iter().enumerate() {
-            self.data.qpos_mut()[i] = q + rng.uniform(-0.005, 0.005) as f64;
+        let gaussian = matches!(self.task, Task::HalfCheetah | Task::Ant);
+        let radius = if gaussian { 0.1 } else { 0.005 };
+        for q in self.data.qpos_mut().iter_mut() {
+            *q += rng.uniform(-radius, radius) as f64;
         }
-        for (i, &v) in v0.iter().enumerate() {
-            self.data.qvel_mut()[i] = v + rng.uniform(-0.005, 0.005) as f64;
+        for v in self.data.qvel_mut().iter_mut() {
+            *v += if gaussian {
+                rng.normal() * 0.1
+            } else {
+                rng.uniform(-radius, radius)
+            } as f64;
         }
         self.t = 0;
         self.observe()
     }
-    fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool) {
-        let (o, r, term, trunc) = self.step_ex(action);
-        (o, r, term || trunc)
-    }
-    fn step_ex(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool, bool) {
+    fn advance(&mut self, actions: &[f32]) -> (Vec<f32>, f32, bool, bool) {
+        let (frames, penalty) = match self.task {
+            Task::Hopper | Task::Walker2d => (4, 0.001),
+            Task::HalfCheetah => (5, 0.1),
+            Task::Ant => (5, 0.5),
+        };
         let x0 = self.data.qpos()[0];
-        let ctrl: Vec<f64> = action.iter().map(|a| a.clamp(-1.0, 1.0) as f64).collect();
-        self.data.ctrl_mut().copy_from_slice(&ctrl);
-        for _ in 0..self.frame_skip {
+        let control = self.data.ctrl_mut();
+        assert_eq!(control.len(), actions.len());
+        for (u, a) in control.iter_mut().zip(actions) {
+            *u = a.clamp(-1., 1.) as f64;
+        }
+        let cost = control.iter().map(|u| u * u).sum::<f64>() * penalty;
+        for _ in 0..frames {
             self.data.step();
         }
-        let dt = self.data.model().opt().timestep * self.frame_skip as f64;
-        let fwd = (self.data.qpos()[0] - x0) / dt;
-        let cost = ctrl.iter().map(|u| u * u).sum::<f64>() * 0.001;
-        let healthy = self.healthy();
         self.t += 1;
+        let dt = self.data.model().opt().timestep * frames as f64;
+        let speed = (self.data.qpos()[0] - x0) / dt;
+        let healthy = self.healthy();
+        let reward = match self.task {
+            Task::HalfCheetah => speed - cost,
+            _ => speed + if healthy { 1. } else { 0. } - cost,
+        };
         (
             self.observe(),
-            (fwd + if healthy { 1.0 } else { 0.0 } - cost) as f32,
+            reward as f32,
             !healthy,
-            healthy && self.t >= self.max_steps,
+            healthy && self.t >= 1000,
         )
     }
 }
 
-/// Ant environment via mujoco-rs (27D obs, 8D action, frame skip 5).
-pub struct Ant {
-    data: MjData<Box<MjModel>>,
-    t: u32,
-    max_steps: u32,
-    frame_skip: usize,
-}
-
-impl Ant {
-    pub fn new(xml_path: &str) -> Result<Self, String> {
-        let model =
-            Box::new(MjModel::from_xml(xml_path).map_err(|e| format!("load {}: {}", xml_path, e))?);
-        Ok(Self {
-            data: MjData::new(model),
-            t: 0,
-            max_steps: 1000,
-            frame_skip: 5,
-        })
-    }
-    fn observe(&self) -> Vec<f32> {
-        self.data.qpos()[2..]
-            .iter()
-            .chain(self.data.qvel().iter())
-            .map(|&v| v as f32)
-            .collect()
-    }
-    fn healthy(&self) -> bool {
-        let z = self.data.qpos()[2];
-        z > 0.2
-            && z < 1.0
-            && self
-                .data
-                .qpos()
-                .iter()
-                .chain(self.data.qvel().iter())
-                .all(|v| v.is_finite())
-    }
-}
-
-impl Env for Ant {
-    fn obs_dim(&self) -> usize {
-        27
-    }
-    fn act_dim(&self) -> usize {
-        8
-    }
-    fn act_bound(&self) -> Vec<f32> {
-        vec![1.0; 8]
-    }
-    fn reset(&mut self, rng: &mut Rng) -> Vec<f32> {
-        self.data.reset();
-        let (q0, v0) = (self.data.qpos().to_vec(), self.data.qvel().to_vec());
-        for (i, &q) in q0.iter().enumerate() {
-            self.data.qpos_mut()[i] = q + rng.uniform(-0.1, 0.1) as f64;
+// Keep distinct public environment types and constructors for existing callers.
+macro_rules! environment {
+    ($name:ident, $obs:literal, $act:literal) => {
+        pub struct $name {
+            sim: Simulation,
         }
-        for (i, &v) in v0.iter().enumerate() {
-            self.data.qvel_mut()[i] = v + (rng.normal() * 0.1) as f64;
+        impl $name {
+            pub fn new(xml_path: &str) -> Result<Self, String> {
+                let model =
+                    MjModel::from_xml(xml_path).map_err(|e| format!("load {}: {}", xml_path, e))?;
+                Ok(Self {
+                    sim: Simulation {
+                        data: MjData::new(Box::new(model)),
+                        task: Task::$name,
+                        t: 0,
+                    },
+                })
+            }
         }
-        self.t = 0;
-        self.observe()
-    }
-    fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool) {
-        let (o, r, term, trunc) = self.step_ex(action);
-        (o, r, term || trunc)
-    }
-    fn step_ex(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool, bool) {
-        let x0 = self.data.qpos()[0];
-        let ctrl: Vec<f64> = action.iter().map(|a| a.clamp(-1.0, 1.0) as f64).collect();
-        self.data.ctrl_mut().copy_from_slice(&ctrl);
-        for _ in 0..self.frame_skip {
-            self.data.step();
+        impl Env for $name {
+            fn obs_dim(&self) -> usize {
+                $obs
+            }
+            fn act_dim(&self) -> usize {
+                $act
+            }
+            fn act_bound(&self) -> Vec<f32> {
+                vec![1.; $act]
+            }
+            fn reset(&mut self, rng: &mut Rng) -> Vec<f32> {
+                self.sim.reset(rng)
+            }
+            fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool) {
+                let (obs, r, term, trunc) = self.sim.advance(action);
+                (obs, r, term || trunc)
+            }
+            fn step_ex(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool, bool) {
+                self.sim.advance(action)
+            }
         }
-        let dt = self.data.model().opt().timestep * self.frame_skip as f64;
-        let fwd = (self.data.qpos()[0] - x0) / dt;
-        let cost = ctrl.iter().map(|u| u * u).sum::<f64>() * 0.5;
-        let healthy = self.healthy();
-        self.t += 1;
-        (
-            self.observe(),
-            (fwd + if healthy { 1.0 } else { 0.0 } - cost) as f32,
-            !healthy,
-            healthy && self.t >= self.max_steps,
-        )
-    }
+    };
 }
+environment!(Hopper, 11, 3);
+environment!(Walker2d, 17, 6);
+environment!(HalfCheetah, 17, 6);
+environment!(Ant, 27, 8);
 
 #[cfg(test)]
 mod tests {

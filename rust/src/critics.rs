@@ -1,0 +1,75 @@
+//! Shared clipped double-Q regression for SAC, TD3 and QF3.
+use crate::{
+    env::Rng,
+    mlp::{Activation, Net},
+    replay::ReplayBatch,
+};
+
+pub(crate) struct TwinQ {
+    pub online: [Net; 2],
+    targets: [Net; 2],
+    adam_t: f32,
+}
+impl TwinQ {
+    pub fn new(rng: &mut Rng, input: usize, hidden: usize) -> Self {
+        let online = std::array::from_fn(|_| {
+            Net::new_with_act(rng, &[input, hidden, hidden, 1], Activation::ReLU)
+        });
+        Self {
+            targets: online.clone(),
+            online,
+            adam_t: 1.,
+        }
+    }
+    pub fn update(
+        &mut self,
+        batch: &ReplayBatch,
+        next: &[f32],
+        gamma: f32,
+        lr: f32,
+        adjust: impl Fn(usize, f32) -> f32,
+    ) {
+        let b = batch.rew.len();
+        let od = batch.obs.len() / b;
+        let ad = batch.act.len() / b;
+        let next_sa = concat_obs_act(&batch.next_obs, next, b, od, ad);
+        let [mut targets, other] = self
+            .targets
+            .each_ref()
+            .map(|net| net.forward_eval(&next_sa, b));
+        for (i, t) in targets.iter_mut().enumerate() {
+            *t = batch.rew[i] + gamma * (1. - batch.done[i]) * adjust(i, t.min(other[i]));
+        }
+        let sa = concat_obs_act(&batch.obs, &batch.act, b, od, ad);
+        for net in &mut self.online {
+            let (mut grad, cache) = net.forward(&sa, b);
+            for (g, t) in grad.iter_mut().zip(&targets) {
+                *g = 2. * (*g - *t) / b as f32;
+            }
+            net.zero_grad();
+            net.backward(&cache, b, &grad, false);
+            net.adam_step(lr, self.adam_t);
+        }
+        self.adam_t += 1.;
+    }
+    pub fn polyak(&mut self, tau: f32) {
+        for (target, online) in self.targets.iter_mut().zip(&self.online) {
+            target.polyak_from(online, tau);
+        }
+    }
+}
+pub(crate) fn concat_obs_act(
+    obs: &[f32],
+    act: &[f32],
+    batch: usize,
+    od: usize,
+    ad: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; batch * (od + ad)];
+    for k in 0..batch {
+        let base = k * (od + ad);
+        out[base..base + od].copy_from_slice(&obs[k * od..(k + 1) * od]);
+        out[base + od..base + od + ad].copy_from_slice(&act[k * ad..(k + 1) * ad]);
+    }
+    out
+}

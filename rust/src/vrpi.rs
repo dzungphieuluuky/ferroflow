@@ -1,10 +1,10 @@
 //! Return-verified proximal policy iteration for single-action flow policies.
 //! https://fantastic-ml.com/tasks/rl-for-flow-policies/claude-opus-5-5/
+use crate::critics::concat_obs_act;
 use crate::env::{Env, Rng};
 use crate::fpo::VelocityNet;
 use crate::mlp::{Activation, Net};
 use crate::replay::{ReplayBatch, ReplayBuffer};
-use crate::td3::concat_obs_act;
 
 pub struct Config {
     pub seed: u64,

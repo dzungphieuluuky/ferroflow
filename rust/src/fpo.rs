@@ -1,8 +1,10 @@
 //! FPO & FPO++ (Flow Matching Policy Gradients) for continuous control.
 
+use crate::collector::{Collector, Envs};
 use crate::env::{Env, Rng};
 use crate::mlp::{Activation, Net};
-use crate::ppo::gae;
+use crate::ppo::shuffle;
+use crate::storage::{RolloutShape, TrajectoryStorage};
 use std::time::Instant;
 
 const TIME_DIM: usize = 8;
@@ -268,15 +270,6 @@ fn cfm_eval(
     (losses, diff, cache)
 }
 
-fn shuffle(v: &mut [usize], rng: &mut Rng) {
-    let mut i = v.len() - 1;
-    while i > 0 {
-        let j = (rng.next_u64() % (i as u64 + 1)) as usize;
-        v.swap(i, j);
-        i -= 1;
-    }
-}
-
 fn surrogate_grad_ratio(ratio: f32, adv: f32, clip: f32, surr: Surrogate) -> f32 {
     let use_ppo = match surr {
         Surrogate::Ppo => true,
@@ -369,209 +362,17 @@ fn velocity_gradient(
 }
 
 pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
-    let od = env.obs_dim();
-    let ad = env.act_dim();
-    let bound = env.act_bound();
-    let mut rng = Rng::new(cfg.seed);
-
-    let mut vel = VelocityNet::new(&mut rng, od, ad, cfg.hidden_dim);
-    let mut critic = Net::new(&mut rng, &[od, 64, 64, 1]);
-
-    let m = cfg.num_mc;
-    assert!(m > 0 && cfg.integration_steps > 0);
-
-    let n = cfg.rollout_steps;
-    let total_iters = (cfg.total_steps / n).max(1);
-    let mut obs = env.reset(&mut rng);
-    let mut ep_ret = 0.0f32;
-    let mut recent: Vec<f32> = Vec::new();
-    let mut adam_t = 1.0f32;
-    let start = Instant::now();
-
-    for iter in 0..total_iters {
-        let mut s_obs = vec![0.0f32; n * od];
-        let mut s_act = vec![0.0f32; n * ad];
-        let mut s_rew = vec![0.0f32; n];
-        let mut s_done = vec![0.0f32; n];
-        let mut s_val = vec![0.0f32; n];
-        let mut s_t = vec![0.0f32; if cfg.fpo_pp { n * m } else { 0 }];
-        let mut s_eps = vec![0.0f32; if cfg.fpo_pp { n * m * ad } else { 0 }];
-        let mut s_cfm_old = vec![0.0f32; if cfg.fpo_pp { n * m } else { 0 }];
-
-        for step in 0..n {
-            s_obs[step * od..(step + 1) * od].copy_from_slice(&obs);
-            let flow_act = vel.sample_raw(&obs, 1, cfg.integration_steps, &mut rng);
-            let val = critic.forward_eval(&obs, 1)[0];
-            s_act[step * ad..(step + 1) * ad].copy_from_slice(&flow_act);
-            s_val[step] = val;
-
-            if cfg.fpo_pp {
-                let t_base = step * m;
-                let eps_base = step * m * ad;
-                for j in 0..m {
-                    s_t[t_base + j] = sample_t_beta(cfg.t_beta, &mut rng);
-                    for d in 0..ad {
-                        s_eps[eps_base + j * ad + d] = rng.normal();
-                    }
-                }
-                let (old_l, _, _) = cfm_eval(
-                    &vel,
-                    &flow_act,
-                    &obs,
-                    &s_t[t_base..t_base + m],
-                    &s_eps[eps_base..eps_base + m * ad],
-                    1,
-                    m,
-                    0.0,
-                    true,
-                );
-                s_cfm_old[t_base..t_base + m].copy_from_slice(&old_l);
-            }
-
-            let env_act: Vec<f32> = flow_act
-                .iter()
-                .zip(bound.iter())
-                .map(|(&a, &b)| a.clamp(-1.0, 1.0) * b)
-                .collect();
-            let (next, rew, terminated, truncated) = env.step_ex(&env_act);
-            let done = terminated || truncated;
-            let boot_rew = if truncated && !terminated {
-                rew + cfg.gamma * critic.forward_eval(&next, 1)[0]
-            } else {
-                rew
-            };
-            s_rew[step] = boot_rew;
-            s_done[step] = if done { 1.0 } else { 0.0 };
-            ep_ret += rew;
-            obs = if done {
-                recent.push(ep_ret);
-                if recent.len() > 20 {
-                    recent.remove(0);
-                }
-                ep_ret = 0.0;
-                env.reset(&mut rng)
-            } else {
-                next
-            };
-        }
-
-        let last_val = critic.forward_eval(&obs, 1)[0];
-        let (adv, ret) = gae(&s_rew, &s_val, &s_done, last_val, cfg.gamma, cfg.gae_lambda);
-        let old_vel = if cfg.fpo_pp { None } else { Some(vel.clone()) };
-        let lr_now = cfg.lr * (1.0 - iter as f32 / total_iters as f32);
-        let mut order: Vec<usize> = (0..n).collect();
-
-        for _epoch in 0..cfg.epochs {
-            shuffle(&mut order, &mut rng);
-            let mut start_idx = 0usize;
-            while start_idx != n {
-                let end = (start_idx + cfg.minibatch).min(n);
-                let mb = &order[start_idx..end];
-                let b = mb.len();
-                let mut obs_b = vec![0.0f32; b * od];
-                let mut act_b = vec![0.0f32; b * ad];
-                let mut raw_adv_b = vec![0.0f32; b];
-                let mut ret_b = vec![0.0f32; b];
-                let mut t_b = vec![0.0f32; b * m];
-                let mut eps_b = vec![0.0f32; b * m * ad];
-                let mut old_l_b = vec![0.0f32; b * m];
-
-                for (k, &idx) in mb.iter().enumerate() {
-                    obs_b[k * od..(k + 1) * od].copy_from_slice(&s_obs[idx * od..(idx + 1) * od]);
-                    act_b[k * ad..(k + 1) * ad].copy_from_slice(&s_act[idx * ad..(idx + 1) * ad]);
-                    raw_adv_b[k] = adv[idx];
-                    ret_b[k] = ret[idx];
-                    if cfg.fpo_pp {
-                        t_b[k * m..(k + 1) * m].copy_from_slice(&s_t[idx * m..(idx + 1) * m]);
-                        eps_b[k * m * ad..(k + 1) * m * ad]
-                            .copy_from_slice(&s_eps[idx * m * ad..(idx + 1) * m * ad]);
-                        old_l_b[k * m..(k + 1) * m]
-                            .copy_from_slice(&s_cfm_old[idx * m..(idx + 1) * m]);
-                    } else {
-                        for j in 0..m {
-                            t_b[k * m + j] = rng.uniform(cfg.min_t, cfg.max_t);
-                            for d in 0..ad {
-                                eps_b[(k * m + j) * ad + d] = rng.normal();
-                            }
-                        }
-                    }
-                }
-
-                let mean_a: f32 = raw_adv_b.iter().sum::<f32>() / b as f32;
-                let var_a: f32 = raw_adv_b
-                    .iter()
-                    .map(|a| (a - mean_a) * (a - mean_a))
-                    .sum::<f32>()
-                    / b as f32;
-                let std_a = var_a.sqrt() + 1e-8;
-                let adv_b: Vec<f32> = raw_adv_b.iter().map(|a| (a - mean_a) / std_a).collect();
-
-                let huber = if cfg.fpo_pp { 0.0 } else { cfg.huber_delta };
-                let sqrt_red = cfg.fpo_pp;
-                if let Some(ref ov) = old_vel {
-                    let (ol, _, _) =
-                        cfm_eval(ov, &act_b, &obs_b, &t_b, &eps_b, b, m, huber, sqrt_red);
-                    old_l_b = ol;
-                }
-                let (new_l_b, diff, vcache) =
-                    cfm_eval(&vel, &act_b, &obs_b, &t_b, &eps_b, b, m, huber, sqrt_red);
-
-                let grad_vout = velocity_gradient(cfg, &adv_b, &old_l_b, &new_l_b, &diff, ad);
-                vel.net.zero_grad();
-                let _ = vel.net.backward(&vcache, b * m, &grad_vout, false);
-
-                let (vals, ccache) = critic.forward(&obs_b, b);
-                let mut grad_v = vec![0.0f32; b];
-                for k in 0..b {
-                    grad_v[k] = cfg.vf_coef * (vals[k] - ret_b[k]) / b as f32;
-                }
-                critic.zero_grad();
-                let _ = critic.backward(&ccache, b, &grad_v, false);
-
-                let norm = (vel.net.grad_norm_sq() + critic.grad_norm_sq()).sqrt();
-                if cfg.max_grad_norm > 0.0 && norm > cfg.max_grad_norm {
-                    let sc = cfg.max_grad_norm / norm;
-                    vel.net.scale_grad(sc);
-                    critic.scale_grad(sc);
-                }
-                vel.net.adam_step(lr_now, adam_t);
-                critic.adam_step(lr_now, adam_t);
-                adam_t += 1.0;
-                start_idx = end;
-            }
-        }
-
-        if iter % 5 == 4 || iter + 1 == total_iters {
-            let avg = if recent.is_empty() {
-                0.0
-            } else {
-                recent.iter().sum::<f32>() / recent.len() as f32
-            };
-            let tag = if cfg.fpo_pp { "fpo++" } else { "fpo" };
-            println!(
-                "{} iter {}/{} steps {} ep_return {:.1} elapsed {:.1}s",
-                tag,
-                iter + 1,
-                total_iters,
-                (iter + 1) * n,
-                avg,
-                start.elapsed().as_secs_f64()
-            );
-        }
-    }
-    if recent.is_empty() {
-        0.0
-    } else {
-        recent.iter().sum::<f32>() / recent.len() as f32
-    }
+    train(cfg, Envs::Single(env))
 }
 
 /// Batched FPO / FPO++ over `VecEnv` (supports persistent thread pool with `parallel_steps`).
 pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: bool) -> f32 {
-    let od = venv.obs_dim();
-    let ad = venv.act_dim();
-    let bound = venv.act_bound();
-    let n_envs = venv.num_envs();
+    train(cfg, Envs::Batch(venv, parallel_steps))
+}
+fn train(cfg: &Config, envs: Envs<'_>) -> f32 {
+    let (od, ad, n_envs) = envs.shape();
+    let bound = envs.bounds();
+    let suffix = if envs.single() { "" } else { "(vec)" };
     let mut rng = Rng::new(cfg.seed);
 
     let mut vel = VelocityNet::new(&mut rng, od, ad, cfg.hidden_dim);
@@ -583,29 +384,24 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
     let steps_per_env = cfg.rollout_steps;
     let batch = steps_per_env * n_envs;
     let total_iters = (cfg.total_steps / batch).max(1);
-    let mut obs = venv.reset_all(&mut rng);
-    let mut ep_ret = vec![0.0f32; n_envs];
-    let mut recent: Vec<f32> = Vec::new();
+    let (mut rollout, mut obs) = Collector::start(envs, &mut rng);
+    let mut storage =
+        TrajectoryStorage::new(RolloutShape::new(steps_per_env, n_envs, od, ad).unwrap());
     let mut adam_t = 1.0f32;
     let start = Instant::now();
 
-    for iter in 0..total_iters {
-        let mut s_obs = vec![0.0f32; batch * od];
-        let mut s_act = vec![0.0f32; batch * ad];
-        let mut s_rew = vec![0.0f32; batch];
-        let mut s_done = vec![0.0f32; batch];
-        let mut s_val = vec![0.0f32; batch];
-        let mut s_t = vec![0.0f32; if cfg.fpo_pp { batch * m } else { 0 }];
-        let mut s_eps = vec![0.0f32; if cfg.fpo_pp { batch * m * ad } else { 0 }];
-        let mut s_cfm_old = vec![0.0f32; if cfg.fpo_pp { batch * m } else { 0 }];
+    let mut s_t = vec![0.0f32; if cfg.fpo_pp { batch * m } else { 0 }];
+    let mut s_eps = vec![0.0f32; if cfg.fpo_pp { batch * m * ad } else { 0 }];
+    let mut s_cfm_old = vec![0.0f32; if cfg.fpo_pp { batch * m } else { 0 }];
 
+    for iter in 0..total_iters {
         for step in 0..steps_per_env {
             let base = step * n_envs;
-            s_obs[base * od..(base + n_envs) * od].copy_from_slice(&obs);
+            storage.obs[base * od..(base + n_envs) * od].copy_from_slice(&obs);
             let flow_acts = vel.sample_raw(&obs, n_envs, cfg.integration_steps, &mut rng);
             let vals = critic.forward_eval(&obs, n_envs);
-            s_act[base * ad..(base + n_envs) * ad].copy_from_slice(&flow_acts);
-            s_val[base..base + n_envs].copy_from_slice(&vals);
+            storage.act[base * ad..(base + n_envs) * ad].copy_from_slice(&flow_acts);
+            storage.val[base..base + n_envs].copy_from_slice(&vals);
 
             if cfg.fpo_pp {
                 let t_base = base * m;
@@ -637,50 +433,20 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
                     env_acts[idx] = flow_acts[idx].clamp(-1.0, 1.0) * b;
                 }
             }
-            let (next, rews, dones, trunc_obs) = if parallel_steps {
-                venv.step_batch_par_ex(&env_acts, &mut rng)
-            } else {
-                venv.step_batch_ex(&env_acts, &mut rng)
-            };
-            for e in 0..n_envs {
-                s_rew[base + e] = rews[e];
-                s_done[base + e] = dones[e];
-                ep_ret[e] += rews[e];
-                if dones[e] == 1.0 {
-                    recent.push(ep_ret[e]);
-                    if recent.len() > 20 {
-                        recent.remove(0);
-                    }
-                    ep_ret[e] = 0.0;
-                }
+            obs = rollout.step(&env_acts, &mut rng, None);
+            for (i, last) in &rollout.timeouts {
+                rollout.rewards[*i] += cfg.gamma * critic.forward_eval(last, 1)[0];
             }
-            for (e, fobs) in trunc_obs {
-                s_rew[base + e] += cfg.gamma * critic.forward_eval(&fobs, 1)[0];
-            }
-            obs = next;
+            storage.rew[base..base + n_envs].copy_from_slice(&rollout.rewards);
+            storage.done[base..base + n_envs].copy_from_slice(&rollout.dones);
         }
-
-        let last_vals = critic.forward_eval(&obs, n_envs);
-        let mut adv = vec![0.0f32; batch];
-        let mut ret = vec![0.0f32; batch];
-        for (e, &lv) in last_vals.iter().enumerate() {
-            let mut r_e = vec![0.0f32; steps_per_env];
-            let mut v_e = vec![0.0f32; steps_per_env];
-            let mut d_e = vec![0.0f32; steps_per_env];
-            for s in 0..steps_per_env {
-                let idx = s * n_envs + e;
-                r_e[s] = s_rew[idx];
-                v_e[s] = s_val[idx];
-                d_e[s] = s_done[idx];
-            }
-            let (a_e, ret_e) = gae(&r_e, &v_e, &d_e, lv, cfg.gamma, cfg.gae_lambda);
-            for s in 0..steps_per_env {
-                let idx = s * n_envs + e;
-                adv[idx] = a_e[s];
-                ret[idx] = ret_e[s];
-            }
-        }
-
+        storage
+            .compute_gae(
+                &critic.forward_eval(&obs, n_envs),
+                cfg.gamma,
+                cfg.gae_lambda,
+            )
+            .unwrap();
         let old_vel = if cfg.fpo_pp { None } else { Some(vel.clone()) };
         let lr_now = cfg.lr * (1.0 - iter as f32 / total_iters as f32);
         let mut order: Vec<usize> = (0..batch).collect();
@@ -701,10 +467,12 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
                 let mut old_l_b = vec![0.0f32; b * m];
 
                 for (k, &idx) in mb.iter().enumerate() {
-                    obs_b[k * od..(k + 1) * od].copy_from_slice(&s_obs[idx * od..(idx + 1) * od]);
-                    act_b[k * ad..(k + 1) * ad].copy_from_slice(&s_act[idx * ad..(idx + 1) * ad]);
-                    raw_adv_b[k] = adv[idx];
-                    ret_b[k] = ret[idx];
+                    obs_b[k * od..(k + 1) * od]
+                        .copy_from_slice(&storage.obs[idx * od..(idx + 1) * od]);
+                    act_b[k * ad..(k + 1) * ad]
+                        .copy_from_slice(&storage.act[idx * ad..(idx + 1) * ad]);
+                    raw_adv_b[k] = storage.adv[idx];
+                    ret_b[k] = storage.ret[idx];
                     if cfg.fpo_pp {
                         t_b[k * m..(k + 1) * m].copy_from_slice(&s_t[idx * m..(idx + 1) * m]);
                         eps_b[k * m * ad..(k + 1) * m * ad]
@@ -766,14 +534,10 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
         }
 
         if iter % 5 == 4 || iter + 1 == total_iters {
-            let avg = if recent.is_empty() {
-                0.0
-            } else {
-                recent.iter().sum::<f32>() / recent.len() as f32
-            };
-            let tag = if cfg.fpo_pp { "fpo++(vec)" } else { "fpo(vec)" };
+            let avg = rollout.average();
+            let tag = if cfg.fpo_pp { "fpo++" } else { "fpo" };
             println!(
-                "{} iter {}/{} steps {} ep_return {:.1} elapsed {:.1}s",
+                "{}{suffix} iter {}/{} steps {} ep_return {:.1} elapsed {:.1}s",
                 tag,
                 iter + 1,
                 total_iters,
@@ -783,11 +547,7 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
             );
         }
     }
-    if recent.is_empty() {
-        0.0
-    } else {
-        recent.iter().sum::<f32>() / recent.len() as f32
-    }
+    rollout.average()
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 // Single-env and VecEnv rollouts, GAE, clipped surrogate, optional clipped value loss.
 
 use crate::backend::{PolicyBackend, PpoBatch, PpoUpdateParams, StdBackend};
+use crate::collector::{Collector, Envs};
 use crate::env::{Env, Rng};
 use crate::mlp::ActorCritic;
 use crate::storage::{RolloutShape, TrajectoryStorage};
@@ -169,124 +170,7 @@ pub fn run_with_backend<B: PolicyBackend>(
     backend: &mut B,
     rng: &mut Rng,
 ) -> f32 {
-    let od = env.obs_dim();
-    let ad = env.act_dim();
-    assert_eq!(backend.obs_dim(), od, "backend obs dim mismatch");
-    assert_eq!(backend.act_dim(), ad, "backend act dim mismatch");
-    if let Some(p) = &cfg.load_checkpoint {
-        backend
-            .load_checkpoint(Path::new(p))
-            .expect("load checkpoint");
-    }
-    let mut obs = env.reset(rng);
-    let n = cfg.rollout_steps;
-    let mut global = 0usize;
-    let total_iters = cfg.total_steps / n;
-    let mut recent: Vec<f32> = Vec::new();
-    let mut ep_ret = 0.0f32;
-    let mut rew_norm = RewardNormalizer::new(1, cfg.gamma);
-    let mut storage = TrajectoryStorage::new(RolloutShape::new(n, 1, od, ad).unwrap());
-    let mut mb_scratch = MinibatchScratch::new(cfg.minibatch.min(n), od, ad);
-    let mut order: Vec<usize> = (0..n).collect();
-    let start = Instant::now();
-    for iter in 0..total_iters {
-        for step in 0..n {
-            global += 1;
-            let (a, logp, _, value) = backend.act(rng, &obs);
-            let (next, rew, terminated, truncated) = env.step_ex(&a);
-            let done = terminated || truncated;
-            let scaled_rew = if cfg.norm_reward {
-                rew_norm.normalize(0, rew, done)
-            } else {
-                rew
-            };
-            let boot_rew = if truncated && !terminated {
-                scaled_rew + cfg.gamma * backend.value(&next)
-            } else {
-                scaled_rew
-            };
-            let d_f = if done { 1.0 } else { 0.0 };
-            storage
-                .write_step(step, &obs, &a, &[logp], &[boot_rew], &[d_f], &[value])
-                .unwrap();
-            ep_ret += rew;
-            obs = next;
-            if done {
-                recent.push(ep_ret);
-                if recent.len() > 20 {
-                    recent.remove(0);
-                }
-                ep_ret = 0.0;
-                obs = env.reset(rng);
-            }
-        }
-        let last_value = backend.value(&obs);
-        storage
-            .compute_gae(&[last_value], cfg.gamma, cfg.gae_lambda)
-            .unwrap();
-        let lr_now = cfg.lr * (1.0 - iter as f32 / total_iters as f32);
-        let params = PpoUpdateParams {
-            lr: lr_now,
-            clip: cfg.clip,
-            vf_coef: cfg.vf_coef,
-            ent_coef: cfg.ent_coef,
-            max_grad_norm: cfg.max_grad_norm,
-            clip_vloss: cfg.clip_vloss,
-        };
-        for _epoch in 0..cfg.epochs {
-            shuffle(&mut order, rng);
-            let mut start_idx = 0usize;
-            let mut kl_sum = 0.0f32;
-            let mut mb_count = 0usize;
-            while start_idx != n {
-                let end = (start_idx + cfg.minibatch).min(n);
-                let mb = &order[start_idx..end];
-                let st = update_minibatch(backend, &storage, &mut mb_scratch, mb, &params);
-                kl_sum += st.approx_kl;
-                mb_count += 1;
-                start_idx = end;
-            }
-            if let Some(tkl) = cfg.target_kl {
-                if mb_count > 0 && kl_sum / mb_count as f32 > tkl {
-                    break;
-                }
-            }
-        }
-        if iter % 10 == 9 || iter + 1 == total_iters {
-            let mean_ret = if recent.is_empty() {
-                0.0
-            } else {
-                recent.iter().sum::<f32>() / recent.len() as f32
-            };
-            let v_mse: f32 = storage
-                .val
-                .iter()
-                .zip(storage.ret.iter())
-                .map(|(v, r)| (v - r) * (v - r))
-                .sum::<f32>()
-                / n as f32;
-            println!(
-                "iter {}/{} steps {} ep_return {:.1} v_mse {:.1} log_std {:.2} elapsed {:.1}s",
-                iter + 1,
-                total_iters,
-                global,
-                mean_ret,
-                v_mse,
-                backend.log_std_mean(),
-                start.elapsed().as_secs_f64()
-            );
-        }
-    }
-    if let Some(p) = &cfg.save_checkpoint {
-        backend
-            .save_checkpoint(Path::new(p))
-            .expect("save checkpoint");
-    }
-    if recent.is_empty() {
-        0.0
-    } else {
-        recent.iter().sum::<f32>() / recent.len() as f32
-    }
+    train(cfg, Envs::Single(env), backend, rng)
 }
 
 // Batched PPO over a VecEnv. cfg.rollout_steps is steps per env per
@@ -304,9 +188,11 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
     backend: &mut B,
     rng: &mut Rng,
 ) -> f32 {
-    let od = venv.obs_dim();
-    let ad = venv.act_dim();
-    let n_envs = venv.num_envs();
+    train(cfg, Envs::Batch(venv, cfg.parallel_steps), backend, rng)
+}
+fn train<B: PolicyBackend>(cfg: &Config, envs: Envs<'_>, backend: &mut B, rng: &mut Rng) -> f32 {
+    let (od, ad, n_envs) = envs.shape();
+    let single = envs.single();
     assert_eq!(backend.obs_dim(), od, "backend obs dim mismatch");
     assert_eq!(backend.act_dim(), ad, "backend act dim mismatch");
     if let Some(p) = &cfg.load_checkpoint {
@@ -314,54 +200,55 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
             .load_checkpoint(Path::new(p))
             .expect("load checkpoint");
     }
-    let mut obs = venv.reset_all(rng);
+    let (mut rollout, mut obs) = Collector::start(envs, rng);
     let steps_per_env = cfg.rollout_steps;
     let batch = steps_per_env * n_envs;
     let total_iters = cfg.total_steps / batch;
     let mut global = 0usize;
-    let mut recent: Vec<f32> = Vec::new();
-    let mut ep_ret = vec![0.0f32; n_envs];
     let mut rew_norm = RewardNormalizer::new(n_envs, cfg.gamma);
     let mut storage =
         TrajectoryStorage::new(RolloutShape::new(steps_per_env, n_envs, od, ad).unwrap());
     let mut mb_scratch = MinibatchScratch::new(cfg.minibatch.min(batch), od, ad);
     let mut order: Vec<usize> = (0..batch).collect();
-    let mut step_rew = vec![0.0f32; n_envs];
+    let (mut logps, mut vals) = (vec![0.], vec![0.]);
     let start = Instant::now();
     for iter in 0..total_iters {
         for step in 0..steps_per_env {
-            let (actions, logps, vals) = backend.act_batch(rng, &obs, n_envs);
-            let (next, rews, dones, trunc_obs) = if cfg.parallel_steps {
-                venv.step_batch_par_ex(&actions, rng)
+            // Scalar backends may implement act and act_batch differently.
+            let actions;
+            if single {
+                (actions, logps[0], _, vals[0]) = backend.act(rng, &obs);
             } else {
-                venv.step_batch_ex(&actions, rng)
-            };
-            for e in 0..n_envs {
-                let done = dones[e] == 1.0;
-                step_rew[e] = if cfg.norm_reward {
-                    rew_norm.normalize(e, rews[e], done)
-                } else {
-                    rews[e]
-                };
-                ep_ret[e] += rews[e];
-                if done {
-                    recent.push(ep_ret[e]);
-                    if recent.len() > 20 {
-                        recent.remove(0);
-                    }
-                    ep_ret[e] = 0.0;
+                (actions, logps, vals) = backend.act_batch(rng, &obs, n_envs);
+            }
+            let next = rollout.step(&actions, rng, None);
+            if cfg.norm_reward {
+                for (i, r) in rollout.rewards.iter_mut().enumerate() {
+                    *r = rew_norm.normalize(i, *r, rollout.dones[i] == 1.);
                 }
             }
-            for (e, fobs) in trunc_obs {
-                step_rew[e] += cfg.gamma * backend.value(&fobs);
+            for (i, last) in &rollout.timeouts {
+                rollout.rewards[*i] += cfg.gamma * backend.value(last);
             }
             storage
-                .write_step(step, &obs, &actions, &logps, &step_rew, &dones, &vals)
+                .write_step(
+                    step,
+                    &obs,
+                    &actions,
+                    &logps,
+                    &rollout.rewards,
+                    &rollout.dones,
+                    &vals,
+                )
                 .unwrap();
             global += n_envs;
             obs = next;
         }
-        let last_values = backend.value_batch(&obs, n_envs);
+        let last_values = if single {
+            vec![backend.value(&obs)]
+        } else {
+            backend.value_batch(&obs, n_envs)
+        };
         storage
             .compute_gae(&last_values, cfg.gamma, cfg.gae_lambda)
             .unwrap();
@@ -394,11 +281,7 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
             }
         }
         if iter % 10 == 9 || iter + 1 == total_iters {
-            let mean_ret = if recent.is_empty() {
-                0.0
-            } else {
-                recent.iter().sum::<f32>() / recent.len() as f32
-            };
+            let mean_ret = rollout.average();
             let v_mse: f32 = storage
                 .val
                 .iter()
@@ -423,14 +306,10 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
             .save_checkpoint(Path::new(p))
             .expect("save checkpoint");
     }
-    if recent.is_empty() {
-        0.0
-    } else {
-        recent.iter().sum::<f32>() / recent.len() as f32
-    }
+    rollout.average()
 }
 
-fn shuffle(v: &mut [usize], rng: &mut Rng) {
+pub(crate) fn shuffle(v: &mut [usize], rng: &mut Rng) {
     let mut i = v.len() - 1;
     while i > 0 {
         let j = (rng.next_u64() % (i as u64 + 1)) as usize;

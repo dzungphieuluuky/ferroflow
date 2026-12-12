@@ -62,25 +62,8 @@ impl VecEnvPool {
                         }
                         WorkerCmd::Step { actions, seed } => {
                             let mut crng = Rng::new(seed);
-                            let m = my_envs.len();
-                            let mut next_obs = vec![0.0f32; m * od];
-                            let mut rewards = vec![0.0f32; m];
-                            let mut dones = vec![0.0f32; m];
-                            let mut trunc_obs: Vec<(usize, Vec<f32>)> = Vec::new();
-                            for (i, e) in my_envs.iter_mut().enumerate() {
-                                let a = &actions[i * ad..(i + 1) * ad];
-                                let (mut o, r, term, trunc) = e.step_ex(a);
-                                let d = term || trunc;
-                                rewards[i] = r;
-                                dones[i] = if d { 1.0 } else { 0.0 };
-                                if trunc && !term {
-                                    trunc_obs.push((i, o.clone()));
-                                }
-                                if d {
-                                    o = e.reset(&mut crng);
-                                }
-                                next_obs[i * od..(i + 1) * od].copy_from_slice(&o);
-                            }
+                            let (next_obs, rewards, dones, trunc_obs) =
+                                step_envs(&mut my_envs, &actions, &mut crng, od, ad);
                             if resp_tx
                                 .send(WorkerResp::Step(next_obs, rewards, dones, trunc_obs))
                                 .is_err()
@@ -296,26 +279,7 @@ impl VecEnv {
         let od = self.obs_dim;
         let ad = self.act_dim;
         assert_eq!(actions.len(), n * ad, "VecEnv action batch size mismatch");
-        let envs = self.ensure_inline();
-        let mut next_obs = vec![0.0f32; n * od];
-        let mut rewards = vec![0.0f32; n];
-        let mut dones = vec![0.0f32; n];
-        let mut trunc_obs: Vec<(usize, Vec<f32>)> = Vec::new();
-        for i in 0..n {
-            let a = &actions[i * ad..(i + 1) * ad];
-            let (mut obs, rew, term, trunc) = envs[i].step_ex(a);
-            let done = term || trunc;
-            rewards[i] = rew;
-            dones[i] = if done { 1.0 } else { 0.0 };
-            if trunc && !term {
-                trunc_obs.push((i, obs.clone()));
-            }
-            if done {
-                obs = envs[i].reset(rng);
-            }
-            next_obs[i * od..(i + 1) * od].copy_from_slice(&obs);
-        }
-        (next_obs, rewards, dones, trunc_obs)
+        step_envs(self.ensure_inline(), actions, rng, od, ad)
     }
 
     // Parallel batched step over a persistent worker thread pool (lazily created).
@@ -344,34 +308,58 @@ impl VecEnv {
 }
 
 pub fn bench_batch(envs: Vec<Box<dyn Env>>, batch_steps: usize, seed: u64) -> (f64, f64) {
-    let mut ve = VecEnv::new(envs);
-    let mut rng = Rng::new(seed);
-    let mut _obs = ve.reset_all(&mut rng);
-    let zero = vec![0.0f32; ve.num_envs() * ve.act_dim()];
-    let t0 = Instant::now();
-    let mut sink = 0.0f32;
-    for _ in 0..batch_steps {
-        let (next, _, _) = ve.step_batch(&zero, &mut rng);
-        _obs = next;
-        sink += _obs[0];
-    }
-    let _ = std::hint::black_box(sink);
-    let elapsed = t0.elapsed().as_secs_f64();
-    let env_steps = (batch_steps * ve.num_envs()) as f64;
-    (env_steps / elapsed, elapsed / batch_steps as f64 * 1000.0)
+    bench(envs, batch_steps, seed, false)
 }
 
 pub fn bench_batch_par(envs: Vec<Box<dyn Env>>, batch_steps: usize, seed: u64) -> (f64, f64) {
+    bench(envs, batch_steps, seed, true)
+}
+
+fn step_envs(
+    envs: &mut [Box<dyn Env>],
+    actions: &[f32],
+    rng: &mut Rng,
+    od: usize,
+    ad: usize,
+) -> StepBatchEx {
+    let n = envs.len();
+    let mut next_obs = vec![0.0f32; n * od];
+    let mut rewards = vec![0.0f32; n];
+    let mut dones = vec![0.0f32; n];
+    let mut trunc_obs: Vec<(usize, Vec<f32>)> = Vec::new();
+    for i in 0..n {
+        let a = &actions[i * ad..(i + 1) * ad];
+        let (mut obs, rew, term, trunc) = envs[i].step_ex(a);
+        let done = term || trunc;
+        rewards[i] = rew;
+        dones[i] = if done { 1.0 } else { 0.0 };
+        if done {
+            if trunc && !term {
+                trunc_obs.push((i, obs));
+            }
+            obs = envs[i].reset(rng);
+        }
+        next_obs[i * od..(i + 1) * od].copy_from_slice(&obs);
+    }
+    (next_obs, rewards, dones, trunc_obs)
+}
+
+fn bench(envs: Vec<Box<dyn Env>>, batch_steps: usize, seed: u64, parallel: bool) -> (f64, f64) {
     let mut ve = VecEnv::new(envs);
     let mut rng = Rng::new(seed);
     let mut _obs = ve.reset_all(&mut rng);
     let zero = vec![0.0f32; ve.num_envs() * ve.act_dim()];
     // Warm up the persistent pool before timing.
-    let _ = ve.step_batch_par(&zero, &mut rng);
+    let step = if parallel {
+        let _ = ve.step_batch_par(&zero, &mut rng);
+        VecEnv::step_batch_par
+    } else {
+        VecEnv::step_batch
+    };
     let t0 = Instant::now();
     let mut sink = 0.0f32;
     for _ in 0..batch_steps {
-        let (next, _, _) = ve.step_batch_par(&zero, &mut rng);
+        let (next, _, _) = step(&mut ve, &zero, &mut rng);
         _obs = next;
         sink += _obs[0];
     }

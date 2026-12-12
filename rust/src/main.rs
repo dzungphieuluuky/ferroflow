@@ -7,99 +7,72 @@ fn has_flag(name: &str) -> bool {
 }
 
 fn arg_value(name: &str) -> Option<String> {
-    let args: Vec<String> = std::env::args().collect();
-    let mut i = 1usize;
-    while i != args.len() {
-        if args[i] == name && i + 1 != args.len() {
-            return Some(args[i + 1].clone());
-        }
-        i += 1;
-    }
-    None
+    let mut args = std::env::args().skip(1);
+    args.find(|a| a == name)?;
+    args.next()
+}
+
+fn option<T: std::str::FromStr>(name: &str, default: T) -> T {
+    arg_value(name)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn environments(name: &str, count: usize) -> Vec<Box<dyn Env>> {
+    (0..count).map(|_| boxed_env(name)).collect()
+}
+
+fn train(
+    name: &str,
+    scalar: impl FnOnce(&mut dyn Env) -> f32,
+    vector: impl FnOnce(&mut ferroflow::vec_env::VecEnv, bool) -> f32,
+) {
+    let ret = if has_flag("--vec-train") {
+        let mut env = ferroflow::vec_env::VecEnv::new(environments(name, option("--envs", 8)));
+        vector(&mut env, has_flag("--par"))
+    } else {
+        scalar(&mut *boxed_env(name))
+    };
+    println!("final avg episodic return: {:.1}", ret);
 }
 
 fn boxed_env(name: &str) -> Box<dyn Env> {
-    match name {
-        "hopper" => {
-            #[cfg(feature = "mujoco")]
-            {
-                let xml = arg_value("--xml")
-                    .unwrap_or_else(|| format!("{}/assets/hopper.xml", env!("CARGO_MANIFEST_DIR")));
-                Box::new(ferroflow::hopper::Hopper::new(&xml).expect("load hopper xml"))
-            }
-            #[cfg(not(feature = "mujoco"))]
-            {
-                panic!("hopper env needs build with --features mujoco")
-            }
+    if !matches!(name, "hopper" | "halfcheetah" | "walker2d" | "ant") {
+        return Box::new(Pendulum::new(200));
+    }
+    #[cfg(not(feature = "mujoco"))]
+    panic!("{name} env needs build with --features mujoco");
+    #[cfg(feature = "mujoco")]
+    {
+        use ferroflow::hopper::{Ant, HalfCheetah, Hopper, Walker2d};
+        let xml = arg_value("--xml").unwrap_or_else(|| {
+            let asset = if name == "halfcheetah" {
+                "half_cheetah"
+            } else {
+                name
+            };
+            format!("{}/assets/{asset}.xml", env!("CARGO_MANIFEST_DIR"))
+        });
+        match name {
+            "hopper" => Box::new(Hopper::new(&xml).expect("load hopper xml")),
+            "halfcheetah" => Box::new(HalfCheetah::new(&xml).expect("load halfcheetah xml")),
+            "walker2d" => Box::new(Walker2d::new(&xml).expect("load walker2d xml")),
+            "ant" => Box::new(Ant::new(&xml).expect("load ant xml")),
+            _ => unreachable!(),
         }
-        "halfcheetah" => {
-            #[cfg(feature = "mujoco")]
-            {
-                let xml = arg_value("--xml").unwrap_or_else(|| {
-                    format!("{}/assets/half_cheetah.xml", env!("CARGO_MANIFEST_DIR"))
-                });
-                Box::new(ferroflow::hopper::HalfCheetah::new(&xml).expect("load halfcheetah xml"))
-            }
-            #[cfg(not(feature = "mujoco"))]
-            {
-                panic!("halfcheetah env needs build with --features mujoco")
-            }
-        }
-        "walker2d" => {
-            #[cfg(feature = "mujoco")]
-            {
-                let xml = arg_value("--xml").unwrap_or_else(|| {
-                    format!("{}/assets/walker2d.xml", env!("CARGO_MANIFEST_DIR"))
-                });
-                Box::new(ferroflow::hopper::Walker2d::new(&xml).expect("load walker2d xml"))
-            }
-            #[cfg(not(feature = "mujoco"))]
-            {
-                panic!("walker2d env needs build with --features mujoco")
-            }
-        }
-        "ant" => {
-            #[cfg(feature = "mujoco")]
-            {
-                let xml = arg_value("--xml")
-                    .unwrap_or_else(|| format!("{}/assets/ant.xml", env!("CARGO_MANIFEST_DIR")));
-                Box::new(ferroflow::hopper::Ant::new(&xml).expect("load ant xml"))
-            }
-            #[cfg(not(feature = "mujoco"))]
-            {
-                panic!("ant env needs build with --features mujoco")
-            }
-        }
-        _ => Box::new(Pendulum::new(200)),
     }
 }
 
 fn main() {
     let mut cfg = Config::default();
-    if let Some(s) = arg_value("--steps") {
-        cfg.total_steps = s.parse().unwrap_or(cfg.total_steps);
-    }
-    if let Some(s) = arg_value("--seed") {
-        cfg.seed = s.parse().unwrap_or(cfg.seed);
-    }
-    if let Some(s) = arg_value("--lr") {
-        cfg.lr = s.parse().unwrap_or(cfg.lr);
-    }
-    if let Some(s) = arg_value("--gamma") {
-        cfg.gamma = s.parse().unwrap_or(cfg.gamma);
-    }
-    if let Some(s) = arg_value("--rollout") {
-        cfg.rollout_steps = s.parse().unwrap_or(cfg.rollout_steps);
-    }
-    if let Some(s) = arg_value("--epochs") {
-        cfg.epochs = s.parse().unwrap_or(cfg.epochs);
-    }
-    if let Some(s) = arg_value("--minibatch") {
-        cfg.minibatch = s.parse().unwrap_or(cfg.minibatch);
-    }
-    if let Some(s) = arg_value("--ent-coef") {
-        cfg.ent_coef = s.parse().unwrap_or(cfg.ent_coef);
-    }
+    cfg.total_steps = option("--steps", cfg.total_steps);
+    cfg.seed = option("--seed", cfg.seed);
+    cfg.lr = option("--lr", cfg.lr);
+    cfg.gamma = option("--gamma", cfg.gamma);
+    cfg.rollout_steps = option("--rollout", cfg.rollout_steps);
+    cfg.epochs = option("--epochs", cfg.epochs);
+    cfg.minibatch = option("--minibatch", cfg.minibatch);
+    cfg.ent_coef = option("--ent-coef", cfg.ent_coef);
     if has_flag("--clip-vloss") {
         cfg.clip_vloss = true;
     }
@@ -176,30 +149,18 @@ fn main() {
         }
         "dqn" => {
             let mut dcfg = ferroflow::dqn::Config::default();
-            if let Some(s) = arg_value("--steps") {
-                dcfg.total_steps = s.parse().unwrap_or(dcfg.total_steps);
-            }
-            if let Some(s) = arg_value("--seed") {
-                dcfg.seed = s.parse().unwrap_or(dcfg.seed);
-            }
-            if let Some(s) = arg_value("--lr") {
-                dcfg.lr = s.parse().unwrap_or(dcfg.lr);
-            }
+            dcfg.total_steps = option("--steps", dcfg.total_steps);
+            dcfg.seed = option("--seed", dcfg.seed);
+            dcfg.lr = option("--lr", dcfg.lr);
             let ret = ferroflow::dqn::run_cartpole(&dcfg);
             println!("final avg episodic return: {:.1}", ret);
             return;
         }
         "td3" | "qf3" => {
             let mut tcfg = ferroflow::td3::Config::default();
-            if let Some(s) = arg_value("--steps") {
-                tcfg.total_steps = s.parse().unwrap_or(tcfg.total_steps);
-            }
-            if let Some(s) = arg_value("--seed") {
-                tcfg.seed = s.parse().unwrap_or(tcfg.seed);
-            }
-            if let Some(s) = arg_value("--lr") {
-                tcfg.lr = s.parse().unwrap_or(tcfg.lr);
-            }
+            tcfg.total_steps = option("--steps", tcfg.total_steps);
+            tcfg.seed = option("--seed", tcfg.seed);
+            tcfg.lr = option("--lr", tcfg.lr);
             let flow = (algo == "qf3").then(|| {
                 let mut q = ferroflow::qf3::Config {
                     td3: tcfg.clone(),
@@ -216,95 +177,58 @@ fn main() {
                 }
                 q
             });
-            let ret = if has_flag("--vec-train") {
-                let n_envs: usize = arg_value("--envs")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(8);
-                let envs: Vec<Box<dyn Env>> = (0..n_envs).map(|_| boxed_env(&env_name)).collect();
-                let mut venv = ferroflow::vec_env::VecEnv::new(envs);
-                if let Some(q) = flow {
-                    ferroflow::qf3::run_vec(&q, &mut venv, has_flag("--par"))
-                } else {
-                    ferroflow::td3::run_vec(&tcfg, &mut venv, has_flag("--par"))
-                }
-            } else {
-                let mut env = boxed_env(&env_name);
-                if let Some(q) = flow {
-                    let (score, flow) = ferroflow::qf3::train_flow(&q, &mut *env);
-                    if let Some(path) = arg_value("--save") {
-                        flow.save_flow(std::path::Path::new(&path), 1.)
-                            .expect("save QF3 flow");
+            train(
+                &env_name,
+                |env| {
+                    if let Some(q) = &flow {
+                        let (score, policy) = ferroflow::qf3::train_flow(q, env);
+                        if let Some(path) = arg_value("--save") {
+                            policy
+                                .save_flow(std::path::Path::new(&path), 1.)
+                                .expect("save QF3 flow");
+                        }
+                        score
+                    } else {
+                        ferroflow::td3::run(&tcfg, env)
                     }
-                    score
-                } else {
-                    ferroflow::td3::run(&tcfg, &mut *env)
-                }
-            };
-            println!("final avg episodic return: {:.1}", ret);
+                },
+                |env, par| match &flow {
+                    Some(q) => ferroflow::qf3::run_vec(q, env, par),
+                    None => ferroflow::td3::run_vec(&tcfg, env, par),
+                },
+            );
             return;
         }
         "sac" => {
             let mut scfg = ferroflow::sac::Config::default();
-            if let Some(s) = arg_value("--steps") {
-                scfg.total_steps = s.parse().unwrap_or(scfg.total_steps);
-            }
-            if let Some(s) = arg_value("--seed") {
-                scfg.seed = s.parse().unwrap_or(scfg.seed);
-            }
-            if let Some(s) = arg_value("--lr") {
-                scfg.policy_lr = s.parse().unwrap_or(scfg.policy_lr);
-            }
-            let ret = if has_flag("--vec-train") {
-                let n_envs: usize = arg_value("--envs")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(8);
-                let envs: Vec<Box<dyn Env>> = (0..n_envs).map(|_| boxed_env(&env_name)).collect();
-                let mut venv = ferroflow::vec_env::VecEnv::new(envs);
-                ferroflow::sac::run_vec(&scfg, &mut venv, has_flag("--par"))
-            } else {
-                let mut env = boxed_env(&env_name);
-                ferroflow::sac::run(&scfg, &mut *env)
-            };
-            println!("final avg episodic return: {:.1}", ret);
+            scfg.total_steps = option("--steps", scfg.total_steps);
+            scfg.seed = option("--seed", scfg.seed);
+            scfg.policy_lr = option("--lr", scfg.policy_lr);
+            train(
+                &env_name,
+                |env| ferroflow::sac::run(&scfg, env),
+                |env, par| ferroflow::sac::run_vec(&scfg, env, par),
+            );
             return;
         }
         "fpo" | "fpo_pp" | "fpo++" => {
             let mut fcfg = ferroflow::fpo::Config::for_env(algo != "fpo", env_name == "pendulum");
-            if let Some(s) = arg_value("--steps") {
-                fcfg.total_steps = s.parse().unwrap_or(fcfg.total_steps);
-            }
-            if let Some(s) = arg_value("--seed") {
-                fcfg.seed = s.parse().unwrap_or(fcfg.seed);
-            }
-            if let Some(s) = arg_value("--lr") {
-                fcfg.lr = s.parse().unwrap_or(fcfg.lr);
-            }
-            if let Some(s) = arg_value("--rollout") {
-                fcfg.rollout_steps = s.parse().unwrap_or(fcfg.rollout_steps);
-            }
-            let ret = if has_flag("--vec-train") {
-                let n_envs: usize = arg_value("--envs")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(8);
-                let envs: Vec<Box<dyn Env>> = (0..n_envs).map(|_| boxed_env(&env_name)).collect();
-                let mut venv = ferroflow::vec_env::VecEnv::new(envs);
-                ferroflow::fpo::run_vec(&fcfg, &mut venv, has_flag("--par"))
-            } else {
-                let mut env = boxed_env(&env_name);
-                ferroflow::fpo::run(&fcfg, &mut *env)
-            };
-            println!("final avg episodic return: {:.1}", ret);
+            fcfg.total_steps = option("--steps", fcfg.total_steps);
+            fcfg.seed = option("--seed", fcfg.seed);
+            fcfg.lr = option("--lr", fcfg.lr);
+            fcfg.rollout_steps = option("--rollout", fcfg.rollout_steps);
+            train(
+                &env_name,
+                |env| ferroflow::fpo::run(&fcfg, env),
+                |env, par| ferroflow::fpo::run_vec(&fcfg, env, par),
+            );
             return;
         }
         _ => {}
     }
     if has_flag("--bench-suite") {
-        let steps: usize = arg_value("--steps")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(16_384);
-        let seeds: usize = arg_value("--seeds")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3);
+        let steps: usize = option("--steps", 16_384);
+        let seeds: usize = option("--seeds", 3);
         println!("algo,env,seed,steps,return,elapsed_s,steps_per_s");
         for algo_name in ["ppo", "td3", "sac", "qf3", "fpo", "fpo++"] {
             for s in 1..=(seeds as u64) {
@@ -318,8 +242,7 @@ fn main() {
                             parallel_steps: env_name != "pendulum",
                             ..Default::default()
                         };
-                        let envs: Vec<Box<dyn Env>> =
-                            (0..8).map(|_| boxed_env(&env_name)).collect();
+                        let envs = environments(&env_name, 8);
                         let mut venv = ferroflow::vec_env::VecEnv::new(envs);
                         ppo::run_vec(&c, &mut venv)
                     }
@@ -362,8 +285,7 @@ fn main() {
                                 env_name == "pendulum",
                             )
                         };
-                        let envs: Vec<Box<dyn Env>> =
-                            (0..8).map(|_| boxed_env(&env_name)).collect();
+                        let envs = environments(&env_name, 8);
                         let mut venv = ferroflow::vec_env::VecEnv::new(envs);
                         ferroflow::fpo::run_vec(&c, &mut venv, env_name != "pendulum")
                     }
@@ -400,47 +322,25 @@ fn main() {
         }
         return;
     }
-    if let Some(s) = arg_value("--vec-bench-par") {
-        let batch_steps: usize = s.parse().unwrap_or(10_000);
-        let n_envs: usize = arg_value("--envs")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(8);
-        let mut envs: Vec<Box<dyn Env>> = Vec::new();
-        for _ in 0..n_envs {
-            envs.push(boxed_env(&env_name));
+    for (flag, label, bench) in [
+        (
+            "--vec-bench-par",
+            "vec-env-par",
+            ferroflow::vec_env::bench_batch_par as fn(_, _, _) -> _,
+        ),
+        ("--vec-bench", "vec-env", ferroflow::vec_env::bench_batch),
+    ] {
+        if let Some(s) = arg_value(flag) {
+            let steps = s.parse().unwrap_or(10_000);
+            let n = option("--envs", 8);
+            let (sps, ms) = bench(environments(&env_name, n), steps, cfg.seed);
+            println!("{label} {n} envs: {sps:.0} env-steps/s {ms:.4} ms/batch-step ({steps} batch steps)");
+            return;
         }
-        let (sps, ms) = ferroflow::vec_env::bench_batch_par(envs, batch_steps, cfg.seed);
-        println!(
-            "vec-env-par {} envs: {:.0} env-steps/s {:.4} ms/batch-step ({} batch steps)",
-            n_envs, sps, ms, batch_steps
-        );
-        return;
-    }
-    if let Some(s) = arg_value("--vec-bench") {
-        let batch_steps: usize = s.parse().unwrap_or(10_000);
-        let n_envs: usize = arg_value("--envs")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(8);
-        let mut envs: Vec<Box<dyn Env>> = Vec::new();
-        for _ in 0..n_envs {
-            envs.push(boxed_env(&env_name));
-        }
-        let (sps, ms) = ferroflow::vec_env::bench_batch(envs, batch_steps, cfg.seed);
-        println!(
-            "vec-env {} envs: {:.0} env-steps/s {:.4} ms/batch-step ({} batch steps)",
-            n_envs, sps, ms, batch_steps
-        );
-        return;
     }
     if has_flag("--vec-train") {
         cfg.parallel_steps = has_flag("--par");
-        let n_envs: usize = arg_value("--envs")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(8);
-        let mut envs: Vec<Box<dyn Env>> = Vec::new();
-        for _ in 0..n_envs {
-            envs.push(boxed_env(&env_name));
-        }
+        let envs = environments(&env_name, option("--envs", 8));
         let mut venv = ferroflow::vec_env::VecEnv::new(envs);
         let final_ret = if arg_value("--backend").as_deref() == Some("gpu") {
             #[cfg(feature = "gpu")]
