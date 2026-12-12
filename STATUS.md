@@ -26,7 +26,7 @@ Last updated: 2026-12-12
 
 ## Gate C (P6–P7): GPU Training Performance
 - **PE-16 (`EXP-006`) — Done:** `NetScratch` + `FlowTrainScratch` (0 hot-loop allocs + skip unused layer-0 input grad): `W3` **`+25.72%`** (`ci95=[+22.16%, +29.47%]`, `17.2k -> 21.3k chunks/s`, peak RSS `8416 -> 8052 KB`, exact `<1e-5` parity).
-- `PE-14`, `PE-15`, `PE-17`–`PE-19`: Pending RTX PRO 6000 Gate C kernel (`dzung271828/ferroflow-gate-c-rtx-pro-6000`, queued) / WGSL backward shaders.
+- `PE-14`, `PE-15`, `PE-17`–`PE-19`: Pending RTX PRO 6000 Gate C kernel (`dzung271828/ferroflow-gate-c-rtx-pro-6000`, v2 queued) / WGSL backward shaders.
 
 ## Gate D (P8–P9): Standalone & Adaptive Inference
 | ID | Task | Status | Notes |
@@ -61,6 +61,11 @@ Bprev 760a1f9b291d61d1594e78da35e5e3792bd0a413, prior QF3 learning-1797061307120
 Bprev 760a1f9b291d61d1594e78da35e5e3792bd0a413 plus in-progress VRPI work. W7 analytic smoke. Hypothesis removing legacy Python training leaves Rust intact. Require zero obsolete project references outside license attribution, passing workspace checks and finite CLI return. No performance comparison.
 
 Removed the inherited Python training stack and replaced the root guide. Only license attribution remains. On the Ryzen 7 PRO 7840U, the README PPO command finished at −21.8 (seed 1, 102,400 steps). Formatting, strict Clippy, all 49 tests, W0 (`w0-1797063324-s42`) and 10,000 standalone inference requests passed. No training behavior changed in this cleanup. Revert the cleanup alone to restore the previous docs and Python sources. The broader release handoff remains pending.
+
+### PE-14 Kaggle toolchain repair (EXP-018, GPU validation BLOCKED)
+Bprev 7149a24b9c10492ca7cd4bb04b756bf2f7699ab6. Gate C failed before compilation (rustc EACCES). Hypothesis local executable staging enables W2/W3/W4 CUDA smoke. Target 14 valid rows plus checkpoint parity. Validate offline bootstrap, Rust build and remote logs.
+
+Version 1 failed on rustc permissions. Staged Rust compiled a local smoke program, and the private LLVM cache helper completed. [Version 2](https://www.kaggle.com/code/dzung271828/ferroflow-gate-c-rtx-pro-6000/versions/2) submitted with internet disabled. Waiting for GPU allocation. See `artifacts/runs/gate-c-v2/manifest.json` for reproduction.
 
 ### PE-21 Research API (EXP-019, CPU smoke passed)
 Bprev 7149a24b9c10492ca7cd4bb04b756bf2f7699ab6. No prior run for this interface. Hypothesis reusable solver and network buffers improve CPU W4 flow chunks/s by >=15% over FlowPolicy::sample_chunk with identical weights, noise and steps. Compare paired runs, parity within 1e-5, workspace tests, reference learning and Python smoke. New gen-* crates and opt-in adapters. GPU validation BLOCKED without CUDA hardware.

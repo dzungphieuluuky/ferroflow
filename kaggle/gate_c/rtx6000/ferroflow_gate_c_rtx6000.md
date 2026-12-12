@@ -14,18 +14,18 @@ kernelspec:
 
 # FerroFlow Gate C GPU Benchmarks on RTX PRO 6000 (Offline)
 
-Benchmarks Gate C GPU-required workloads (`ROADMAP.md` §2.1 & §6) using the
+Benchmarks Gate C synthetic workload proxies using the
 offline vendored Rust + Burn 0.22.1 CUDA toolchain attached from
-`dzung271828/ferroflow-burn-toolchain-t4` (no internet):
+`springlaugh/phase-4b-toolchain-t4` (no internet):
 
-- **W2 (`PE-14`, `EXP-004`):** Device-resident PPO Actor+Critic update (fwd+bwd+Adam) at `bs = 64..8192`.
+- **W2 (`PE-14`, `EXP-004`):** PPO-shaped MLP update (fwd+bwd+Adam) at `bs = 64..8192`.
 - **W3 (`PE-16`, `EXP-006`):** Generative BC velocity net update (`obs=64, act=16, H=16 -> chunk=256, width=256`) at `B = 32, 128, 256`.
-- **W4 (`PE-02`/`PE-23`):** Flow ODE sampling (`K=8`, `H=16`, `width=256`) at `B = 1, 8, 64, 256` (reports chunks/s and NFE).
+- **W4 (`PE-02`/`PE-23`):** Fixed-input velocity evaluations (`K=8`, `H=16`, `width=256`) at `B = 1, 8, 64, 256` (reports chunks/s and NFE).
 - Proper CubeCL JIT warmup before `Instant::now()` and single `device.sync()` after `reps` (no per-step `.to_data()` sync).
-- Model + optimizer checkpoint round-trip verification.
+- Model and optimizer serialization with first-layer weight comparison.
 
 ```{code-cell}
-import glob, os, shutil, subprocess
+import os, shutil, subprocess
 import torch
 
 print("torch:", torch.__version__, "cuda:", torch.cuda.is_available())
@@ -36,31 +36,55 @@ print("/kaggle/input:", sorted(os.listdir("/kaggle/input")) if os.path.isdir("/k
 ```
 
 ```{code-cell}
-ds_candidates = glob.glob("/kaggle/input/**/dataset/manifest.txt", recursive=True)
-assert ds_candidates, "Could not find dataset/manifest.txt in /kaggle/input (wait for toolchain kernel to finish!)"
-DS_DIR = os.path.dirname(ds_candidates[0])
-print("Toolchain dataset:", DS_DIR)
-print(open(os.path.join(DS_DIR, "manifest.txt")).read())
+import tempfile
+from pathlib import Path
 
-tc_bins = glob.glob(os.path.join(DS_DIR, "rustup", "toolchains", "*", "bin"))
-assert tc_bins, "No rustup toolchain bin found"
-TC_BIN = tc_bins[0]
+# Avoid recursively scanning the vendored crate tree or the competition files.
+datasets = list(Path("/kaggle/input/notebooks/springlaugh").glob("phase-4b-toolchain-t4/dataset/manifest.txt"))
+assert len(datasets) == 1, "Expected the attached phase-4b-toolchain-t4 dataset"
+dataset = datasets[0].parent
+DS_DIR = str(dataset)
+print("Toolchain dataset:", dataset, flush=True)
+print(datasets[0].read_text())
+
+# Kaggle input files may lack executable bits. Keep rustc's relative sysroot
+# layout, including shared libraries and the bundled linker helpers.
+sources = list((dataset / "rustup/toolchains").glob("*/bin/rustc"))
+assert len(sources) == 1, "Expected one Rust toolchain"
+source = sources[0].parent.parent
+stage = Path(tempfile.mkdtemp(prefix="gate-c-", dir="/tmp"))
+toolchain = stage / "toolchain"
+for folder in ("bin", "lib"):
+    shutil.copytree(source / folder, toolchain / folder, copy_function=shutil.copyfile)
+for bindir in [toolchain / "bin", *(toolchain / "lib/rustlib").glob("*/bin")]:
+    for binary in bindir.rglob("*"):
+        if binary.is_file():
+            binary.chmod(0o755)
 
 env = dict(os.environ)
-env["CARGO_HOME"] = "/tmp/cargo-home"
+env["CARGO_HOME"] = str(stage / "cargo-home")
 env["CARGO_NET_OFFLINE"] = "true"
-env["CARGO_TARGET_DIR"] = "/tmp/burn-target"
-env["PATH"] = TC_BIN + os.pathsep + os.path.join(DS_DIR, "cargo-bin") + os.pathsep + env["PATH"]
-os.makedirs(env["CARGO_HOME"], exist_ok=True)
-for t in ("rustc", "cargo"):
-    r = subprocess.run([t, "--version"], env=env, capture_output=True, text=True)
-    print(t, "->", r.stdout.strip())
-    assert r.returncode == 0
+env["CARGO_TARGET_DIR"] = str(stage / "target")
+env["PATH"] = str(toolchain / "bin") + os.pathsep + env["PATH"]
+env["RUSTC"] = str(toolchain / "bin/rustc")
+for name in ("rustc", "cargo"):
+    binary = toolchain / "bin" / name
+    print(subprocess.check_output([binary, "--version"], env=env, text=True).strip(), flush=True)
 ```
 
 ```{code-cell}
-WORK = "/tmp/gate-c-bench"
-shutil.rmtree(WORK, ignore_errors=True)
+# Cargo vendor does not include the LLVM archive fetched by the CUDA build script.
+# The CPU helper prefetches it. The bundler still verifies the cached checksum.
+llvm_source = Path("/kaggle/input/notebooks/dzung271828/ferroflow-llvm-cache")
+env["HOME"] = str(stage)
+llvm_cache = stage / ".cache/tracel"
+llvm_cache.mkdir(parents=True)
+for suffix in ("checksums.json", "tar.xz"):
+    name = f"tracel-llvm-23.1.0-4-linux-x64.{suffix}"
+    shutil.copyfile(llvm_source / name, llvm_cache / name)
+env["TRACEL_LLVM_BUNDLER_SKIP_CHECKSUM_DOWNLOAD"] = "1"
+
+WORK = str(stage / "bench")
 os.makedirs(os.path.join(WORK, "src"), exist_ok=True)
 os.makedirs(os.path.join(WORK, ".cargo"), exist_ok=True)
 
@@ -113,11 +137,11 @@ fn bench_mlp_update(tag: &str, device: &Device, in_d: usize, hid: usize, out_d: 
         let x = Tensor::<2>::from_data(TensorData::new(data.clone(), [bs, in_d]), device);
 
         for _ in 0..warmup { let _ = valid.forward(x.clone()); }
-        let _ = device.sync();
+        device.sync().expect("CUDA sync");
         let t0 = Instant::now();
         let mut last_y = valid.forward(x.clone());
         for _ in 1..reps { last_y = valid.forward(x.clone()); }
-        let _ = device.sync();
+        device.sync().expect("CUDA sync");
         let fwd_s = t0.elapsed().as_secs_f64();
         let _ = last_y.sum().to_data();
 
@@ -129,7 +153,7 @@ fn bench_mlp_update(tag: &str, device: &Device, in_d: usize, hid: usize, out_d: 
             let g = GradientsParams::from_grads(loss.backward(), &model);
             model = opt.step(3e-4, model, g);
         }
-        let _ = tdev.sync();
+        tdev.sync().expect("training sync");
         let t1 = Instant::now();
         let mut last_l = Tensor::<1>::zeros([1], &tdev);
         for _ in 0..reps {
@@ -139,7 +163,7 @@ fn bench_mlp_update(tag: &str, device: &Device, in_d: usize, hid: usize, out_d: 
             let g = GradientsParams::from_grads(loss.backward(), &model);
             model = opt.step(3e-4, model, g);
         }
-        let _ = tdev.sync();
+        tdev.sync().expect("training sync");
         let upd_s = t1.elapsed().as_secs_f64();
         let _ = last_l.to_data();
 
@@ -170,11 +194,11 @@ fn bench_w4_sampling(device: &Device, batches: &[usize], k_steps: usize) {
             acc
         };
         for _ in 0..warmup { let _ = run_k(); }
-        let _ = device.sync();
+        device.sync().expect("CUDA sync");
         let t0 = Instant::now();
         let mut last = run_k();
         for _ in 1..reps { last = run_k(); }
-        let _ = device.sync();
+        device.sync().expect("CUDA sync");
         let secs = t0.elapsed().as_secs_f64();
         let _ = last.sum().to_data();
         let chunks_s = (bs * reps) as f64 / secs;
@@ -190,7 +214,7 @@ fn main() {
     bench_mlp_update("W2_PPO", &device, 17, 64, 6, &[64, 256, 512, 1024, 2048, 4096, 8192]);
     // W3: Generative BC velocity update (obs=64, chunk=256, time=8 -> 328, width=256)
     bench_mlp_update("W3_GEN_BC", &device, 328, 256, 256, &[32, 128, 256]);
-    // W4: Flow ODE sampling (K=8)
+    // W4: Fixed-input velocity evaluations (K=8)
     bench_w4_sampling(&device, &[1, 8, 64, 256], 8);
 
     // Checkpoint roundtrip
@@ -211,9 +235,9 @@ with open(os.path.join(WORK, "src", "main.rs"), "w") as f:
 ```
 
 ```{code-cell}
-r = subprocess.run(["cargo", "build", "--release", "--offline"], cwd=WORK, env=env, capture_output=True, text=True)
+r = subprocess.run([str(toolchain / "bin/cargo"), "build", "--release", "--offline"], cwd=WORK, env=env, capture_output=True, text=True)
 print(r.stdout[-2000:])
-print(r.stderr[-3000:])
+print(r.stderr[-12000:])
 print("build exit:", r.returncode)
 assert r.returncode == 0, "offline build failed"
 ```
@@ -239,6 +263,7 @@ for line in r.stdout.splitlines():
             "fwd_or_chunks_s": float(p[3]), "fwd_ms": float(p[4]),
             "upd_rows_s": float(p[5]), "upd_ms": float(p[6]),
         })
+assert len(rows) == 14, f"Expected 14 benchmark rows, got {len(rows)}"
 with open("gate_c_rtx6000_results.csv", "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=["workload", "batch", "fwd_or_chunks_s", "fwd_ms", "upd_rows_s", "upd_ms"])
     w.writeheader()
