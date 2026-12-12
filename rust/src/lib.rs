@@ -16,6 +16,7 @@ pub mod gpu_backend;
 pub mod hopper;
 pub mod mlp;
 pub mod ppo;
+pub mod qf3;
 pub mod replay;
 pub mod sac;
 pub mod storage;

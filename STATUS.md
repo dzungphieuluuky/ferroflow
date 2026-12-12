@@ -18,7 +18,7 @@ Last updated: 2026-12-12
 ## Gate B: Reference Policies & Generative RL (P4–P5)
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| PE-09 | Gaussian actor/critic PPO FP32 reference (`W2`/`W7` B0) | **Done** | `rust/src/ppo.rs` + `backend.rs`, ratio=1 math gate, truncation bootstrap, solves Pendulum `-22.4` |
+| PE-09 | Gaussian actor/critic PPO FP32 reference (`W2`/`W7` B0) | **Done** | `rust/src/ppo.rs` + `backend.rs`, ratio=1 math gate, truncation bootstrap, old Pendulum score withdrawn (EXP-013) |
 | PE-10 | BC dataset and action-chunk data pipeline | **Done** | `rust/src/gen_policy.rs` (`ChunkDataset`: train/val split, obs norm, deterministic FNV-1a hash) |
 | PE-11 | Diffusion BC policy and reference sampler | **Done** | `DiffusionPolicy` (linear beta schedule, $\varepsilon$-prediction BC, reverse DDPM sampler, overfit gate test) |
 | PE-12 | Flow-matching policy and reference ODE sampler | **Done** | `FlowPolicy` (CFM BC + Euler ODE sampler, >=90% overfit + ODE convergence gate) + `fpo.rs` |
@@ -41,3 +41,13 @@ Last updated: 2026-12-12
 - **PE-25:** Soak harness (`cargo xtask soak`) implemented (3s smoke `PASS`, 81.5k decisions, 0 NaNs); 60-minute soak pending.
 - **PE-26 — Done:** Fair Rust vs PyTorch CPU report in [docs/benchmark-report-pe26.md](docs/benchmark-report-pe26.md) + [scripts/bench_pe26_compare.py](scripts/bench_pe26_compare.py) (`W4` `2.01×`/`13.6×`, `W6` `4.3×` p50 / `5.4×` p99, `W3` MKL gap documented).
 - **PE-27:** Not started (final clean-checkout handoff after RTX PRO 6000 Gate C results land).
+
+### PE-09 CPU learning audit (EXP-013, complete)
+Bprev d15a8a37010b8f9f3ecd17361570f3e4ef61bc77, run cpu-health-d15a8a3. W7-style analytic smoke only. Expect finite training and positive median late minus early return across seeds 1–3 per CLI algorithm. Measure wall steps/s. Test release CLI and workspace checks, no trainer changes.
+
+**Learning evidence rejected.** Shared RNG cycles every eight draws. DQN collapses to one action. [CPU results and isolated RNG comparison](docs/cpu-training-health.md). Production code unchanged.
+
+### PE-09 CPU remediation (EXP-014, complete)
+Bprev d15a8a37010b8f9f3ecd17361570f3e4ef61bc77, cpu-health-d15a8a3. W7-style analytic screen. Hypothesis corrected RNG and reference updates improve training. Require finite logs and positive median final minus first return across seeds 1–5 per trainer, including QF3. Test Rust environment, replay, policy math, CLI, release learning and CPU profiles. Existing seeded quality claims invalidated.
+
+**Analytic smoke passed.** All seven trainers improved by median change across five seeds. [Results, QF3 implementation and profiles](docs/cpu-rl.md). Registered W7 and the release learning gate remain untested.

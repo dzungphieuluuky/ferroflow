@@ -160,6 +160,7 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
     let mut a_adam_t = 1.0f32;
     let start = Instant::now();
 
+    let mut profile = crate::telemetry::UpdateProfile::new();
     for step in 0..cfg.total_steps {
         let action = if step < cfg.learning_starts {
             (0..ad)
@@ -185,6 +186,7 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
         };
 
         if step >= cfg.learning_starts {
+            let tick = profile.now();
             let batch = rb.sample(cfg.batch_size, &mut rng);
             let b = cfg.batch_size;
 
@@ -213,9 +215,11 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
             let _ = qf2.backward(&c2, b, &gq2, false);
             qf2.adam_step(cfg.q_lr, q_adam_t);
             q_adam_t += 1.0;
+            profile.critic(tick);
 
             // Delayed policy + alpha update
             if step % cfg.policy_frequency == 0 {
+                let tick = profile.now();
                 let pi = sample_actor(&actor, &batch.obs, b, &bound, &mut rng);
                 let pi_sa = concat_obs_act(&batch.obs, &pi.action, b, od, ad);
                 let (q1_pi, q1_c) = qf1.forward(&pi_sa, b);
@@ -279,6 +283,7 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
                     alpha = log_alpha.exp();
                 }
                 a_adam_t += 1.0;
+                profile.actor(tick);
             }
 
             if step % cfg.target_network_frequency == 0 {
@@ -303,6 +308,7 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
             );
         }
     }
+    profile.report();
     if recent.is_empty() {
         0.0
     } else {
@@ -359,19 +365,8 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
         } else {
             venv.step_batch_ex(&actions, &mut rng)
         };
-        let mut is_trunc = vec![false; n_envs];
-        for (e, _) in &truncs {
-            is_trunc[*e] = true;
-        }
+        rb.push_vector(&obs, &actions, &rews, &next, &dones, &truncs);
         for e in 0..n_envs {
-            let term = dones[e] == 1.0 && !is_trunc[e];
-            rb.push(
-                &obs[e * od..(e + 1) * od],
-                &actions[e * ad..(e + 1) * ad],
-                rews[e],
-                &next[e * od..(e + 1) * od],
-                term,
-            );
             ep_ret[e] += rews[e];
             if dones[e] == 1.0 {
                 recent.push(ep_ret[e]);
@@ -485,6 +480,20 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
 mod tests {
     use super::*;
     use crate::env::Pendulum;
+
+    #[test]
+    fn one_lane_matches_scalar_across_timeouts() {
+        let cfg = Config {
+            hidden: 8,
+            batch_size: 8,
+            learning_starts: 16,
+            total_steps: 256,
+            ..Default::default()
+        };
+        let ret = run(&cfg, &mut Pendulum::new(32));
+        let mut env = crate::vec_env::VecEnv::new(vec![Box::new(Pendulum::new(32))]);
+        assert_eq!(ret, run_vec(&cfg, &mut env, false));
+    }
 
     #[test]
     fn sac_pendulum_smoke() {

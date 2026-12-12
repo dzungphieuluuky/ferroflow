@@ -73,3 +73,42 @@ mod tests {
         assert_eq!(on.spans[0].0, "work");
     }
 }
+
+/// Bounded, opt-in timings for single-environment off-policy training.
+#[derive(Default)]
+pub(crate) struct UpdateProfile {
+    start: Option<Instant>,
+    critic: std::time::Duration,
+    actor: std::time::Duration,
+    updates: usize,
+    policies: usize,
+}
+
+impl UpdateProfile {
+    pub fn new() -> Self {
+        Self {
+            start: std::env::var_os("FERROFLOW_PROFILE").map(|_| Instant::now()),
+            ..Self::default()
+        }
+    }
+    pub fn now(&self) -> Option<Instant> {
+        self.start.map(|_| Instant::now())
+    }
+    pub fn critic(&mut self, time: Option<Instant>) {
+        if let Some(t) = time {
+            self.critic += t.elapsed();
+            self.updates += 1;
+        }
+    }
+    pub fn actor(&mut self, time: Option<Instant>) {
+        if let Some(t) = time {
+            self.actor += t.elapsed();
+            self.policies += 1;
+        }
+    }
+    pub fn report(&self) {
+        if let Some(t) = self.start {
+            eprintln!("profile total_s={:.6} replay_critic_s={:.6} actor_s={:.6} critic_updates={} actor_updates={}", t.elapsed().as_secs_f64(),self.critic.as_secs_f64(),self.actor.as_secs_f64(),self.updates,self.policies);
+        }
+    }
+}

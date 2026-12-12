@@ -21,8 +21,19 @@ Sub-crates (namespace reservations): `ferroflow-core`, `ferroflow-envs`, `ferrof
 - `src/dqn.rs` - DQN (discrete control, CartPole).
 - `src/td3.rs` - TD3 (twin Q critics, target policy smoothing, delayed actor updates).
 - `src/sac.rs` - SAC (squashed Gaussian actor with analytic tanh-Jacobian backprop, twin soft Q critics, autotuned alpha).
+- `src/qf3.rs` - QF3 with a flow actor, filtered Q-gradients and TD3 replay and critics.
 - `src/fpo.rs` - FPO & FPO++ (SiLU `VelocityNet`, Euler sampler, Beta flow-time sampling, CFM Huber/MSE loss, PPO/SPO/ASPO surrogates, `run` & `run_vec`).
-- `src/main.rs` - CLI (`--algo ppo|dqn|td3|sac|fpo|fpo++`, `--env pendulum|hopper|halfcheetah`, `--backend cpu|gpu`, `--vec-train`, `--par`, `--bench`, `--vec-bench`, `--vec-bench-par`, `--gpu-bench`, `--bench-suite`, `--save`, `--load`).
+- `src/main.rs` - CLI (`--algo ppo|dqn|td3|sac|qf3|fpo|fpo++`, `--env pendulum|hopper|halfcheetah`, `--backend cpu|gpu`, `--vec-train`, `--par`, `--bench`, `--vec-bench`, `--vec-bench-par`, `--gpu-bench`, `--bench-suite`, `--save`, `--load`).
+
+## CPU learning screen
+
+From the workspace root, run the following commands. The screen uses the Rust trainers and a standard-library Python harness for logging and checking results.
+
+```bash
+cargo build --release --locked -p ferroflow
+target/release/ferroflow --algo qf3 --env pendulum --steps 20480 --seed 1
+python3 scripts/cpu_learning.py --jobs 5
+```
 
 ## Build and Run
 
@@ -56,7 +67,7 @@ export LD_LIBRARY_PATH="$PWD/.mujoco-dl/mujoco-3.17.0/lib"
   - Pendulum: `577,822 env-steps/s` (**14.2×** over spawn-per-step `40.6k`).
   - Hopper: `56,770 env-steps/s` (**2.6×** over spawn-per-step, **3.0×** over sequential `18.8k`).
   - HalfCheetah: `134,627 env-steps/s` (`0.0594 ms/batch-step`).
-- **Pendulum PPO convergence:** Seed 1 solves to **`-22.4`** (`-23.5` final) in `28.5s` (`--vec-train --envs 8 --rollout 128 --steps 512000 --lr 0.0005`), vs `-113.9` at 200k / `-85.6` at 1M steps previously.
+- Previous learning scores are invalid because the old RNG cycled after eight draws. See the [CPU learning report](../docs/cpu-rl.md) for current results and reproduction.
 - **Multi-algorithm `--bench-suite` (Pendulum, 8192 steps, 1 seed):**
   - `ppo`: `42,391 steps/s` | `fpo++`: `8,171 steps/s` | `fpo`: `6,147 steps/s` | `td3`: `1,869 steps/s` | `sac`: `1,282 steps/s`.
 

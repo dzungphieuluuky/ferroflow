@@ -24,7 +24,7 @@ impl Rng {
     pub fn next_u64(&mut self) -> u64 {
         let mut x = self.state;
         x ^= x >> 12;
-        x ^= x >> 25;
+        x ^= x << 25;
         x ^= x >> 27;
         self.state = x;
         x.wrapping_mul(0x2545F4914F6CDD1D)
@@ -241,6 +241,17 @@ mod tests {
         assert!(e.omega > 0.0);
         let (_, _, done) = e.step(0.0);
         assert!(done);
+    }
+
+    #[test]
+    fn rng_does_not_repeat_within_a_replay_batch() {
+        for seed in [1, 2, 3] {
+            let mut rng = Rng::new(seed);
+            let mut seen = std::collections::HashSet::new();
+            for draw in 0..128 {
+                assert!(seen.insert(rng.next_u64()), "seed {seed}, draw {draw}");
+            }
+        }
     }
 
     #[test]

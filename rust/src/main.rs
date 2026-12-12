@@ -137,7 +137,7 @@ fn main() {
             println!("final avg episodic return: {:.1}", ret);
             return;
         }
-        "td3" => {
+        "td3" | "qf3" => {
             let mut tcfg = ferroflow::td3::Config::default();
             if let Some(s) = arg_value("--steps") {
                 tcfg.total_steps = s.parse().unwrap_or(tcfg.total_steps);
@@ -148,16 +148,40 @@ fn main() {
             if let Some(s) = arg_value("--lr") {
                 tcfg.lr = s.parse().unwrap_or(tcfg.lr);
             }
+            let flow = (algo == "qf3").then(|| {
+                let mut q = ferroflow::qf3::Config {
+                    td3: tcfg.clone(),
+                    ..Default::default()
+                };
+                if let Some(v) = arg_value("--qf3-alpha") {
+                    q.alpha = v.parse().expect("invalid --qf3-alpha");
+                }
+                if let Some(v) = arg_value("--cfm-weight") {
+                    q.cfm_weight = v.parse().expect("invalid --cfm-weight");
+                }
+                if let Some(v) = arg_value("--integration-steps") {
+                    q.integration_steps = v.parse().expect("invalid --integration-steps");
+                }
+                q
+            });
             let ret = if has_flag("--vec-train") {
                 let n_envs: usize = arg_value("--envs")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(8);
                 let envs: Vec<Box<dyn Env>> = (0..n_envs).map(|_| boxed_env(&env_name)).collect();
                 let mut venv = ferroflow::vec_env::VecEnv::new(envs);
-                ferroflow::td3::run_vec(&tcfg, &mut venv, has_flag("--par"))
+                if let Some(q) = flow {
+                    ferroflow::qf3::run_vec(&q, &mut venv, has_flag("--par"))
+                } else {
+                    ferroflow::td3::run_vec(&tcfg, &mut venv, has_flag("--par"))
+                }
             } else {
                 let mut env = boxed_env(&env_name);
-                ferroflow::td3::run(&tcfg, &mut *env)
+                if let Some(q) = flow {
+                    ferroflow::qf3::run(&q, &mut *env)
+                } else {
+                    ferroflow::td3::run(&tcfg, &mut *env)
+                }
             };
             println!("final avg episodic return: {:.1}", ret);
             return;
@@ -188,10 +212,7 @@ fn main() {
             return;
         }
         "fpo" | "fpo_pp" | "fpo++" => {
-            let mut fcfg = ferroflow::fpo::Config {
-                fpo_pp: algo != "fpo",
-                ..Default::default()
-            };
+            let mut fcfg = ferroflow::fpo::Config::for_env(algo != "fpo", env_name == "pendulum");
             if let Some(s) = arg_value("--steps") {
                 fcfg.total_steps = s.parse().unwrap_or(fcfg.total_steps);
             }
@@ -228,7 +249,7 @@ fn main() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(3);
         println!("algo,env,seed,steps,return,elapsed_s,steps_per_s");
-        for algo_name in ["ppo", "td3", "sac", "fpo", "fpo++"] {
+        for algo_name in ["ppo", "td3", "sac", "qf3", "fpo", "fpo++"] {
             for s in 1..=(seeds as u64) {
                 let t0 = std::time::Instant::now();
                 let ret = match algo_name {
@@ -254,6 +275,17 @@ fn main() {
                         let mut env = boxed_env(&env_name);
                         ferroflow::td3::run(&c, &mut *env)
                     }
+                    "qf3" => {
+                        let c = ferroflow::qf3::Config {
+                            td3: ferroflow::td3::Config {
+                                seed: s,
+                                total_steps: steps,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                        ferroflow::qf3::run(&c, &mut *boxed_env(&env_name))
+                    }
                     "sac" => {
                         let c = ferroflow::sac::Config {
                             seed: s,
@@ -268,8 +300,10 @@ fn main() {
                             seed: s,
                             total_steps: steps,
                             rollout_steps: 128,
-                            fpo_pp: algo_name == "fpo++",
-                            ..Default::default()
+                            ..ferroflow::fpo::Config::for_env(
+                                algo_name == "fpo++",
+                                env_name == "pendulum",
+                            )
                         };
                         let envs: Vec<Box<dyn Env>> =
                             (0..8).map(|_| boxed_env(&env_name)).collect();

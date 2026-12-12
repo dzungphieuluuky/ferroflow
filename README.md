@@ -4,6 +4,18 @@ Private fork of LeanRL by dzungphieuluuky. LeanRL is MIT licensed. See LICENSE.
 Goal: high-performance Rust training and inference for RL agents. Crate name: ferroflow on crates.io.
 Phase 0 benchmarks in `kaggle/`. Phase 1 PPO prototype in `rust/`.
 
+Rust training algorithms
+
+- `rust/src/ppo.rs` - Gaussian PPO for continuous control, single and vector envs.
+- `rust/src/dqn.rs` - DQN for discrete control (CartPole).
+- `rust/src/sac.rs` - SAC for continuous control.
+- `rust/src/td3.rs` - TD3 for continuous control.
+- `rust/src/fpo.rs` - FPO and FPO++ for continuous control (`--algo fpo` / `--algo fpo++`).
+- `rust/src/qf3.rs` - QF3 flow actor with filtered critic gradients (`--algo qf3`).
+- `rust/src/gen_policy.rs` - Diffusion/flow behavior cloning and DPPO reference.
+
+[CPU learning checks and reference implementations](docs/cpu-rl.md) cover seven trainers. Earlier Rust learning scores using the eight-draw RNG are invalid. Rebuild seeded baselines with the corrected generator.
+
 New in this repo:
 
 - `leanrl/fpo_continuous_action.py` - FPO and FPO++ for continuous control. One file.

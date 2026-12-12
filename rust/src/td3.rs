@@ -3,7 +3,7 @@
 
 use crate::env::{Env, Rng};
 use crate::mlp::{Activation, Net};
-use crate::replay::ReplayBuffer;
+use crate::replay::{ReplayBatch, ReplayBuffer};
 use std::time::Instant;
 
 #[derive(Clone)]
@@ -53,17 +53,94 @@ fn concat_obs_act(obs: &[f32], act: &[f32], batch: usize, od: usize, ad: usize) 
     out
 }
 
+pub(crate) trait Policy: Clone {
+    const NAME: &'static str;
+    fn sample(&self, obs: &[f32], b: usize, rng: &mut Rng) -> Vec<f32>;
+    fn update(
+        &mut self,
+        batch: &ReplayBatch,
+        bound: &[f32],
+        critic: &mut Net,
+        rng: &mut Rng,
+        lr: f32,
+        t: f32,
+    );
+    fn polyak_from(&mut self, src: &Self, tau: f32);
+}
+
+/// Gradient of negative mean Q with respect to actions in physical units.
+pub(crate) fn action_gradient(critic: &mut Net, batch: &ReplayBatch, act: &[f32]) -> Vec<f32> {
+    let b = batch.rew.len();
+    let od = batch.obs.len() / b;
+    let ad = act.len() / b;
+    let sa = concat_obs_act(&batch.obs, act, b, od, ad);
+    let (_, cache) = critic.forward(&sa, b);
+    critic.zero_grad();
+    let grad = critic.backward(&cache, b, &vec![-1.0 / b as f32; b], false);
+    critic.zero_grad();
+    grad.chunks_exact(od + ad)
+        .flat_map(|row| row[od..].iter().copied())
+        .collect()
+}
+
+impl Policy for Net {
+    const NAME: &'static str = "td3";
+    fn sample(&self, obs: &[f32], b: usize, _: &mut Rng) -> Vec<f32> {
+        self.forward_eval(obs, b)
+            .into_iter()
+            .map(f32::tanh)
+            .collect()
+    }
+    fn update(
+        &mut self,
+        batch: &ReplayBatch,
+        bound: &[f32],
+        critic: &mut Net,
+        _: &mut Rng,
+        lr: f32,
+        t: f32,
+    ) {
+        let b = batch.rew.len();
+        let (mut raw, cache) = self.forward(&batch.obs, b);
+        for x in &mut raw {
+            *x = x.tanh();
+        }
+        let act: Vec<_> = raw
+            .iter()
+            .zip(bound.iter().cycle())
+            .map(|(x, s)| x * s)
+            .collect();
+        let mut grad = action_gradient(critic, batch, &act);
+        for ((g, x), s) in grad.iter_mut().zip(raw).zip(bound.iter().cycle()) {
+            *g *= *s * (1. - x * x);
+        }
+        self.zero_grad();
+        self.backward(&cache, b, &grad, false);
+        self.adam_step(lr, t);
+    }
+    fn polyak_from(&mut self, src: &Self, tau: f32) {
+        Net::polyak_from(self, src, tau);
+    }
+}
+
+fn deterministic(rng: &mut Rng, od: usize, ad: usize, cfg: &Config) -> Net {
+    Net::new_with_act(rng, &[od, cfg.hidden, cfg.hidden, ad], Activation::ReLU)
+}
+
 pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
+    train(cfg, env, |rng, od, ad| deterministic(rng, od, ad, cfg))
+}
+pub(crate) fn train<P: Policy>(
+    cfg: &Config,
+    env: &mut dyn Env,
+    make: impl FnOnce(&mut Rng, usize, usize) -> P,
+) -> f32 {
     let od = env.obs_dim();
     let ad = env.act_dim();
     let bound = env.act_bound();
     let mut rng = Rng::new(cfg.seed);
 
-    let mut actor = Net::new_with_act(
-        &mut rng,
-        &[od, cfg.hidden, cfg.hidden, ad],
-        Activation::ReLU,
-    );
+    let mut actor = make(&mut rng, od, ad);
     let mut qf1 = Net::new_with_act(
         &mut rng,
         &[od + ad, cfg.hidden, cfg.hidden, 1],
@@ -86,6 +163,7 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
     let mut a_adam_t = 1.0f32;
     let start = Instant::now();
 
+    let mut profile = crate::telemetry::UpdateProfile::new();
     for step in 0..cfg.total_steps {
         let mut action = vec![0.0f32; ad];
         if step < cfg.learning_starts {
@@ -93,9 +171,9 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
                 action[d] = rng.uniform(-bound[d], bound[d]);
             }
         } else {
-            let raw = actor.forward_eval(&obs, 1);
+            let raw = actor.sample(&obs, 1, &mut rng);
             for d in 0..ad {
-                let mu = raw[d].tanh() * bound[d];
+                let mu = raw[d] * bound[d];
                 let noise = rng.normal() * cfg.exploration_noise * bound[d];
                 action[d] = (mu + noise).clamp(-bound[d], bound[d]);
             }
@@ -117,18 +195,19 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
         };
 
         if step >= cfg.learning_starts {
+            let tick = profile.now();
             let batch = rb.sample(cfg.batch_size, &mut rng);
             let b = cfg.batch_size;
 
             // Target policy smoothing
-            let next_raw = target_actor.forward_eval(&batch.next_obs, b);
+            let next_raw = target_actor.sample(&batch.next_obs, b, &mut rng);
             let mut next_act = vec![0.0f32; b * ad];
             for k in 0..b {
                 for (d, &bd) in bound.iter().enumerate() {
                     let idx = k * ad + d;
                     let noise = (rng.normal() * cfg.policy_noise * bd)
                         .clamp(-cfg.noise_clip * bd, cfg.noise_clip * bd);
-                    next_act[idx] = (next_raw[idx].tanh() * bd + noise).clamp(-bd, bd);
+                    next_act[idx] = (next_raw[idx] * bd + noise).clamp(-bd, bd);
                 }
             }
             let next_sa = concat_obs_act(&batch.next_obs, &next_act, b, od, ad);
@@ -153,39 +232,13 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
             let _ = qf2.backward(&c2, b, &gq2, false);
             qf2.adam_step(cfg.lr, q_adam_t);
             q_adam_t += 1.0;
+            profile.critic(tick);
 
             if step % cfg.policy_frequency == 0 {
-                let (raw, acache) = actor.forward(&batch.obs, b);
-                let mut pi_act = vec![0.0f32; b * ad];
-                let mut t_val = vec![0.0f32; b * ad];
-                for k in 0..b {
-                    for (d, &bd) in bound.iter().enumerate() {
-                        let idx = k * ad + d;
-                        let t = raw[idx].tanh();
-                        t_val[idx] = t;
-                        pi_act[idx] = t * bd;
-                    }
-                }
-                let pi_sa = concat_obs_act(&batch.obs, &pi_act, b, od, ad);
-                let (_q1_pi, q1_cache) = qf1.forward(&pi_sa, b);
-                let neg_inv_b = vec![-1.0f32 / b as f32; b];
-                qf1.zero_grad();
-                let grad_sa = qf1.backward(&q1_cache, b, &neg_inv_b, false);
-                qf1.zero_grad();
-
-                let mut grad_raw = vec![0.0f32; b * ad];
-                for k in 0..b {
-                    for d in 0..ad {
-                        let idx = k * ad + d;
-                        let da = grad_sa[k * (od + ad) + od + d];
-                        let t = t_val[idx];
-                        grad_raw[idx] = da * bound[d] * (1.0 - t * t);
-                    }
-                }
-                actor.zero_grad();
-                let _ = actor.backward(&acache, b, &grad_raw, false);
-                actor.adam_step(cfg.lr, a_adam_t);
+                let tick = profile.now();
+                actor.update(&batch, &bound, &mut qf1, &mut rng, cfg.lr, a_adam_t);
                 a_adam_t += 1.0;
+                profile.actor(tick);
 
                 target_actor.polyak_from(&actor, cfg.tau);
                 target_qf1.polyak_from(&qf1, cfg.tau);
@@ -200,7 +253,8 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
                 recent.iter().sum::<f32>() / recent.len() as f32
             };
             println!(
-                "td3 step {}/{} ep_return {:.1} elapsed {:.1}s",
+                "{} step {}/{} ep_return {:.1} elapsed {:.1}s",
+                P::NAME,
                 step + 1,
                 cfg.total_steps,
                 avg,
@@ -208,6 +262,7 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
             );
         }
     }
+    profile.report();
     if recent.is_empty() {
         0.0
     } else {
@@ -217,6 +272,16 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
 
 /// Vectorized TD3 over `VecEnv` (supports persistent thread pool with `parallel_steps`).
 pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: bool) -> f32 {
+    train_vec(cfg, venv, parallel_steps, |rng, od, ad| {
+        deterministic(rng, od, ad, cfg)
+    })
+}
+pub(crate) fn train_vec<P: Policy>(
+    cfg: &Config,
+    venv: &mut crate::vec_env::VecEnv,
+    parallel_steps: bool,
+    make: impl FnOnce(&mut Rng, usize, usize) -> P,
+) -> f32 {
     let (od, ad, bound, n_envs) = (
         venv.obs_dim(),
         venv.act_dim(),
@@ -224,11 +289,7 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
         venv.num_envs(),
     );
     let mut rng = Rng::new(cfg.seed);
-    let mut actor = Net::new_with_act(
-        &mut rng,
-        &[od, cfg.hidden, cfg.hidden, ad],
-        Activation::ReLU,
-    );
+    let mut actor = make(&mut rng, od, ad);
     let mut qf1 = Net::new_with_act(
         &mut rng,
         &[od + ad, cfg.hidden, cfg.hidden, 1],
@@ -258,13 +319,12 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
                 }
             }
         } else {
-            let raw = actor.forward_eval(&obs, n_envs);
+            let raw = actor.sample(&obs, n_envs, &mut rng);
             for e in 0..n_envs {
                 for (d, &bd) in bound.iter().enumerate() {
                     let idx = e * ad + d;
-                    actions[idx] = (raw[idx].tanh() * bd
-                        + rng.normal() * cfg.exploration_noise * bd)
-                        .clamp(-bd, bd);
+                    actions[idx] =
+                        (raw[idx] * bd + rng.normal() * cfg.exploration_noise * bd).clamp(-bd, bd);
                 }
             }
         }
@@ -273,19 +333,8 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
         } else {
             venv.step_batch_ex(&actions, &mut rng)
         };
-        let mut is_trunc = vec![false; n_envs];
-        for (e, _) in &truncs {
-            is_trunc[*e] = true;
-        }
+        rb.push_vector(&obs, &actions, &rews, &next, &dones, &truncs);
         for e in 0..n_envs {
-            let term = dones[e] == 1.0 && !is_trunc[e];
-            rb.push(
-                &obs[e * od..(e + 1) * od],
-                &actions[e * ad..(e + 1) * ad],
-                rews[e],
-                &next[e * od..(e + 1) * od],
-                term,
-            );
             ep_ret[e] += rews[e];
             if dones[e] == 1.0 {
                 recent.push(ep_ret[e]);
@@ -300,14 +349,14 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
         if global >= cfg.learning_starts && rb.len() >= cfg.batch_size {
             let batch = rb.sample(cfg.batch_size, &mut rng);
             let b = cfg.batch_size;
-            let next_raw = target_actor.forward_eval(&batch.next_obs, b);
+            let next_raw = target_actor.sample(&batch.next_obs, b, &mut rng);
             let mut next_act = vec![0.0f32; b * ad];
             for k in 0..b {
                 for (d, &bd) in bound.iter().enumerate() {
                     let idx = k * ad + d;
                     let noise = (rng.normal() * cfg.policy_noise * bd)
                         .clamp(-cfg.noise_clip * bd, cfg.noise_clip * bd);
-                    next_act[idx] = (next_raw[idx].tanh() * bd + noise).clamp(-bd, bd);
+                    next_act[idx] = (next_raw[idx] * bd + noise).clamp(-bd, bd);
                 }
             }
             let next_sa = concat_obs_act(&batch.next_obs, &next_act, b, od, ad);
@@ -333,33 +382,7 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
             q_adam_t += 1.0;
 
             if step % cfg.policy_frequency == 0 {
-                let (raw, acache) = actor.forward(&batch.obs, b);
-                let mut pi_act = vec![0.0f32; b * ad];
-                let mut t_val = vec![0.0f32; b * ad];
-                for k in 0..b {
-                    for (d, &bd) in bound.iter().enumerate() {
-                        let idx = k * ad + d;
-                        let t = raw[idx].tanh();
-                        t_val[idx] = t;
-                        pi_act[idx] = t * bd;
-                    }
-                }
-                let pi_sa = concat_obs_act(&batch.obs, &pi_act, b, od, ad);
-                let (_, q1_c) = qf1.forward(&pi_sa, b);
-                qf1.zero_grad();
-                let grad_sa = qf1.backward(&q1_c, b, &vec![-1.0f32 / b as f32; b], false);
-                qf1.zero_grad();
-                let mut grad_raw = vec![0.0f32; b * ad];
-                for k in 0..b {
-                    for (d, &bd) in bound.iter().enumerate() {
-                        let idx = k * ad + d;
-                        grad_raw[idx] =
-                            grad_sa[k * (od + ad) + od + d] * bd * (1.0 - t_val[idx] * t_val[idx]);
-                    }
-                }
-                actor.zero_grad();
-                let _ = actor.backward(&acache, b, &grad_raw, false);
-                actor.adam_step(cfg.lr, a_adam_t);
+                actor.update(&batch, &bound, &mut qf1, &mut rng, cfg.lr, a_adam_t);
                 a_adam_t += 1.0;
                 target_actor.polyak_from(&actor, cfg.tau);
                 target_qf1.polyak_from(&qf1, cfg.tau);
@@ -378,6 +401,20 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
 mod tests {
     use super::*;
     use crate::env::Pendulum;
+
+    #[test]
+    fn one_lane_matches_scalar_across_timeouts() {
+        let cfg = Config {
+            hidden: 8,
+            batch_size: 8,
+            learning_starts: 16,
+            total_steps: 256,
+            ..Default::default()
+        };
+        let ret = run(&cfg, &mut Pendulum::new(32));
+        let mut env = crate::vec_env::VecEnv::new(vec![Box::new(Pendulum::new(32))]);
+        assert_eq!(ret, run_vec(&cfg, &mut env, false));
+    }
 
     #[test]
     fn td3_pendulum_smoke() {

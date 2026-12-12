@@ -62,6 +62,33 @@ impl ReplayBuffer {
         }
     }
 
+    /// VecEnv auto-resets before returning. Bootstrap timeouts from the final
+    /// observation, while the collector continues from the reset observation.
+    pub(crate) fn push_vector(
+        &mut self,
+        obs: &[f32],
+        actions: &[f32],
+        rewards: &[f32],
+        next: &[f32],
+        dones: &[f32],
+        truncations: &[(usize, Vec<f32>)],
+    ) {
+        let (od, ad) = (self.obs_dim, self.act_dim);
+        let mut finals = vec![None; rewards.len()];
+        for (e, last) in truncations {
+            finals[*e] = Some(last.as_slice());
+        }
+        for e in 0..rewards.len() {
+            self.push(
+                &obs[e * od..(e + 1) * od],
+                &actions[e * ad..(e + 1) * ad],
+                rewards[e],
+                finals[e].unwrap_or(&next[e * od..(e + 1) * od]),
+                dones[e] == 1.0 && finals[e].is_none(),
+            );
+        }
+    }
+
     pub fn sample(&self, batch_size: usize, rng: &mut Rng) -> ReplayBatch {
         assert!(self.size > 0, "cannot sample from empty replay buffer");
         let od = self.obs_dim;
@@ -87,5 +114,24 @@ impl ReplayBuffer {
             rew,
             done,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn timeout_uses_final_state_and_keeps_bootstrap() {
+        let mut replay = ReplayBuffer::new(3, 2, 1);
+        replay.push_vector(
+            &[0.; 6],
+            &[1.; 3],
+            &[0.; 3],
+            &[1., 2., 3., 4., 5., 6.],
+            &[1., 0., 1.],
+            &[(2, vec![7., 8.])],
+        );
+        assert_eq!(replay.next_obs, [1., 2., 3., 4., 7., 8.]);
+        assert_eq!(replay.done, [1., 0., 0.]);
     }
 }

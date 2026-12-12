@@ -70,7 +70,24 @@ impl Default for Config {
             cfm_clamp: 20.0,
             neg_adv_clamp: 20.0,
             cfm_diff_clamp: 10.0,
-            huber_delta: 0.5,
+            huber_delta: 0.0,
+        }
+    }
+}
+
+impl Config {
+    /// The larger learning rate was screened on analytic Pendulum only.
+    pub fn for_env(fpo_pp: bool, pendulum: bool) -> Self {
+        let defaults = Self::default();
+        Self {
+            fpo_pp,
+            surrogate: if fpo_pp {
+                Surrogate::Aspo
+            } else {
+                Surrogate::Ppo
+            },
+            lr: if pendulum { 2e-3 } else { defaults.lr },
+            ..defaults
         }
     }
 }
@@ -144,6 +161,16 @@ impl VelocityNet {
         steps: usize,
         rng: &mut Rng,
     ) -> Vec<f32> {
+        let mut x = self.sample_raw(obs, batch, steps, rng);
+        for v in &mut x {
+            *v = v.clamp(-1.0, 1.0);
+        }
+        x
+    }
+
+    // Keep the latent action for likelihood ratios. Only bound the environment action.
+    fn sample_raw(&self, obs: &[f32], batch: usize, steps: usize, rng: &mut Rng) -> Vec<f32> {
+        assert!(steps > 0);
         let mut x: Vec<f32> = (0..batch * self.act_dim).map(|_| rng.normal()).collect();
         let dt = 1.0 / steps as f32;
         let mut t = vec![0.0f32; batch];
@@ -157,9 +184,6 @@ impl VelocityNet {
             for (xi, &vi) in x.iter_mut().zip(v.iter()) {
                 *xi += vi * dt;
             }
-        }
-        for v in x.iter_mut() {
-            *v = v.clamp(-1.0, 1.0);
         }
         x
     }
@@ -261,6 +285,78 @@ fn surrogate_grad_ratio(ratio: f32, adv: f32, clip: f32, surr: Surrogate) -> f32
     }
 }
 
+// Chain rule through both clamps, then through exp(old_loss - new_loss).
+fn loss_gradient(cfg: &Config, old: f32, new: f32, limit: f32, advantage: f32) -> f32 {
+    let delta = old - new;
+    if new > limit || delta > cfg.cfm_diff_clamp || (!cfg.fpo_pp && delta < -cfg.cfm_diff_clamp) {
+        return 0.0;
+    }
+    let ratio = delta.exp();
+    ratio * surrogate_grad_ratio(ratio, advantage, cfg.clip, cfg.surrogate)
+}
+
+fn velocity_gradient(
+    cfg: &Config,
+    adv_b: &[f32],
+    old_l_b: &[f32],
+    new_l_b: &[f32],
+    diff: &[f32],
+    ad: usize,
+) -> Vec<f32> {
+    let b = adv_b.len();
+    let m = cfg.num_mc;
+    let sqrt_red = cfg.fpo_pp;
+    let huber = if cfg.fpo_pp { 0. } else { cfg.huber_delta };
+    let group = if cfg.fpo_pp {
+        cfg.group_size.max(1).min(m)
+    } else {
+        m
+    };
+    assert_eq!(m % group, 0, "group_size must divide num_mc");
+    let n_groups = m / group;
+    let denom = if sqrt_red {
+        (ad as f32).sqrt()
+    } else {
+        ad as f32
+    };
+    let mut grad_vout = vec![0.0f32; b * m * ad];
+    for (k, &advantage) in adv_b.iter().enumerate() {
+        let max_new = if cfg.fpo_pp && advantage <= 0.0 {
+            cfg.cfm_clamp.min(cfg.neg_adv_clamp)
+        } else {
+            cfg.cfm_clamp
+        };
+        for g in 0..n_groups {
+            let g_start = k * m + g * group;
+            let mut lo_sum = 0.0f32;
+            let mut ln_sum = 0.0f32;
+            for j in 0..group {
+                lo_sum += old_l_b[g_start + j];
+                ln_sum += new_l_b[g_start + j];
+            }
+            let lo_g = (lo_sum / group as f32).min(cfg.cfm_clamp);
+            let ln_raw = ln_sum / group as f32;
+            let dloss_dln_g =
+                loss_gradient(cfg, lo_g, ln_raw, max_new, advantage) / (b * n_groups) as f32;
+            let dloss_ddraw = dloss_dln_g / group as f32;
+            for j in 0..group {
+                let row = g_start + j;
+                for d in 0..ad {
+                    let df = diff[row * ad + d];
+                    let dsq = if huber > 0.0 && df.abs() > huber {
+                        2.0 * huber * df.signum()
+                    } else {
+                        2.0 * df
+                    };
+                    grad_vout[row * ad + d] = dloss_ddraw * dsq / denom;
+                }
+            }
+        }
+    }
+
+    grad_vout
+}
+
 pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
     let od = env.obs_dim();
     let ad = env.act_dim();
@@ -271,13 +367,7 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
     let mut critic = Net::new(&mut rng, &[od, 64, 64, 1]);
 
     let m = cfg.num_mc;
-    let group = if cfg.fpo_pp {
-        cfg.group_size.max(1).min(m)
-    } else {
-        m
-    };
-    assert_eq!(m % group, 0, "group_size must divide num_mc");
-    let n_groups = m / group;
+    assert!(m > 0 && cfg.integration_steps > 0);
 
     let n = cfg.rollout_steps;
     let total_iters = (cfg.total_steps / n).max(1);
@@ -299,7 +389,7 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
 
         for step in 0..n {
             s_obs[step * od..(step + 1) * od].copy_from_slice(&obs);
-            let flow_act = vel.euler_sample(&obs, cfg.integration_steps, &mut rng);
+            let flow_act = vel.sample_raw(&obs, 1, cfg.integration_steps, &mut rng);
             let val = critic.forward_eval(&obs, 1)[0];
             s_act[step * ad..(step + 1) * ad].copy_from_slice(&flow_act);
             s_val[step] = val;
@@ -415,60 +505,7 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
                 let (new_l_b, diff, vcache) =
                     cfm_eval(&vel, &act_b, &obs_b, &t_b, &eps_b, b, m, huber, sqrt_red);
 
-                let denom = if sqrt_red {
-                    (ad as f32).sqrt()
-                } else {
-                    ad as f32
-                };
-                let mut grad_vout = vec![0.0f32; b * m * ad];
-                for k in 0..b {
-                    let max_new = if cfg.fpo_pp && raw_adv_b[k] <= 0.0 {
-                        cfg.cfm_clamp.min(cfg.neg_adv_clamp)
-                    } else {
-                        cfg.cfm_clamp
-                    };
-                    for g in 0..n_groups {
-                        let g_start = k * m + g * group;
-                        let mut lo_sum = 0.0f32;
-                        let mut ln_sum = 0.0f32;
-                        for j in 0..group {
-                            lo_sum += old_l_b[g_start + j];
-                            ln_sum += new_l_b[g_start + j];
-                        }
-                        let lo_g = (lo_sum / group as f32).min(cfg.cfm_clamp);
-                        let ln_raw = ln_sum / group as f32;
-                        let ln_g = ln_raw.min(max_new);
-                        let delta = lo_g - ln_g;
-                        let safe = if cfg.fpo_pp {
-                            delta.min(cfg.cfm_diff_clamp)
-                        } else {
-                            delta.clamp(-cfg.cfm_diff_clamp, cfg.cfm_diff_clamp)
-                        };
-                        let ratio = safe.exp();
-                        let dsurr_dr =
-                            surrogate_grad_ratio(ratio, adv_b[k], cfg.clip, cfg.surrogate);
-                        // d(-surr)/d(ln_g) = +dsurr_dr * ratio / (b * n_groups) if not clamped
-                        let dloss_dln_g = if ln_raw <= max_new {
-                            dsurr_dr * ratio / (b * n_groups) as f32
-                        } else {
-                            0.0
-                        };
-                        let dloss_ddraw = dloss_dln_g / group as f32;
-                        for j in 0..group {
-                            let row = g_start + j;
-                            for d in 0..ad {
-                                let df = diff[row * ad + d];
-                                let dsq = if huber > 0.0 && df.abs() > huber {
-                                    2.0 * huber * df.signum()
-                                } else {
-                                    2.0 * df
-                                };
-                                grad_vout[row * ad + d] = dloss_ddraw * dsq / denom;
-                            }
-                        }
-                    }
-                }
-
+                let grad_vout = velocity_gradient(cfg, &adv_b, &old_l_b, &new_l_b, &diff, ad);
                 vel.net.zero_grad();
                 let _ = vel.net.backward(&vcache, b * m, &grad_vout, false);
 
@@ -530,13 +567,7 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
     let mut critic = Net::new(&mut rng, &[od, 64, 64, 1]);
 
     let m = cfg.num_mc;
-    let group = if cfg.fpo_pp {
-        cfg.group_size.max(1).min(m)
-    } else {
-        m
-    };
-    assert_eq!(m % group, 0, "group_size must divide num_mc");
-    let n_groups = m / group;
+    assert!(m > 0 && cfg.integration_steps > 0);
 
     let steps_per_env = cfg.rollout_steps;
     let batch = steps_per_env * n_envs;
@@ -560,7 +591,7 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
         for step in 0..steps_per_env {
             let base = step * n_envs;
             s_obs[base * od..(base + n_envs) * od].copy_from_slice(&obs);
-            let flow_acts = vel.euler_sample_batch(&obs, n_envs, cfg.integration_steps, &mut rng);
+            let flow_acts = vel.sample_raw(&obs, n_envs, cfg.integration_steps, &mut rng);
             let vals = critic.forward_eval(&obs, n_envs);
             s_act[base * ad..(base + n_envs) * ad].copy_from_slice(&flow_acts);
             s_val[base..base + n_envs].copy_from_slice(&vals);
@@ -698,59 +729,7 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
                 let (new_l_b, diff, vcache) =
                     cfm_eval(&vel, &act_b, &obs_b, &t_b, &eps_b, b, m, huber, sqrt_red);
 
-                let denom = if sqrt_red {
-                    (ad as f32).sqrt()
-                } else {
-                    ad as f32
-                };
-                let mut grad_vout = vec![0.0f32; b * m * ad];
-                for k in 0..b {
-                    let max_new = if cfg.fpo_pp && raw_adv_b[k] <= 0.0 {
-                        cfg.cfm_clamp.min(cfg.neg_adv_clamp)
-                    } else {
-                        cfg.cfm_clamp
-                    };
-                    for g in 0..n_groups {
-                        let g_start = k * m + g * group;
-                        let mut lo_sum = 0.0f32;
-                        let mut ln_sum = 0.0f32;
-                        for j in 0..group {
-                            lo_sum += old_l_b[g_start + j];
-                            ln_sum += new_l_b[g_start + j];
-                        }
-                        let lo_g = (lo_sum / group as f32).min(cfg.cfm_clamp);
-                        let ln_raw = ln_sum / group as f32;
-                        let ln_g = ln_raw.min(max_new);
-                        let delta = lo_g - ln_g;
-                        let safe = if cfg.fpo_pp {
-                            delta.min(cfg.cfm_diff_clamp)
-                        } else {
-                            delta.clamp(-cfg.cfm_diff_clamp, cfg.cfm_diff_clamp)
-                        };
-                        let ratio = safe.exp();
-                        let dsurr_dr =
-                            surrogate_grad_ratio(ratio, adv_b[k], cfg.clip, cfg.surrogate);
-                        let dloss_dln_g = if ln_raw <= max_new {
-                            dsurr_dr * ratio / (b * n_groups) as f32
-                        } else {
-                            0.0
-                        };
-                        let dloss_ddraw = dloss_dln_g / group as f32;
-                        for j in 0..group {
-                            let row = g_start + j;
-                            for d in 0..ad {
-                                let df = diff[row * ad + d];
-                                let dsq = if huber > 0.0 && df.abs() > huber {
-                                    2.0 * huber * df.signum()
-                                } else {
-                                    2.0 * df
-                                };
-                                grad_vout[row * ad + d] = dloss_ddraw * dsq / denom;
-                            }
-                        }
-                    }
-                }
-
+                let grad_vout = velocity_gradient(cfg, &adv_b, &old_l_b, &new_l_b, &diff, ad);
                 vel.net.zero_grad();
                 let _ = vel.net.backward(&vcache, b * m, &grad_vout, false);
 
@@ -804,6 +783,32 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: 
 mod tests {
     use super::*;
     use crate::env::Pendulum;
+
+    #[test]
+    fn ratio_reduction_and_clamps_match_surrogate() {
+        let mut cfg = Config::for_env(false, true);
+        cfg.num_mc = 2;
+        let gradient =
+            |cfg: &Config| velocity_gradient(cfg, &[1.], &[1., 0.], &[0., 1.], &[1., 1.], 1);
+        // Opposite loss changes cancel before exponentiation for FPO.
+        assert_eq!(gradient(&cfg), [1., 1.]);
+        cfg.fpo_pp = true;
+        cfg.surrogate = Surrogate::Aspo;
+        // In FPO++ the high ratio clips independently.
+        assert_eq!(gradient(&cfg), [0., (-1f32).exp()]);
+        assert_eq!(loss_gradient(&cfg, 11., 0., 20., -1.), 0.);
+        assert_eq!(loss_gradient(&cfg, 1., 2., 1., -1.), 0.);
+        assert_eq!(loss_gradient(&cfg, 1., 1., 20., -1.), -1.);
+    }
+
+    #[test]
+    fn raw_samples_preserve_tail_before_environment_clipping() {
+        let net = VelocityNet::new(&mut Rng::new(1), 1, 1, 8);
+        let raw = net.sample_raw(&[0.; 64], 64, 2, &mut Rng::new(1));
+        let actions = net.euler_sample_batch(&[0.; 64], 64, 2, &mut Rng::new(1));
+        assert!(raw.iter().any(|a| a.abs() > 1.));
+        assert!(raw.iter().zip(actions).all(|(a, b)| a.clamp(-1., 1.) == b));
+    }
 
     #[test]
     fn fpo_and_fpo_pp_pendulum_smoke() {
