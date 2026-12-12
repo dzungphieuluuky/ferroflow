@@ -2899,6 +2899,7 @@ name = "gen-burn"
 version = "0.1.0"
 dependencies = [
  "burn",
+ "ferroflow",
  "ferroflow-runtime",
 ]
 

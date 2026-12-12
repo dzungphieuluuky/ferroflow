@@ -6,6 +6,14 @@ pub use burn;
 use burn::prelude::*;
 mod policy;
 pub use policy::*;
+#[cfg(feature = "rl")]
+mod fpo_objective;
+#[cfg(feature = "rl")]
+pub use fpo_objective::fpo_pp_loss;
+#[cfg(feature = "rl")]
+mod fpo_backend;
+#[cfg(feature = "rl")]
+pub use fpo_backend::BurnFpoBackend;
 
 fn column(x: Tensor<1>, batch: usize) -> Tensor<3> {
     assert_eq!(x.dims(), [batch]);

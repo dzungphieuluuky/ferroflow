@@ -18,7 +18,7 @@ jobs:
         with:
           toolchain: 1.100.1
           components: clippy
-      - run: cargo clippy --locked -p gen-burn --features cpu --all-targets -- -D warnings
-      - run: cargo test --locked -p gen-burn --features cpu
+      - run: cargo clippy --locked -p gen-burn --features rl,cpu --all-targets -- -D warnings
+      - run: cargo test --locked -p gen-burn --features rl,cpu
       - run: cargo run --locked -p gen-burn --features cpu --example burn_lab -- cpu
-      - run: cargo check --locked -p gen-burn --features wgpu,vulkan --all-targets
+      - run: cargo check --locked -p gen-burn --features rl,cpu,wgpu,vulkan --all-targets

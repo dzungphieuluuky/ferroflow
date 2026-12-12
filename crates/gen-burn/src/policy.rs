@@ -54,7 +54,7 @@ pub fn solve_euler<F: VelocityField + ?Sized>(
 /// Trainable FFIF SiLU policy. Parameters use Burn's [input, output] layout.
 #[derive(Module, Debug)]
 pub struct FlowMlp {
-    layers: Vec<Linear>,
+    pub(crate) layers: Vec<Linear>,
     observation: usize,
     latent: usize,
     frequencies: Tensor<2>,
@@ -163,15 +163,19 @@ impl FlowMlp {
         })
     }
 }
-impl VelocityField for FlowMlp {
-    type Condition = Tensor<2>;
-    fn velocity(&self, x: Tensor<3>, t: Tensor<1>, condition: &Tensor<2>) -> Tensor<3> {
+impl FlowMlp {
+    pub(crate) fn pack_input(
+        &self,
+        x: Tensor<3>,
+        t: Tensor<1>,
+        condition: &Tensor<2>,
+    ) -> Tensor<2> {
         let [n, h, d] = x.dims();
         assert_eq!(h * d, self.latent);
         assert_eq!(condition.dims(), [n, self.observation]);
         assert_eq!(t.dims(), [n]);
         let phase = t.reshape([n, 1]) * self.frequencies.clone() * std::f32::consts::TAU;
-        let packed = Tensor::cat(
+        Tensor::cat(
             vec![
                 x.reshape([n, h * d]),
                 phase.clone().sin(),
@@ -179,8 +183,15 @@ impl VelocityField for FlowMlp {
                 condition.clone(),
             ],
             1,
-        );
-        self.forward(packed).reshape([n, h, d])
+        )
+    }
+}
+impl VelocityField for FlowMlp {
+    type Condition = Tensor<2>;
+    fn velocity(&self, x: Tensor<3>, t: Tensor<1>, condition: &Tensor<2>) -> Tensor<3> {
+        let [n, h, d] = x.dims();
+        self.forward(self.pack_input(x, t, condition))
+            .reshape([n, h, d])
     }
 }
 impl GenerativePolicy for FlowMlp {
