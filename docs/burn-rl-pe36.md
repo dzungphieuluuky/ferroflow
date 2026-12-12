@@ -9,3 +9,7 @@ Stage A: same-source native driver extraction, compare fixed native probe traces
 ## Shared driver screen
 
 Twelve fixed native Pendulum probes (seeds 1 and 4; FPO and FPO++; PPO, SPO and ASPO; grouped Monte Carlo targets; partial minibatches; episode timeouts) reproduced all 288 minibatch and model/optimizer state trace hashes and 12 final return bit patterns. The temporary gradient-access instrumentation was removed before production testing. Artifacts: `/run/media/dung-pham/DATA/personal/ferroflow-pe36/artifacts/runs/pe36-shared-driver-1797083534`. Native preservation only; Burn integration and learning acceptance remain open.
+
+## Device-resident FPO++ objective
+
+The opt-in gen-burn rl feature provides grouped FPO++ loss with explicit native clamp and tie derivatives. CPU scalar-oracle tests cover 27 grouped MC configurations and three boundary cases, all three surrogates, MC groups 1/2/4, action dimensions 1/3/6, detached targets and asymmetric clamps. Absolute FP32 tolerance 1e-5. The test-only iterator lint was fixed without changing arithmetic. Optional CPU tests and default workspace checks pass. Artifacts: `/run/media/dung-pham/DATA/personal/ferroflow-pe36/artifacts/runs/pe36-burn-objective-1797084222`. Full network gradient, optimizer, WGPU and environment learning checks remain open.

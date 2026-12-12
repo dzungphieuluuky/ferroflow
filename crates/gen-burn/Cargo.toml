@@ -8,6 +8,7 @@ description = "Optional differentiable Burn training and rollout adapters for Fe
 [features]
 default = []
 training = ["dep:burn", "dep:ferroflow-runtime"]
+rl = ["training", "dep:ferroflow"]
 cpu = ["training", "burn/flex"]
 wgpu = ["training", "burn/wgpu"]
 cuda = ["training", "burn/cuda"]
@@ -15,6 +16,7 @@ autotune = ["training", "burn/autotune"]
 resident = ["dep:ferroflow-runtime", "ferroflow-runtime/gpu"]
 
 [dependencies]
+ferroflow = { path = "../../rust", optional = true }
 burn = { version = "=0.22.0", optional = true, default-features = false, features = ["std", "optim"] }
 ferroflow-runtime = { path = "../ferroflow-runtime", optional = true }
 
