@@ -17,6 +17,9 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - run: cargo clippy --locked --workspace --all-targets --features xtask/gemm-threaded -- -D warnings
+      - run: cargo test --locked --workspace --features xtask/gemm
+      - run: MATMUL_NUM_THREADS=4 cargo test --locked --workspace --features xtask/gemm-threaded
       - run: cargo test --locked -p ferroflow-runtime --features diffusion --test continuous
       - run: cargo xtask bench run --workload W0 --seed 42
 

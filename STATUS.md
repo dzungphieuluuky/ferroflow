@@ -115,3 +115,8 @@ Bprev `310ca883ca86304a1c57abae1e9b5f1fa5a6e140`. Restored the original roadmap 
 | W6 | w6-1797080311-s42 | 0.034 ms p99 | 0.307% |
 
 These are legacy microbenchmark measurements, not formal release gates. W2 is a synthetic PPO update, W3 includes stochastic CFM target generation, W4 uses VelocityNet and ignores the registered horizon, W6 measures consecutive requests instead of open-loop arrival-to-completion latency. The older PyTorch report is not semantically equivalent for W2/W3 and must not be used as proof of a matched speedup. Throughput repetitions are shorter than the roadmap contract. No new speedup or learning claim is made. Historical EXP-012 on commit 4a4c524 reported +248.22% W3 throughput with matrixmultiply, but that commit is not an ancestor of Bprev and must be revalidated before adoption.
+
+
+### PE-34 CPU GEMM (in progress)
+
+Bprev: PE-33 documentation commit, with implementation baseline 310ca88. Recover the CPU SGEMM approach from historical commit 4a4c524 without reverting PE-32 deduplication. Target W3 >=2x native release baseline throughput, no material protected W2/W4/W6 regression. Optional default-off gemm and gemm-threaded features; retain scalar path for batches below 16 or small matrices. Validate forward, accumulated weight/bias gradients, input gradients, Adam and malformed slice handling against independent fixtures; run workspace tests and paired benchmarks. Learning and full release gates remain open. No measured improvement yet.

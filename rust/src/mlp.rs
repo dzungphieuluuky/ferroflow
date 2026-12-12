@@ -195,10 +195,73 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+// Keep tiny inference batches on the existing register-blocked path.
+#[cfg(feature = "gemm")]
+fn use_gemm(batch: usize, input: usize, output: usize) -> bool {
+    batch >= 16 && input.saturating_mul(output) >= 1024
+}
+
+/// C = op(A) * op(B) + beta * C, with contiguous row-major storage.
+/// Validate dimensions and accessible lengths before entering the unsafe library.
+#[cfg(feature = "gemm")]
+#[allow(clippy::too_many_arguments)]
+fn checked_sgemm(
+    m: usize,
+    k: usize,
+    n: usize,
+    a: &[f32],
+    transpose_a: bool,
+    b: &[f32],
+    transpose_b: bool,
+    beta: f32,
+    c: &mut [f32],
+) {
+    assert!(m > 0 && k > 0 && n > 0);
+    assert!(a.len() >= m.checked_mul(k).expect("GEMM A dimensions"));
+    assert!(b.len() >= k.checked_mul(n).expect("GEMM B dimensions"));
+    assert!(c.len() >= m.checked_mul(n).expect("GEMM C dimensions"));
+    let mi = isize::try_from(m).expect("GEMM m stride");
+    let ki = isize::try_from(k).expect("GEMM k stride");
+    let ni = isize::try_from(n).expect("GEMM n stride");
+    let (rsa, csa) = if transpose_a { (1, mi) } else { (ki, 1) };
+    let (rsb, csb) = if transpose_b { (1, ki) } else { (ni, 1) };
+    // SAFETY: checked products fit the borrowed slices. Input strides describe
+    // contiguous matrices or their transposes. The output has unique row-major
+    // elements, and its exclusive mutable borrow cannot overlap either input.
+    // All slices remain alive throughout the synchronous GEMM call.
+    unsafe {
+        matrixmultiply::sgemm(
+            m,
+            k,
+            n,
+            1.0,
+            a.as_ptr(),
+            rsa,
+            csa,
+            b.as_ptr(),
+            rsb,
+            csb,
+            beta,
+            c.as_mut_ptr(),
+            ni,
+            1,
+        );
+    }
+}
+
 #[inline]
 fn linear_forward(layer: &Lin, cur: &[f32], pre: &mut [f32], batch: usize) {
     let in_dim = layer.in_dim;
     let out_dim = layer.out_dim;
+    #[cfg(feature = "gemm")]
+    if use_gemm(batch, in_dim, out_dim) {
+        let len = batch.checked_mul(out_dim).expect("GEMM output dimensions");
+        for row in pre[..len].chunks_exact_mut(out_dim) {
+            row.copy_from_slice(&layer.b[..out_dim]);
+        }
+        checked_sgemm(batch, in_dim, out_dim, cur, false, &layer.w, true, 1.0, pre);
+        return;
+    }
     let mut row = 0usize;
     // 4-row register-blocked pass: reuses each weight row 4x from L1 cache.
     while row + 4 <= batch {
@@ -279,6 +342,30 @@ impl Lin {
     // Accumulate each weight row across the batch before moving to the next output.
     fn accumulate(&mut self, inp: &[f32], delta: &[f32], batch: usize) {
         let (in_dim, out_dim) = (self.in_dim, self.out_dim);
+        #[cfg(feature = "gemm")]
+        if use_gemm(batch, in_dim, out_dim) {
+            let len = batch.checked_mul(out_dim).expect("GEMM delta dimensions");
+            for (o, gb) in self.gb[..out_dim].iter_mut().enumerate() {
+                let mut sum = 0.0;
+                for row in delta[..len].chunks_exact(out_dim) {
+                    sum += row[o];
+                }
+                *gb += sum;
+            }
+            // Preserve gradient accumulation across repeated backward calls.
+            checked_sgemm(
+                out_dim,
+                batch,
+                in_dim,
+                delta,
+                true,
+                inp,
+                false,
+                1.0,
+                &mut self.gw,
+            );
+            return;
+        }
         for o in 0..out_dim {
             let gw_row = &mut self.gw[o * in_dim..(o + 1) * in_dim];
             let mut gb_acc = 0.0f32;
@@ -295,6 +382,14 @@ impl Lin {
     }
     fn input_gradient(&self, delta: &[f32], grad_in: &mut [f32], batch: usize) {
         let (in_dim, out_dim) = (self.in_dim, self.out_dim);
+        #[cfg(feature = "gemm")]
+        if use_gemm(batch, in_dim, out_dim) {
+            // The scalar method adds into grad_in; retain that contract.
+            checked_sgemm(
+                batch, out_dim, in_dim, delta, false, &self.w, false, 1.0, grad_in,
+            );
+            return;
+        }
         for row in 0..batch {
             let gi_row = &mut grad_in[row * in_dim..(row + 1) * in_dim];
             let d_row = &delta[row * out_dim..(row + 1) * out_dim];
@@ -742,5 +837,145 @@ mod grad_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "gemm"))]
+mod gemm_parity_tests {
+    use super::*;
+
+    fn fixture(n: usize, offset: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * 37 + offset * 19) % 101) as f32 - 50.0) / 128.0)
+            .collect()
+    }
+
+    fn close(label: &str, got: &[f32], want: &[f32]) {
+        assert_eq!(got.len(), want.len());
+        for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
+            let tolerance = 1e-5 + 1e-4 * b.abs();
+            assert!(
+                a.is_finite() && b.is_finite() && (a - b).abs() <= tolerance,
+                "{label} index {i}: got {a}, expected {b}, tolerance {tolerance}"
+            );
+        }
+    }
+
+    fn layer_case(batch: usize, input: usize, output: usize) {
+        let mut rng = Rng::new(42);
+        let mut layer = Lin::new(&mut rng, input, output);
+        layer.w = fixture(input * output, 1);
+        layer.b = fixture(output, 2);
+        layer.gw = fixture(input * output, 3);
+        layer.gb = fixture(output, 4);
+        let x = fixture(batch * input, 5);
+        let delta = fixture(batch * output, 6);
+        let mut reference = layer.clone();
+        let mut actual = vec![f32::NAN; batch * output];
+        let expected: Vec<f32> = (0..batch * output)
+            .map(|idx| {
+                let row = idx / output;
+                let o = idx % output;
+                (layer.b[o] as f64
+                    + (0..input)
+                        .map(|i| x[row * input + i] as f64 * layer.w[o * input + i] as f64)
+                        .sum::<f64>()) as f32
+            })
+            .collect();
+        linear_forward(&layer, &x, &mut actual, batch);
+        close("forward", &actual, &expected);
+        // Two backward calls must accumulate rather than overwrite gradients.
+        for _ in 0..2 {
+            layer.accumulate(&x, &delta, batch);
+            for (idx, g) in reference.gw.iter_mut().enumerate() {
+                let o = idx / input;
+                let i = idx % input;
+                *g = (*g as f64
+                    + (0..batch)
+                        .map(|r| delta[r * output + o] as f64 * x[r * input + i] as f64)
+                        .sum::<f64>()) as f32;
+            }
+            for (o, g) in reference.gb.iter_mut().enumerate() {
+                *g = (*g as f64
+                    + (0..batch)
+                        .map(|r| delta[r * output + o] as f64)
+                        .sum::<f64>()) as f32;
+            }
+        }
+        close("weight gradient", &layer.gw, &reference.gw);
+        close("bias gradient", &layer.gb, &reference.gb);
+        let mut dx = fixture(batch * input, 7);
+        let expected_dx: Vec<f32> = dx
+            .iter()
+            .enumerate()
+            .map(|(idx, &initial)| {
+                let row = idx / input;
+                let i = idx % input;
+                (initial as f64
+                    + (0..output)
+                        .map(|o| delta[row * output + o] as f64 * layer.w[o * input + i] as f64)
+                        .sum::<f64>()) as f32
+            })
+            .collect();
+        layer.input_gradient(&delta, &mut dx, batch);
+        close("input gradient", &dx, &expected_dx);
+        layer.adam_step(3e-4, 1.0);
+        reference.adam_step(3e-4, 1.0);
+        close("Adam weight", &layer.w, &reference.w);
+        close("Adam bias", &layer.b, &reference.b);
+        close("Adam first moment", &layer.mw, &reference.mw);
+        close("Adam second moment", &layer.vw, &reference.vw);
+    }
+
+    #[test]
+    fn gemm_forward_backward_adam_parity() {
+        for batch in [1, 15, 16, 17, 32] {
+            for input in [1, 7, 31, 32, 33, 65] {
+                for output in [1, 17, 32, 33] {
+                    layer_case(batch, input, output);
+                }
+            }
+        }
+        layer_case(128, 328, 256);
+    }
+
+    #[test]
+    fn gemm_dispatch_boundaries() {
+        assert!(!use_gemm(15, 256, 256));
+        assert!(!use_gemm(16, 31, 32));
+        assert!(use_gemm(16, 32, 32));
+        assert!(use_gemm(17, 33, 33));
+    }
+
+    #[test]
+    #[should_panic]
+    fn gemm_rejects_short_input() {
+        checked_sgemm(
+            2,
+            3,
+            4,
+            &[0.0; 5],
+            false,
+            &[0.0; 12],
+            false,
+            0.0,
+            &mut [0.0; 8],
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn gemm_rejects_short_output() {
+        checked_sgemm(
+            2,
+            3,
+            4,
+            &[0.0; 6],
+            false,
+            &[0.0; 12],
+            false,
+            0.0,
+            &mut [0.0; 7],
+        );
     }
 }
