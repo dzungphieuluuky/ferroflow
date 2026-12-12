@@ -1269,3 +1269,55 @@ mod gemm_scope_tests {
         assert!(use_gemm(64, 64, 64));
     }
 }
+
+#[cfg(all(test, feature = "ppo-scratch"))]
+mod ppo_scratch_parity_tests {
+    use super::*;
+
+    fn same(a: &[f32], b: &[f32]) {
+        assert_eq!(a.len(), b.len());
+        for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "element {i}");
+        }
+    }
+
+    #[test]
+    fn reused_scratch_matches_allocating_forward_backward_and_adam_bits() {
+        for act in [Activation::Tanh, Activation::ReLU, Activation::SiLU] {
+            for dims in [[17, 64, 64, 6], [17, 64, 64, 1], [9, 33, 17, 5]] {
+                let mut rng = Rng::new(71);
+                let mut reference = Net::new_with_act(&mut rng, &dims, act);
+                let mut candidate = reference.clone();
+                let mut sc = NetScratch::new(&candidate, 256);
+                for (step, batch) in [256, 1, 17, 64, 9, 256].into_iter().enumerate() {
+                    let x: Vec<f32> = (0..batch * dims[0]).map(|_| rng.uniform(-1., 1.)).collect();
+                    let g: Vec<f32> = (0..batch * dims[3]).map(|_| rng.uniform(-1., 1.)).collect();
+                    reference.zero_grad();
+                    candidate.zero_grad();
+                    let (out, cache) = reference.forward(&x, batch);
+                    same(&out, candidate.forward_with_scratch(&x, batch, &mut sc));
+                    for _ in 0..2 {
+                        reference.backward(&cache, batch, &g, false);
+                        candidate.backward_with_scratch(&x, batch, &g, &mut sc);
+                    }
+                    for (a, b) in reference.layers.iter().zip(&candidate.layers) {
+                        same(&a.gw, &b.gw);
+                        same(&a.gb, &b.gb);
+                    }
+                    reference.clip_grad_norm(0.5);
+                    candidate.clip_grad_norm(0.5);
+                    reference.adam_step(0.0003, (step + 1) as f32);
+                    candidate.adam_step(0.0003, (step + 1) as f32);
+                    for (a, b) in reference.layers.iter().zip(&candidate.layers) {
+                        same(&a.w, &b.w);
+                        same(&a.b, &b.b);
+                        same(&a.mw, &b.mw);
+                        same(&a.vw, &b.vw);
+                        same(&a.mb, &b.mb);
+                        same(&a.vb, &b.vb);
+                    }
+                }
+            }
+        }
+    }
+}
