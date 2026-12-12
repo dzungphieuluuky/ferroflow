@@ -1,6 +1,10 @@
 //! One engine owns one immutable model, sampler convention and tensor shape.
 //! Mixed step counts share a forward pass via independent per-row clocks.
+#[cfg(feature = "gpu")]
+mod resident;
 use super::{FlowInferencePolicy, SamplerScratch, TIME_DIM};
+#[cfg(feature = "gpu")]
+pub use resident::*;
 use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,6 +319,17 @@ impl<R: ModelRunner, S: SamplingRule> InferenceEngine<R, S> {
         rule: S,
     ) -> Result<Self, EngineError> {
         let l = runner.layout();
+        Self::from_layout(runner, capacity, admission, rule, l)
+    }
+}
+impl<R, S: SamplingRule> InferenceEngine<R, S> {
+    fn from_layout(
+        runner: R,
+        capacity: usize,
+        admission: Admission,
+        rule: S,
+        l: Layout,
+    ) -> Result<Self, EngineError> {
         l.validate(capacity)?;
         Ok(Self {
             runner,
@@ -372,7 +387,10 @@ impl<R: ModelRunner, S: SamplingRule> InferenceEngine<R, S> {
         self.scheduler.cancel(id)
     }
     /// Advance every admitted request by exactly one sampling step. Returns rows evaluated.
-    pub fn tick(&mut self) -> Result<usize, EngineError> {
+    pub fn tick(&mut self) -> Result<usize, EngineError>
+    where
+        R: ModelRunner,
+    {
         let s = &mut self.scheduler;
         s.admit();
         let rows = s.active.len();

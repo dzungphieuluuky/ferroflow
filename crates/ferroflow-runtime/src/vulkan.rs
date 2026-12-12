@@ -26,24 +26,7 @@ impl VulkanRunner {
     }
     pub fn new(policy: &FlowInferencePolicy, batch: usize) -> Result<Self, EngineError> {
         let layout = validate_model(policy, batch)?;
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
-            ..Default::default()
-        });
-        let adapter = instance
-            .enumerate_adapters(wgpu::Backends::VULKAN)
-            .into_iter()
-            .find(|a| {
-                matches!(
-                    a.get_info().device_type,
-                    wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-                )
-            })
-            .ok_or_else(|| EngineError::Runner("no hardware Vulkan adapter".into()))?;
-        let info = adapter.get_info();
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
-                .map_err(|e| EngineError::Runner(e.to_string()))?;
+        let (device, queue, adapter) = vulkan_device()?;
         let limit = device.limits();
         let max = policy
             .layers
@@ -136,7 +119,7 @@ impl VulkanRunner {
             readback,
             status: Arc::new(AtomicU8::new(0)),
             layout,
-            adapter: format!("{} {} {}", info.name, info.driver, info.driver_info),
+            adapter,
         })
     }
 }
@@ -166,18 +149,52 @@ impl ModelRunner for VulkanRunner {
             bytes,
         );
         self.queue.submit(Some(encoder.finish()));
-        let slice = self.readback.slice(..bytes);
-        let status = self.status.clone();
-        status.store(0, Ordering::Relaxed);
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            status.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release)
-        });
-        self.device.poll(wgpu::Maintain::Wait);
-        if self.status.load(Ordering::Acquire) != 1 {
-            return Err(EngineError::Runner("Vulkan readback failed".into()));
-        }
-        out.copy_from_slice(bytemuck::cast_slice(&slice.get_mapped_range()));
-        self.readback.unmap();
-        Ok(())
+        read(&self.device, &self.readback, &self.status, out)
     }
+}
+pub(crate) fn read(
+    device: &wgpu::Device,
+    readback: &wgpu::Buffer,
+    flag: &Arc<AtomicU8>,
+    out: &mut [f32],
+) -> Result<(), EngineError> {
+    let bytes = std::mem::size_of_val(out) as u64;
+    let slice = readback.slice(..bytes);
+    let status = flag.clone();
+    status.store(0, Ordering::Relaxed);
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        status.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release)
+    });
+    device.poll(wgpu::Maintain::Wait);
+    if flag.load(Ordering::Acquire) != 1 {
+        return Err(EngineError::Runner("Vulkan readback failed".into()));
+    }
+    out.copy_from_slice(bytemuck::cast_slice(&slice.get_mapped_range()));
+    readback.unmap();
+    Ok(())
+}
+pub(crate) fn vulkan_device() -> Result<(wgpu::Device, wgpu::Queue, String), EngineError> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        ..Default::default()
+    });
+    let adapter = instance
+        .enumerate_adapters(wgpu::Backends::VULKAN)
+        .into_iter()
+        .find(|a| {
+            matches!(
+                a.get_info().device_type,
+                wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+            )
+        })
+        .ok_or_else(|| EngineError::Runner("no hardware Vulkan adapter".into()))?;
+    let info = adapter.get_info();
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+            .map_err(|e| EngineError::Runner(e.to_string()))?;
+    Ok((
+        device,
+        queue,
+        format!("{} {} {}", info.name, info.driver, info.driver_info),
+    ))
 }

@@ -48,7 +48,7 @@ fn trace(model: &FlowInferencePolicy, envs: usize, fixed: usize) -> Vec<Job> {
     }
     jobs
 }
-fn submit<R: ModelRunner>(
+fn submit<R>(
     engine: &mut InferenceEngine<R>,
     jobs: &[Job],
     i: usize,
@@ -56,16 +56,17 @@ fn submit<R: ModelRunner>(
     let j = &jobs[i];
     engine.submit(i as u64, &j.obs, &j.noise, j.steps)
 }
-fn run<R: ModelRunner>(
-    runner: R,
-    mode: Admission,
+fn run<R>(
+    mut engine: InferenceEngine<R>,
+    step: impl Fn(&mut InferenceEngine<R>) -> Result<usize, EngineError>,
+    mode: &str,
     jobs: &[Job],
     pair: usize,
     fixed: usize,
     tolerance: f32,
 ) -> Result<R, EngineError> {
     let envs = jobs.len() / ROUNDS;
-    let mut engine = InferenceEngine::new(runner, envs, mode)?;
+
     let mut outputs = vec![[0.; LATENT]; jobs.len()];
     let mut ids = vec![None; jobs.len()];
     let mut timestamps = vec![Instant::now(); jobs.len()];
@@ -78,7 +79,7 @@ fn run<R: ModelRunner>(
         ids[i] = Some(submit(&mut engine, jobs, i)?);
     }
     while completed < jobs.len() {
-        let n = engine.tick()?;
+        let n = step(&mut engine)?;
         assert!(n > 0, "request drain stalled");
         ticks += 1;
         rows += n;
@@ -111,7 +112,7 @@ fn run<R: ModelRunner>(
     latencies.sort_unstable();
     if pair != 0 {
         let p99 = latencies[(99 * completed).div_ceil(100) - 1] as f64 / 1e6;
-        println!("{envs},{fixed},{pair},{mode:?},{completed},{rows},{ticks},{elapsed:.9},{:.3},{p99:.4},{err:.9},{}",completed as f64/elapsed,engine.pool().bytes());
+        println!("{envs},{fixed},{pair},{mode},{completed},{rows},{ticks},{elapsed:.9},{:.3},{p99:.4},{err:.9},{}",completed as f64/elapsed,engine.pool().bytes());
     }
     Ok(engine.into_runner())
 }
@@ -119,6 +120,7 @@ fn bench<R: ModelRunner>(
     mut runner: R,
     model: &FlowInferencePolicy,
     tolerance: f32,
+    #[cfg(feature = "gpu")] mut resident: Option<(ResidentRunner, usize)>,
 ) -> Result<(), EngineError> {
     println!("envs,fixed_steps,pair,admission,completed,row_evals,ticks,seconds,requests_s,p99_ms,max_abs,pool_bytes");
     for envs in [16, 32, 64, 128, 256] {
@@ -126,12 +128,47 @@ fn bench<R: ModelRunner>(
             let jobs = trace(model, envs, fixed);
             let pairs = if fixed == 0 { 9 } else { 3 };
             for pair in 0..=pairs {
-                let mut modes = [Admission::Static, Admission::Continuous];
+                let mut modes = [true, false];
                 if pair % 2 == 0 {
                     modes.reverse()
                 }
-                for mode in modes {
-                    runner = run(runner, mode, &jobs, pair, fixed, tolerance)?
+                for first in modes {
+                    #[cfg(feature = "gpu")]
+                    if first {
+                        if let Some((r, limit)) = resident.take() {
+                            resident = Some((
+                                run(
+                                    r.engine(envs, Admission::Continuous)?,
+                                    |e| e.advance(limit),
+                                    if limit == 1 {
+                                        "ResidentStep"
+                                    } else {
+                                        "Resident"
+                                    },
+                                    &jobs,
+                                    pair,
+                                    fixed,
+                                    tolerance,
+                                )?,
+                                limit,
+                            ));
+                            continue;
+                        }
+                    }
+                    let (mode, label) = if first {
+                        (Admission::Static, "Static")
+                    } else {
+                        (Admission::Continuous, "Continuous")
+                    };
+                    runner = run(
+                        InferenceEngine::new(runner, envs, mode)?,
+                        InferenceEngine::tick,
+                        label,
+                        &jobs,
+                        pair,
+                        fixed,
+                        tolerance,
+                    )?
                 }
             }
         }
@@ -140,16 +177,31 @@ fn bench<R: ModelRunner>(
 }
 fn main() -> Result<(), EngineError> {
     let policy = FlowInferencePolicy::new_seeded(OBS, LATENT, 64, SEED);
-    if std::env::args().any(|a| a == "--gpu") {
+    let single = std::env::args().any(|a| a == "--resident-step");
+    let resident = single || std::env::args().any(|a| a == "--resident");
+    if resident || std::env::args().any(|a| a == "--gpu") {
         #[cfg(feature = "gpu")]
         {
             let runner = VulkanRunner::new(&policy, BATCH)?;
             eprintln!("Vulkan {}", runner.adapter());
-            return bench(runner, &policy, 1e-4);
+            let other = if resident {
+                let r = ResidentRunner::new(&policy, BATCH, 256)?;
+                assert_eq!(r.adapter(), runner.adapter());
+                Some((r, if single { 1 } else { 32 }))
+            } else {
+                None
+            };
+            return bench(runner, &policy, 1e-4, other);
         }
         #[cfg(not(feature = "gpu"))]
         return Err(EngineError::Runner("rebuild with --features gpu".into()));
     }
     eprintln!("CPU single thread");
-    bench(CpuRunner::new(&policy, BATCH)?, &policy, 1e-5)
+    bench(
+        CpuRunner::new(&policy, BATCH)?,
+        &policy,
+        1e-5,
+        #[cfg(feature = "gpu")]
+        None,
+    )
 }

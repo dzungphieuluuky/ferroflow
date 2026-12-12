@@ -253,3 +253,65 @@ fn mixed_ddim_levels_match_serial_updates() {
     }
     assert_eq!(done, 4);
 }
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires hardware Vulkan"]
+fn resident_cancellation_and_reuse() {
+    let p = FlowInferencePolicy::new_seeded(3, 7, 17, 42);
+    let mut e = ResidentRunner::new(&p, 2, 3)
+        .unwrap()
+        .engine(3, Admission::Continuous)
+        .unwrap();
+    let mut sc = SamplerScratch::new(&p, 1);
+    let obs = [0.1, -0.2, 0.3];
+    let mut out = [0.; 7];
+    assert_eq!(e.advance(0), Err(EngineError::InvalidRequest));
+    for round in 0..64 {
+        let noise = [round as f32 / 64.; 7];
+        let a = e.submit(0, &obs, &noise, 4).unwrap();
+        let b = e.submit(1, &obs, &noise, 37).unwrap();
+        let c = e.submit(2, &obs, &noise, 3).unwrap();
+        let before = e.resident_stats();
+        assert_eq!(e.advance(1).unwrap(), 2);
+        assert_eq!(e.resident_stats().readbacks, before.readbacks);
+        assert!(e.cancel(a));
+        assert!(e.cancel(c));
+        for (id, steps) in [(a, 1), (c, 0)] {
+            let event = e.poll(&mut out).unwrap().unwrap();
+            assert_eq!(
+                (event.id, event.outcome, event.steps),
+                (id, Outcome::Cancelled, steps)
+            );
+        }
+        let d = e.submit(3, &obs, &[0.75; 7], 3).unwrap();
+        let f = e.submit(4, &obs, &[0.25; 7], 1).unwrap();
+        assert!(!e.cancel(a));
+        for (id, steps, z, evals) in [
+            (d, 3, [0.75; 7], 6),
+            (f, 1, [0.25; 7], 2),
+            (b, 37, noise, 32),
+        ] {
+            assert_eq!(e.advance(100).unwrap(), evals);
+            let event = e.poll(&mut out).unwrap().unwrap();
+            assert_eq!(
+                (event.id, event.steps, event.outcome),
+                (id, steps, Outcome::Completed)
+            );
+            let mut expected = [0.; 7];
+            p.sample_batch_in_place(&obs, &z, 1, steps, &mut expected, &mut sc);
+            for (x, y) in out.iter().zip(expected) {
+                assert!((x - y).abs() < 1e-4)
+            }
+        }
+        assert_eq!(e.advance(1).unwrap(), 0);
+        assert_eq!(e.scheduler().available(), 3);
+        let after = e.resident_stats();
+        assert_eq!(after.readbacks - before.readbacks, 3);
+        assert_eq!(after.downloaded_bytes - before.downloaded_bytes, 3 * 7 * 4);
+        assert_eq!(
+            after.uploaded_bytes - before.uploaded_bytes,
+            4 * 10 * 4 + 7 * 16
+        );
+    }
+}

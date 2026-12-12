@@ -38,3 +38,35 @@ fn main() -> Result<(), EngineError> {
 - `InferenceEngine::new` uses Euler velocity predictions, with t = index/K and step size 1/K. `InferenceEngine::with_rule(runner, capacity, admission, Ddim::new(&alpha_bars)?)` uses epsilon predictions and eta zero. Supply the corresponding trained epsilon model and strictly decreasing cumulative alphas in (0,1), cleanest first. K ≤ N training levels. K=1 goes directly from the noisiest level to clean. Otherwise the level indices are floor((K−1−index)(N−1)/(K−1)), with network time level/N. Stochastic DDPM is outside this scheduler. Implement `SamplingRule` for custom one-call updates.
 
 For closed-loop rollout collection, see the [benchmark driver](examples/continuous.rs). It submits the next job for an environment only after consuming its preceding result. The [experiment report](../../docs/continuous-batching.md) covers throughput, latency, parity and limitations.
+
+## GPU-resident Euler sampling
+
+Enable `gpu` and use a hardware Vulkan adapter. The fused runner supports FFIF models with two SiLU hidden layers and a linear output. For other architectures, DDIM or custom sampling rules, use the per-tick runners above.
+
+```rust
+use ferroflow_runtime::{Admission, EngineError, FlowInferencePolicy, Outcome, ResidentRunner};
+
+fn main() -> Result<(), EngineError> {
+    let policy = FlowInferencePolicy::new_seeded(64, 256, 64, 42);
+    let runner = ResidentRunner::new(&policy, 16, 256)?;
+    let mut engine = runner.engine(256, Admission::Continuous)?;
+    for (tag, k) in [4, 32, 8, 16].into_iter().enumerate() {
+        engine.submit(tag as u64, &[0.2; 64], &[0.5; 256], k)?;
+    }
+    let mut action = [0.; 256];
+    while engine.advance(32)? > 0 {
+        while let Some(event) = engine.poll(&mut action)? {
+            assert_eq!(event.outcome, Outcome::Completed);
+            println!("{} received {:?}", event.tag, action);
+        }
+    }
+    println!("{:?}", engine.resident_stats());
+    Ok(())
+}
+```
+
+Choose `advance(1)` for step-level cancellation and admission. For closed-loop rollouts, `advance(32)` stops at the first completion or 32 steps, whichever comes first. The return value counts model row evaluations. Each call waits for the GPU. New arrivals and cancellations take effect between calls. Poll after cancelling even if the engine is idle.
+
+Weights, observations and evolving latents stay on device. Each dispatch sends a 16-byte descriptor per active request. Only newly admitted rows upload noise and observations. Only finished rows return actions. The engine checks finiteness at completion. A failed readback makes the device state unusable. Cancel and drain outstanding requests and construct a new runner. Stats report logical transfers since engine creation. Use `into_runner()` after draining to reuse allocations.
+
+See [Radeon results and reproduction](../../docs/resident-vulkan.md) for the throughput and cancellation trade-off.

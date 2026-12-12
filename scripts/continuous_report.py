@@ -16,11 +16,11 @@ LENGTHS = (0, 4, 8, 16, 32)
 MODES = ("Static", "Continuous")
 
 
-def expected_keys():
+def expected_keys(modes):
     for n in ENVS:
         for steps in LENGTHS:
             for pair in range(1, 10 if steps == 0 else 4):
-                for mode in MODES:
+                for mode in modes:
                     yield n, steps, pair, mode
 
 
@@ -29,7 +29,11 @@ def report(path):
         rows = list(csv.DictReader(data))
     pairs = {}
     pools = {}
-    tolerance = 1e-4 if path.stem == "vulkan" else 1e-5
+    modes = {
+        "resident": ("Continuous", "Resident"),
+        "resident_step": ("Continuous", "ResidentStep"),
+    }.get(path.stem, MODES)
+    tolerance = 1e-4 if path.stem != "cpu" else 1e-5
     for row in rows:
         n, steps, pair = (int(row[k]) for k in ("envs", "fixed_steps", "pair"))
         key = (n, steps, pair, row["admission"])
@@ -44,7 +48,7 @@ def report(path):
         ):
             raise ValueError(f"invalid measurements {key}")
         pairs[key] = row
-    if set(pairs) != set(expected_keys()):
+    if set(pairs) != set(expected_keys(modes)):
         raise ValueError(f"incomplete or unexpected matrix in {path}")
 
     def series(n, length, mode, column):
@@ -60,8 +64,8 @@ def report(path):
             ratios = [
                 a / b
                 for a, b in zip(
-                    series(n, length, "Static", "seconds"),
-                    series(n, length, "Continuous", "seconds"),
+                    series(n, length, modes[0], "seconds"),
+                    series(n, length, modes[1], "seconds"),
                     strict=True,
                 )
             ]
@@ -72,7 +76,7 @@ def report(path):
                 "fixed_steps": length,
                 "paired_gain_pct": 100 * (statistics.median(ratios) - 1),
             }
-            for mode in MODES:
+            for mode in modes:
                 item[mode] = {
                     key: statistics.median(series(n, length, mode, key))
                     for key in ("requests_s", "p99_ms", "ticks")
@@ -123,6 +127,9 @@ def main():
         "control_pairs": 3,
         "warmup_pairs": 1,
     }
+    if (root / "resident.csv").exists() or (root / "resident_step.csv").exists():
+        cfg["resident_capacity"] = 256
+        cfg["max_steps_per_dispatch"] = {"Resident": 32, "ResidentStep": 1}
     cpu = platform.processor()
     if Path("/proc/cpuinfo").exists():
         cpu = next(
@@ -137,7 +144,7 @@ def main():
     sources = [
         src / "Cargo.toml",
         src / "examples/continuous.rs",
-        *sorted((src / "src").glob("*.*")),
+        *sorted((src / "src").rglob("*.*")),
     ]
     manifest = {
         "run_id": root.name,
@@ -152,11 +159,12 @@ def main():
             str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources
         },
     }
-    for backend in ("vulkan", "cpu"):
+    backends = ("vulkan", "cpu", "resident", "resident_step")
+    for backend in backends:
         path = root / f"{backend}.csv"
         if path.exists():
             manifest[backend] = report(path)
-    if not {"vulkan", "cpu"}.intersection(manifest):
+    if not set(backends).intersection(manifest):
         raise SystemExit("no measurements found")
     (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
