@@ -130,3 +130,5 @@ Implement exact-budget observed PPO while preserving legacy entry points. W7 con
 **PE-35 W7 screen completed: INCONCLUSIVE.** Ten valid runs, 10M training transitions, 3300 evaluation episodes. Median paired training speedup 1.880x (95% bootstrap CI 1.805–2.163x). Mean final return difference -224.357 (95% CI -526.410 to +25.849); 50-point non-inferiority gate not passed. See docs/w7-learning-results.md. Preserve default backend; diagnose numerical reproducibility.
 
 **PE-35 phase ablation completed.** Eight valid diagnostic runs; all four control trajectories reproduced exactly. Update-only GEMM retained ~1.65x throughput but neither selective mode recovered reference quality on both selected seeds. No promotion. Next: order-preserving CPU optimization with bitwise parity.
+
+**PE-35 exact AVX2 screen:** bitwise learning parity on diagnostic seeds 1 and 4; median speedup 1.1873x, below 1.20x screening target. Preserve optional feature and investigate PPO scratch reuse.
