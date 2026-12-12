@@ -1,15 +1,19 @@
-//! FerroFlow developer CLI (`cargo xtask ...`), implementing the interface
-//! contract in `ROADMAP.md` §2.3. Std-only so it builds fast on any host.
+//! FerroFlow developer CLI (`cargo xtask ...`): minimal, fast, std-only
+//! workload runner (W0/W4) and paired bootstrap comparator (ROADMAP.md §2.3).
 
+use ferroflow::env::Rng;
+use ferroflow::fpo::VelocityNet;
+use ferroflow::ppo::gae;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn usage() {
     eprintln!(
         "Usage:
-  cargo xtask bench run --workload <W0..W7> [--config <path>] [--seed <u64>]
+  cargo xtask bench run --workload <W0..W7> [--config <path>] [--seed <u64>] [--reps <N>]
   cargo xtask bench compare --baseline <run_id> --candidate <run_id>
   cargo xtask validate --suite <numerical|learning>
   cargo xtask profile --workload <W0..W7> --tool <perf|nsys|ncu|flamegraph>
@@ -18,19 +22,12 @@ fn usage() {
 }
 
 fn flag_val(args: &[String], name: &str) -> Option<String> {
-    let mut i = 0usize;
-    while i + 1 < args.len() {
-        if args[i] == name {
-            return Some(args[i + 1].clone());
-        }
-        i += 1;
-    }
-    None
+    args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
 
-fn git_sha() -> String {
-    Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
+fn cmd_out(prog: &str, args: &[&str]) -> String {
+    Command::new(prog)
+        .args(args)
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
@@ -39,35 +36,49 @@ fn git_sha() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-fn git_dirty() -> bool {
-    Command::new("git")
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()
-        .map(|o| !o.stdout.is_empty())
-        .unwrap_or(false)
+fn fnv1a_hex(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
 }
 
-fn rustc_version() -> String {
-    Command::new("rustc")
-        .arg("--version")
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "unknown".to_string())
+fn parse_flat_toml(text: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if let Some((k, v)) = line.split_once('=') {
+            map.insert(k.trim().to_string(), v.trim().trim_matches('"').to_string());
+        }
+    }
+    map
 }
 
-fn has_nvidia_gpu() -> bool {
-    Command::new("nvidia-smi")
+fn hw_fingerprint() -> String {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let gpu = if Command::new("nvidia-smi")
         .arg("-L")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
-}
-
-fn has_vulkan_gpu() -> bool {
-    Path::new("/dev/dri/renderD128").exists()
+    {
+        "nvidia"
+    } else if Path::new("/dev/dri/renderD128").exists() {
+        "vulkan"
+    } else {
+        "cpu"
+    };
+    format!(
+        "{}-{}-{}t-{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        cpus,
+        gpu
+    )
 }
 
 fn now_unix() -> u64 {
@@ -77,41 +88,296 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn json_escape(s: &str) -> String {
+fn esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn write_manifest(
-    run_id: &str,
-    workload: &str,
-    config_path: &str,
-    seed: u64,
-    status: &str,
-    note: &str,
-) -> std::io::Result<PathBuf> {
-    let dir = PathBuf::from("artifacts").join("runs").join(run_id);
-    fs::create_dir_all(&dir)?;
-    let manifest_path = dir.join("manifest.json");
-    let body = format!(
-        "{{\n  \"schema_version\": 1,\n  \"run_id\": \"{}\",\n  \"timestamp_unix\": {},\n  \"git_sha\": \"{}\",\n  \"git_dirty\": {},\n  \"rustc\": \"{}\",\n  \"os\": \"{}\",\n  \"arch\": \"{}\",\n  \"cpu_threads\": {},\n  \"nvidia_gpu\": {},\n  \"vulkan_render_node\": {},\n  \"workload_id\": \"{}\",\n  \"config_path\": \"{}\",\n  \"seed\": {},\n  \"status\": \"{}\",\n  \"note\": \"{}\"\n}}\n",
-        json_escape(run_id),
-        now_unix(),
-        json_escape(&git_sha()),
-        git_dirty(),
-        json_escape(&rustc_version()),
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
-        has_nvidia_gpu(),
-        has_vulkan_gpu(),
-        json_escape(workload),
-        json_escape(config_path),
-        seed,
-        json_escape(status),
-        json_escape(note),
-    );
-    fs::write(&manifest_path, body)?;
-    Ok(manifest_path)
+fn median(vals: &[f64]) -> f64 {
+    let mut v = vals.to_vec();
+    v.sort_by(|a, b| a.total_cmp(b));
+    let n = v.len();
+    if n == 0 {
+        0.0
+    } else if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        0.5 * (v[n / 2 - 1] + v[n / 2])
+    }
+}
+
+fn cv_pct(vals: &[f64]) -> f64 {
+    if vals.len() < 2 {
+        return 0.0;
+    }
+    let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+    if mean.abs() < 1e-12 {
+        return 0.0;
+    }
+    let var = vals.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (vals.len() - 1) as f64;
+    var.sqrt() / mean.abs() * 100.0
+}
+
+/// Paired bootstrap 95% CI on relative effect `(cand - base) / base * 100` (percent).
+fn paired_effect_ci(base: &[f64], cand: &[f64]) -> (f64, f64, f64) {
+    let n = base.len().min(cand.len());
+    assert!(n > 0, "empty sample slice");
+    let diffs: Vec<f64> = (0..n)
+        .map(|i| (cand[i] - base[i]) / base[i].max(1e-12) * 100.0)
+        .collect();
+    let point = median(&diffs);
+    let mut rng = Rng::new(0x5EED_B007);
+    let mut boots = Vec::with_capacity(2000);
+    let mut pick = vec![0.0f64; n];
+    for _ in 0..2000 {
+        for p in pick.iter_mut() {
+            *p = diffs[(rng.next_u64() as usize) % n];
+        }
+        boots.push(median(&pick));
+    }
+    boots.sort_by(|a, b| a.total_cmp(b));
+    (point, boots[50], boots[1950])
+}
+
+/// Gate hierarchy (ROADMAP.md §1):
+/// - higher_is_better: reject if CI demonstrates loss >3% (hi < -3.0); pass if lo >= -3.0; else INCONCLUSIVE.
+/// - lower_is_better: reject if CI demonstrates increase >5% (lo > 5.0); pass if hi <= 5.0; else INCONCLUSIVE.
+fn classify_verdict(lo: f64, hi: f64, higher_is_better: bool) -> &'static str {
+    if higher_is_better {
+        if hi < -3.0 {
+            "FAIL"
+        } else if lo >= -3.0 {
+            "PASS"
+        } else {
+            "INCONCLUSIVE"
+        }
+    } else if lo > 5.0 {
+        "FAIL"
+    } else if hi <= 5.0 {
+        "PASS"
+    } else {
+        "INCONCLUSIVE"
+    }
+}
+
+/// W0: CPU rollout storage, batching, advantage normalization, and GAE.
+fn bench_w0(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec<f64>) {
+    let t: usize = cfg
+        .get("rollout_t")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(128);
+    let n: usize = cfg.get("n_envs").and_then(|v| v.parse().ok()).unwrap_or(32);
+    let gamma: f32 = cfg
+        .get("gamma")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.99);
+    let lam: f32 = cfg
+        .get("gae_lambda")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.95);
+    let mut rng = Rng::new(seed);
+    let rew: Vec<f32> = (0..n * t).map(|_| rng.uniform(-1.0, 1.0)).collect();
+    let val: Vec<f32> = (0..n * t).map(|_| rng.uniform(-1.0, 1.0)).collect();
+    let done: Vec<f32> = (0..n * t)
+        .map(|i| if i % 64 == 63 { 1.0 } else { 0.0 })
+        .collect();
+
+    let run_once = || {
+        let mut sum = 0.0f32;
+        for e in 0..n {
+            let (mut adv, _ret) = gae(
+                &rew[e * t..(e + 1) * t],
+                &val[e * t..(e + 1) * t],
+                &done[e * t..(e + 1) * t],
+                0.0,
+                gamma,
+                lam,
+            );
+            let mean: f32 = adv.iter().sum::<f32>() / t as f32;
+            let var: f32 = adv.iter().map(|a| (a - mean) * (a - mean)).sum::<f32>() / t as f32;
+            let inv = 1.0 / (var.sqrt() + 1e-8);
+            for a in adv.iter_mut() {
+                *a = (*a - mean) * inv;
+            }
+            sum += adv[0];
+        }
+        std::hint::black_box(sum);
+    };
+
+    let t_cold = Instant::now();
+    run_once();
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+    for _ in 0..5 {
+        run_once();
+    }
+
+    let inner = 200usize;
+    let mut samples = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        let t0 = Instant::now();
+        for _ in 0..inner {
+            run_once();
+        }
+        let s = t0.elapsed().as_secs_f64();
+        samples.push((n * t * inner) as f64 / s);
+    }
+    (cold_ms, samples)
+}
+
+/// W4: Flow velocity ODE sampling (chunks/s, fixed NFE = k_steps).
+fn bench_w4(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec<f64>) {
+    let od: usize = cfg
+        .get("obs_dim")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    let ad: usize = cfg
+        .get("act_dim")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let width: usize = cfg.get("width").and_then(|v| v.parse().ok()).unwrap_or(64);
+    let batch: usize = cfg.get("batch").and_then(|v| v.parse().ok()).unwrap_or(8);
+    let k: usize = cfg.get("k_steps").and_then(|v| v.parse().ok()).unwrap_or(8);
+
+    let t_cold = Instant::now();
+    let mut rng = Rng::new(seed);
+    let vel = VelocityNet::new(&mut rng, od, ad, width);
+    let obs: Vec<f32> = (0..batch * od).map(|_| rng.uniform(-1.0, 1.0)).collect();
+    let _ = std::hint::black_box(vel.euler_sample_batch(&obs, batch, k, &mut rng));
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+    for _ in 0..3 {
+        let _ = std::hint::black_box(vel.euler_sample_batch(&obs, batch, k, &mut rng));
+    }
+    let inner = 4usize;
+    let mut samples = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        let t0 = Instant::now();
+        for _ in 0..inner {
+            let _ = std::hint::black_box(vel.euler_sample_batch(&obs, batch, k, &mut rng));
+        }
+        let s = t0.elapsed().as_secs_f64();
+        samples.push((batch * inner) as f64 / s);
+    }
+    (cold_ms, samples)
+}
+
+fn json_str_field(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\": \"");
+    let rest = json.split(&pat).nth(1)?;
+    Some(rest.split('"').next()?.to_string())
+}
+
+fn json_bool_field(json: &str, key: &str) -> Option<bool> {
+    let pat = format!("\"{key}\": ");
+    let rest = json.split(&pat).nth(1)?;
+    Some(rest.starts_with("true"))
+}
+
+fn json_f64_array(json: &str, key: &str) -> Option<Vec<f64>> {
+    let pat = format!("\"{key}\": [");
+    let rest = json.split(&pat).nth(1)?;
+    let inner = rest.split(']').next()?;
+    inner
+        .split(',')
+        .map(|s| s.trim().parse::<f64>().ok())
+        .collect()
+}
+
+fn cmd_bench(args: &[String]) -> ExitCode {
+    match args.first().map(String::as_str) {
+        Some("run") => {
+            let wl = flag_val(&args[1..], "--workload").unwrap_or_else(|| "W0".to_string());
+            let cfg_path = flag_val(&args[1..], "--config")
+                .unwrap_or_else(|| format!("benchmarks/workloads/{}.toml", wl.to_lowercase()));
+            let seed: u64 = flag_val(&args[1..], "--seed")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(42);
+            let reps: usize = flag_val(&args[1..], "--reps")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(5);
+            let cfg_raw = fs::read_to_string(&cfg_path).unwrap_or_default();
+            let cfg = parse_flat_toml(&cfg_raw);
+            let cfg_hash = fnv1a_hex(cfg_raw.as_bytes());
+            let metric = cfg
+                .get("metric")
+                .cloned()
+                .unwrap_or_else(|| "ops_per_s".to_string());
+            let hib = cfg
+                .get("higher_is_better")
+                .map(|v| v != "false")
+                .unwrap_or(true);
+            let run_id = format!("{}-{}-s{}", wl.to_lowercase(), now_unix(), seed);
+
+            let (status, cold_ms, samples) = match wl.as_str() {
+                "W0" => {
+                    let (c, s) = bench_w0(&cfg, seed, reps);
+                    ("OK", c, s)
+                }
+                "W4" => {
+                    let (c, s) = bench_w4(&cfg, seed, reps);
+                    ("OK", c, s)
+                }
+                _ => ("BLOCKED", 0.0, vec![]),
+            };
+            let med = median(&samples);
+            let cv = cv_pct(&samples);
+            let samp_str: Vec<String> = samples.iter().map(|v| format!("{v:.3}")).collect();
+            let dir = PathBuf::from("artifacts/runs").join(&run_id);
+            fs::create_dir_all(&dir).expect("mkdir artifacts");
+            let mp = dir.join("manifest.json");
+            let body = format!(
+                "{{\n  \"schema_version\": 1,\n  \"run_id\": \"{}\",\n  \"timestamp_unix\": {},\n  \"git_sha\": \"{}\",\n  \"hardware_fingerprint\": \"{}\",\n  \"rustc\": \"{}\",\n  \"workload_id\": \"{}\",\n  \"config_path\": \"{}\",\n  \"config_hash\": \"{}\",\n  \"seed\": {},\n  \"metric\": \"{}\",\n  \"higher_is_better\": {},\n  \"status\": \"{}\",\n  \"cold_ms\": {:.4},\n  \"median\": {:.3},\n  \"cv_pct\": {:.3},\n  \"steady_samples\": [{}]\n}}\n",
+                esc(&run_id), now_unix(), esc(&cmd_out("git", &["rev-parse", "--short", "HEAD"])),
+                esc(&hw_fingerprint()), esc(&cmd_out("rustc", &["--version"])),
+                esc(&wl), esc(&cfg_path), cfg_hash, seed, esc(&metric), hib, status, cold_ms, med, cv, samp_str.join(", ")
+            );
+            fs::write(&mp, body).expect("write manifest");
+            println!("run_id={run_id} workload={wl} status={status} cold_ms={cold_ms:.3} median={med:.1} {metric} cv={cv:.2}% manifest={}", mp.display());
+            ExitCode::SUCCESS
+        }
+        Some("compare") => {
+            let (Some(b), Some(c)) = (
+                flag_val(&args[1..], "--baseline"),
+                flag_val(&args[1..], "--candidate"),
+            ) else {
+                eprintln!("require --baseline <run_id> --candidate <run_id>");
+                return ExitCode::FAILURE;
+            };
+            let bj = fs::read_to_string(
+                PathBuf::from("artifacts/runs")
+                    .join(&b)
+                    .join("manifest.json"),
+            )
+            .expect("read baseline");
+            let cj = fs::read_to_string(
+                PathBuf::from("artifacts/runs")
+                    .join(&c)
+                    .join("manifest.json"),
+            )
+            .expect("read candidate");
+            for field in ["workload_id", "hardware_fingerprint", "config_hash"] {
+                if json_str_field(&bj, field) != json_str_field(&cj, field) {
+                    eprintln!("ERROR: incompatible {field} between {b} and {c}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            let bs = json_f64_array(&bj, "steady_samples").unwrap_or_default();
+            let cs = json_f64_array(&cj, "steady_samples").unwrap_or_default();
+            let hib = json_bool_field(&bj, "higher_is_better").unwrap_or(true);
+            let (eff, lo, hi) = paired_effect_ci(&bs, &cs);
+            let verdict = classify_verdict(lo, hi, hib);
+            println!("{{\"baseline\":\"{b}\",\"candidate\":\"{c}\",\"effect_pct\":{eff:.2},\"ci95\":[{lo:.2},{hi:.2}],\"verdict\":\"{verdict}\"}}");
+            println!("compare {b} vs {c}: effect={eff:+.2}% ci95=[{lo:+.2}%, {hi:+.2}%] verdict={verdict}");
+            if verdict == "FAIL" {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        _ => {
+            usage();
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn run_cmd(prog: &str, args: &[&str]) -> bool {
@@ -123,162 +389,60 @@ fn run_cmd(prog: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-fn cmd_bench(args: &[String]) -> ExitCode {
-    if args.is_empty() {
-        usage();
-        return ExitCode::FAILURE;
-    }
-    match args[0].as_str() {
-        "run" => {
-            let workload = flag_val(&args[1..], "--workload").unwrap_or_else(|| "W0".to_string());
-            let config = flag_val(&args[1..], "--config").unwrap_or_else(|| "none".to_string());
-            let seed: u64 = flag_val(&args[1..], "--seed")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(42);
-            let run_id = format!("{}-{}-s{}", workload.to_lowercase(), now_unix(), seed);
-            let gpu_required = matches!(workload.as_str(), "W3" | "W4" | "W5" | "W6");
-            if gpu_required && !has_nvidia_gpu() && !has_vulkan_gpu() {
-                let p = write_manifest(
-                    &run_id,
-                    &workload,
-                    &config,
-                    seed,
-                    "BLOCKED",
-                    "no GPU detected on host",
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("bench") => cmd_bench(&args[1..]),
+        Some("validate") => match flag_val(&args[1..], "--suite")
+            .as_deref()
+            .unwrap_or("numerical")
+        {
+            "numerical" => {
+                if run_cmd("cargo", &["test", "--workspace", "--release"]) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            "learning" => {
+                println!("BLOCKED: learning suite lands in PE-09/PE-13");
+                ExitCode::SUCCESS
+            }
+            s => {
+                eprintln!("unknown suite: {s}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("profile") => {
+            let tool = flag_val(&args[1..], "--tool").unwrap_or_else(|| "perf".to_string());
+            let ok = Command::new("which")
+                .arg(&tool)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            println!("{}: profiler '{}'", if ok { "OK" } else { "BLOCKED" }, tool);
+            ExitCode::SUCCESS
+        }
+        Some("check") => {
+            let ok = run_cmd("cargo", &["fmt", "--all", "--", "--check"])
+                && run_cmd(
+                    "cargo",
+                    &[
+                        "clippy",
+                        "--workspace",
+                        "--all-targets",
+                        "--",
+                        "-D",
+                        "warnings",
+                    ],
                 )
-                .expect("write manifest");
-                println!(
-                    "BLOCKED: no GPU detected for {} (manifest: {})",
-                    workload,
-                    p.display()
-                );
-                return ExitCode::SUCCESS;
-            }
-            let p = write_manifest(
-                &run_id,
-                &workload,
-                &config,
-                seed,
-                "SCAFFOLD_OK",
-                "PE-00 scaffold manifest; full workload runner lands in PE-01",
-            )
-            .expect("write manifest");
-            println!("wrote manifest: {}", p.display());
-            ExitCode::SUCCESS
-        }
-        "compare" => {
-            let base = match flag_val(&args[1..], "--baseline") {
-                Some(v) => v,
-                None => {
-                    eprintln!("missing --baseline <run_id>");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let cand = match flag_val(&args[1..], "--candidate") {
-                Some(v) => v,
-                None => {
-                    eprintln!("missing --candidate <run_id>");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let bp = PathBuf::from("artifacts/runs")
-                .join(&base)
-                .join("manifest.json");
-            let cp = PathBuf::from("artifacts/runs")
-                .join(&cand)
-                .join("manifest.json");
-            if !bp.exists() || !cp.exists() {
-                eprintln!("missing manifest(s): {} or {}", bp.display(), cp.display());
-                return ExitCode::FAILURE;
-            }
-            println!(
-                "{{\"baseline\":\"{}\",\"candidate\":\"{}\",\"verdict\":\"INCONCLUSIVE\",\"reason\":\"PE-01 paired statistical comparator pending\"}}",
-                base, cand
-            );
-            ExitCode::SUCCESS
-        }
-        _ => {
-            usage();
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn cmd_validate(args: &[String]) -> ExitCode {
-    let suite = flag_val(args, "--suite").unwrap_or_else(|| "numerical".to_string());
-    match suite.as_str() {
-        "numerical" => {
-            if run_cmd("cargo", &["test", "--workspace", "--release"]) {
+                && run_cmd("cargo", &["test", "--workspace"]);
+            if ok {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
             }
         }
-        "learning" => {
-            println!("BLOCKED: learning validation suite lands in PE-09/PE-13");
-            ExitCode::SUCCESS
-        }
-        other => {
-            eprintln!("unknown validate suite: {}", other);
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn cmd_profile(args: &[String]) -> ExitCode {
-    let workload = flag_val(args, "--workload").unwrap_or_else(|| "W0".to_string());
-    let tool = flag_val(args, "--tool").unwrap_or_else(|| "perf".to_string());
-    let available = Command::new("which")
-        .arg(&tool)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !available {
-        println!(
-            "BLOCKED: profiler tool '{}' not found on PATH for {}",
-            tool, workload
-        );
-    } else {
-        println!(
-            "profiler '{}' available for {} (full harness lands in PE-03)",
-            tool, workload
-        );
-    }
-    ExitCode::SUCCESS
-}
-
-fn cmd_check() -> ExitCode {
-    let ok = run_cmd("cargo", &["fmt", "--all", "--", "--check"])
-        && run_cmd(
-            "cargo",
-            &[
-                "clippy",
-                "--workspace",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
-        )
-        && run_cmd("cargo", &["test", "--workspace"]);
-    if ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
-}
-
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
-        usage();
-        return ExitCode::FAILURE;
-    }
-    match args[0].as_str() {
-        "bench" => cmd_bench(&args[1..]),
-        "validate" => cmd_validate(&args[1..]),
-        "profile" => cmd_profile(&args[1..]),
-        "check" => cmd_check(),
         _ => {
             usage();
             ExitCode::FAILURE
@@ -291,7 +455,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn json_escape_handles_quotes_and_slashes() {
-        assert_eq!(json_escape(r#"a"b\c"#), r#"a\"b\\c"#);
+    fn comparator_classifies_pass_fail_inconclusive() {
+        let base = [100.0, 100.0, 100.0, 100.0, 100.0];
+        let good = [110.0, 111.0, 109.0, 112.0, 110.0];
+        let (_, lo, hi) = paired_effect_ci(&base, &good);
+        assert_eq!(classify_verdict(lo, hi, true), "PASS");
+
+        let bad = [90.0, 91.0, 89.0, 92.0, 90.0];
+        let (_, lo, hi) = paired_effect_ci(&base, &bad);
+        assert_eq!(classify_verdict(lo, hi, true), "FAIL");
+
+        let noisy = [90.0, 102.0, 91.0, 101.0, 92.0];
+        let (_, lo, hi) = paired_effect_ci(&base, &noisy);
+        assert_eq!(classify_verdict(lo, hi, true), "INCONCLUSIVE");
+    }
+
+    #[test]
+    fn w0_and_w4_smoke_separate_cold_and_steady() {
+        let cfg = BTreeMap::new();
+        let (c0, s0) = bench_w0(&cfg, 42, 3);
+        assert!(c0 >= 0.0 && s0.len() == 3 && s0.iter().all(|&x| x > 0.0));
+        let (c4, s4) = bench_w4(&cfg, 42, 3);
+        assert!(c4 >= 0.0 && s4.len() == 3 && s4.iter().all(|&x| x > 0.0));
     }
 }

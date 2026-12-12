@@ -1,0 +1,10 @@
+schema_version = 1
+workload_id = "W2"
+kind = "gaussian_ppo"
+env = "halfcheetah"
+n_envs = 64
+rollout_t = 128
+minibatch = 256
+epochs = 4
+metric = "transitions_per_s"
+higher_is_better = true

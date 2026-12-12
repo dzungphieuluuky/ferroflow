@@ -1,0 +1,8 @@
+schema_version = 1
+workload_id = "W1"
+kind = "sim_only"
+env = "halfcheetah"
+n_envs = 16
+steps = 2000
+metric = "env_steps_per_s"
+higher_is_better = true

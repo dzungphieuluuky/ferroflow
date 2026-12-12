@@ -1,0 +1,11 @@
+schema_version = 1
+workload_id = "W0"
+kind = "cpu_storage_gae"
+obs_dim = 64
+act_dim = 16
+rollout_t = 128
+n_envs = 32
+gamma = 0.99
+gae_lambda = 0.95
+metric = "transitions_per_s"
+higher_is_better = true

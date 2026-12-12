@@ -6,7 +6,7 @@ Last updated: 2026-12-12
 | ID | Task | Status | Notes / Evidence |
 |---|---|---|---|
 | PE-00 | Workspace scaffold, pinned toolchain, CI, `STATUS.md`, `xtask` | **Done** | Root workspace `Cargo.toml`, `rust-toolchain.toml` (`1.100.1`), `xtask`, `AGENTS.md`, `experiments/index.jsonl`, `.github/workflows/ci.yml`; `fmt`/`clippy -D warnings`/`test --workspace` green |
-| PE-01 | Workload registry, benchmark runner and comparator | Not started | Next after PE-00 |
+| PE-01 | Workload registry, benchmark runner and comparator | **Done** | `benchmarks/workloads/w0..w7.toml`, `xtask` W0/W4 cold+steady runner, FNV-1a config hash, paired bootstrap 95% CI comparator (`PASS`/`FAIL`/`INCONCLUSIVE`) |
 | PE-02 | Backend feasibility spike (`EXP-001`) | Not started | Prior informal spikes exist in `kaggle/phase4b/` and `rust/src/gpu_backend.rs`; formal W3/W4 parity + ≥5 paired runs pending PE-01 |
 | PE-03 | Profiling/telemetry integration | Not started | Depends on PE-01 |
 | PE-04 | Typed tensor/shape and trajectory storage contract | Not started | Depends on PE-00 |

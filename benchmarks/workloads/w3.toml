@@ -1,0 +1,10 @@
+schema_version = 1
+workload_id = "W3"
+kind = "generative_bc"
+obs_dim = 64
+act_dim = 16
+horizon = 16
+width = 256
+batch = 128
+metric = "chunks_per_s"
+higher_is_better = true

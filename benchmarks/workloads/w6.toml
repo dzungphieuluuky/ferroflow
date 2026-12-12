@@ -1,0 +1,11 @@
+schema_version = 1
+workload_id = "W6"
+kind = "inference_service"
+obs_dim = 64
+act_dim = 16
+horizon = 16
+k_steps = 8
+rate_hz = 20
+requests = 10000
+metric = "p99_ms"
+higher_is_better = false

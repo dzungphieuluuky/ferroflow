@@ -1,0 +1,11 @@
+schema_version = 1
+workload_id = "W4"
+kind = "flow_sampling"
+obs_dim = 64
+act_dim = 16
+horizon = 16
+width = 64
+batch = 8
+k_steps = 8
+metric = "chunks_per_s"
+higher_is_better = true

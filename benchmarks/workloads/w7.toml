@@ -1,0 +1,8 @@
+schema_version = 1
+workload_id = "W7"
+kind = "full_train_eval"
+env = "halfcheetah"
+total_steps = 1000000
+seeds = 5
+metric = "transitions_per_s"
+higher_is_better = true
