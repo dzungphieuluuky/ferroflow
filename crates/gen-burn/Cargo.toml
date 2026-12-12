@@ -23,3 +23,7 @@ ferroflow-runtime = { path = "../ferroflow-runtime", optional = true }
 [[example]]
 name = "burn_lab"
 required-features = ["training"]
+
+[[example]]
+name = "fpo_profile"
+required-features = ["rl", "cpu"]
