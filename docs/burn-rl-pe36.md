@@ -17,3 +17,7 @@ The opt-in gen-burn rl feature provides grouped FPO++ loss with explicit native 
 ## Full CPU actor-critic adapter
 
 BurnFpoBackend imports the native actor/critic initialization, runs external-noise Euler integration, caches matching FPO++ CFM losses through the shared collector, and performs device-resident autodiff, joint actor/critic norm clipping and persistent Adam. The critic reproduces native Pade forward and explicit backward semantics. CPU tests compare 18 consecutive updates across all surrogates and clipped/unclipped modes, including every actor and critic gradient and updated parameter, at FP32 absolute tolerance 1e-5. A real vectorized Pendulum smoke executes 256 transitions and 12 updates, including timeouts and partial minibatches. Artifacts: `/run/media/dung-pham/DATA/personal/ferroflow-pe36/artifacts/runs/pe36-burn-backend-1797084568`. FPO without ++ is explicitly unsupported; host rollout transfers remain. WGPU and long-run learning acceptance pending.
+
+## WGPU hardware smoke
+
+The opt-in WGPU backend passed the same 18 fixed-batch actor/critic gradient and Adam parameter parity checks at the preregistered 1e-4 tolerance and completed 256 actual vectorized Pendulum transitions with 12 updates. See `/run/media/dung-pham/DATA/personal/ferroflow-pe36/artifacts/runs/pe36-burn-wgpu-1797084671` for hardware fingerprint, exact command, input hashes, raw comparisons and numerical summary. This is hardware correctness evidence, not a throughput or long-run learning claim.
