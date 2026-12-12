@@ -27,3 +27,7 @@ required-features = ["training"]
 [[example]]
 name = "fpo_profile"
 required-features = ["rl", "cpu"]
+
+[[example]]
+name = "fpo_learning"
+required-features = ["rl", "cpu"]

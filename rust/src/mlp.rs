@@ -83,6 +83,16 @@ impl Lin {
     pub fn gradients(&self) -> (&[f32], &[f32]) {
         (&self.gw, &self.gb)
     }
+
+    /// Check all parameters, gradients and Adam moments without exposing mutable state.
+    pub fn training_state_is_finite(&self) -> bool {
+        [
+            &self.w, &self.b, &self.gw, &self.gb, &self.mw, &self.mb, &self.vw, &self.vb,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|x| x.is_finite())
+    }
     pub fn grad_norm_sq(&self) -> f32 {
         let mut s = 0.0f32;
         for v in self.gw.iter() {
