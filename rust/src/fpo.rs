@@ -182,9 +182,21 @@ impl VelocityNet {
         rng: &mut Rng,
         scale: f32,
     ) -> Vec<f32> {
-        let mut x: Vec<_> = (0..batch * self.act_dim)
+        let x: Vec<_> = (0..batch * self.act_dim)
             .map(|_| scale * rng.normal())
             .collect();
+        self.decode_from_noise(obs, batch, steps, x)
+    }
+
+    /// Integrate an externally supplied normalized latent without environment clipping.
+    pub fn decode_from_noise(
+        &self,
+        obs: &[f32],
+        batch: usize,
+        steps: usize,
+        mut x: Vec<f32>,
+    ) -> Vec<f32> {
+        assert_eq!(x.len(), batch * self.act_dim);
         let dt = 1.0 / steps as f32;
         let mut t = vec![0.0f32; batch];
         for i in 0..steps {
@@ -369,26 +381,215 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
 pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: bool) -> f32 {
     train(cfg, Envs::Batch(venv, parallel_steps))
 }
+/// One paired set of stochastic CFM targets, in sample-major then MC-major order.
+#[derive(Clone, Copy)]
+pub struct FpoSamples<'a> {
+    pub observations: &'a [f32],
+    pub actions: &'a [f32],
+    pub times: &'a [f32],
+    pub noise: &'a [f32],
+    pub batch_size: usize,
+}
+
+/// Detached old losses, normalized advantages and GAE returns for one update.
+#[derive(Clone, Copy)]
+pub struct FpoBatch<'a> {
+    pub samples: FpoSamples<'a>,
+    pub old_losses: &'a [f32],
+    pub advantages: &'a [f32],
+    pub returns: &'a [f32],
+}
+
+/// Device-specific FPO computation. The driver owns all stochastic draws and environment state.
+pub trait FpoBackend {
+    fn sample_from_noise(
+        &self,
+        observations: &[f32],
+        noise: Vec<f32>,
+        batch: usize,
+        steps: usize,
+    ) -> Vec<f32>;
+    fn values(&self, observations: &[f32], batch: usize) -> Vec<f32>;
+    fn cfm_losses(&self, cfg: &Config, samples: FpoSamples<'_>, frozen: bool) -> Vec<f32>;
+    fn freeze_old(&mut self);
+    fn update(&mut self, cfg: &Config, batch: FpoBatch<'_>, lr: f32);
+}
+
+pub struct NativeFpoBackend {
+    pub velocity: VelocityNet,
+    pub critic: Net,
+    old_velocity: Option<VelocityNet>,
+    adam_t: f32,
+}
+impl NativeFpoBackend {
+    pub fn new(velocity: VelocityNet, critic: Net) -> Self {
+        Self {
+            velocity,
+            critic,
+            old_velocity: None,
+            adam_t: 1.,
+        }
+    }
+}
+impl FpoBackend for NativeFpoBackend {
+    fn sample_from_noise(
+        &self,
+        observations: &[f32],
+        noise: Vec<f32>,
+        batch: usize,
+        steps: usize,
+    ) -> Vec<f32> {
+        self.velocity
+            .decode_from_noise(observations, batch, steps, noise)
+    }
+    fn values(&self, observations: &[f32], batch: usize) -> Vec<f32> {
+        self.critic.forward_eval(observations, batch)
+    }
+    fn cfm_losses(&self, cfg: &Config, samples: FpoSamples<'_>, frozen: bool) -> Vec<f32> {
+        let vel = if frozen {
+            self.old_velocity
+                .as_ref()
+                .expect("freeze old policy before evaluating")
+        } else {
+            &self.velocity
+        };
+        let huber = if cfg.fpo_pp { 0. } else { cfg.huber_delta };
+        cfm_eval(
+            vel,
+            samples.actions,
+            samples.observations,
+            samples.times,
+            samples.noise,
+            samples.batch_size,
+            cfg.num_mc,
+            huber,
+            cfg.fpo_pp,
+        )
+        .0
+    }
+    fn freeze_old(&mut self) {
+        self.old_velocity = Some(self.velocity.clone());
+    }
+    fn update(&mut self, cfg: &Config, batch: FpoBatch<'_>, lr_now: f32) {
+        let FpoSamples {
+            observations: obs_b,
+            actions: act_b,
+            times: t_b,
+            noise: eps_b,
+            batch_size: b,
+        } = batch.samples;
+        let FpoBatch {
+            old_losses: old_l_b,
+            advantages: adv_b,
+            returns: ret_b,
+            ..
+        } = batch;
+        let vel = &mut self.velocity;
+        let critic = &mut self.critic;
+        let m = cfg.num_mc;
+        let ad = vel.act_dim;
+        let huber = if cfg.fpo_pp { 0. } else { cfg.huber_delta };
+        let (new_l_b, diff, vcache) =
+            cfm_eval(vel, act_b, obs_b, t_b, eps_b, b, m, huber, cfg.fpo_pp);
+        let grad_vout = velocity_gradient(cfg, adv_b, old_l_b, &new_l_b, &diff, ad);
+        vel.net.zero_grad();
+        let _ = vel.net.backward(&vcache, b * m, &grad_vout, false);
+        let (vals, ccache) = critic.forward(obs_b, b);
+        let mut grad_v = vec![0.0f32; b];
+        for k in 0..b {
+            grad_v[k] = cfg.vf_coef * (vals[k] - ret_b[k]) / b as f32;
+        }
+        critic.zero_grad();
+        let _ = critic.backward(&ccache, b, &grad_v, false);
+        let norm = (vel.net.grad_norm_sq() + critic.grad_norm_sq()).sqrt();
+        if cfg.max_grad_norm > 0.0 && norm > cfg.max_grad_norm {
+            let sc = cfg.max_grad_norm / norm;
+            vel.net.scale_grad(sc);
+            critic.scale_grad(sc);
+        }
+        vel.net.adam_step(lr_now, self.adam_t);
+        critic.adam_step(lr_now, self.adam_t);
+        self.adam_t += 1.0;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FpoTrainingReport {
+    pub transitions: usize,
+    pub updates: usize,
+    pub average_return: f32,
+    pub training_seconds: f64,
+}
+
+/// Exact full-rollout budget for external backends; initialize from the same native weights.
+pub fn run_with_backend<B: FpoBackend>(
+    cfg: &Config,
+    env: &mut dyn Env,
+    create: impl FnOnce(VelocityNet, Net) -> B,
+    observe: impl FnMut(&B, usize, usize, f32),
+) -> FpoTrainingReport {
+    train_backend(cfg, Envs::Single(env), create, observe, true)
+}
+
+/// Vectorized counterpart; observer sees initial and completed-rollout model states.
+pub fn run_vec_with_backend<B: FpoBackend>(
+    cfg: &Config,
+    venv: &mut crate::vec_env::VecEnv,
+    parallel_steps: bool,
+    create: impl FnOnce(VelocityNet, Net) -> B,
+    observe: impl FnMut(&B, usize, usize, f32),
+) -> FpoTrainingReport {
+    train_backend(
+        cfg,
+        Envs::Batch(venv, parallel_steps),
+        create,
+        observe,
+        true,
+    )
+}
+
 fn train(cfg: &Config, envs: Envs<'_>) -> f32 {
+    train_backend(cfg, envs, NativeFpoBackend::new, |_, _, _, _| {}, false).average_return
+}
+
+fn train_backend<B: FpoBackend>(
+    cfg: &Config,
+    envs: Envs<'_>,
+    create: impl FnOnce(VelocityNet, Net) -> B,
+    mut observe: impl FnMut(&B, usize, usize, f32),
+    exact_budget: bool,
+) -> FpoTrainingReport {
     let (od, ad, n_envs) = envs.shape();
     let bound = envs.bounds();
     let suffix = if envs.single() { "" } else { "(vec)" };
     let mut rng = Rng::new(cfg.seed);
 
-    let mut vel = VelocityNet::new(&mut rng, od, ad, cfg.hidden_dim);
-    let mut critic = Net::new(&mut rng, &[od, 64, 64, 1]);
+    let vel = VelocityNet::new(&mut rng, od, ad, cfg.hidden_dim);
+    let critic = Net::new(&mut rng, &[od, 64, 64, 1]);
+    let mut backend = create(vel, critic);
 
     let m = cfg.num_mc;
     assert!(m > 0 && cfg.integration_steps > 0);
 
     let steps_per_env = cfg.rollout_steps;
     let batch = steps_per_env * n_envs;
+    if exact_budget {
+        assert!(batch > 0 && cfg.minibatch > 0 && cfg.epochs > 0);
+        assert!(
+            cfg.total_steps > 0 && cfg.total_steps.is_multiple_of(batch),
+            "FPO external backend requires complete rollouts"
+        );
+    }
     let total_iters = (cfg.total_steps / batch).max(1);
     let (mut rollout, mut obs) = Collector::start(envs, &mut rng);
     let mut storage =
         TrajectoryStorage::new(RolloutShape::new(steps_per_env, n_envs, od, ad).unwrap());
-    let mut adam_t = 1.0f32;
+    let mut updates = 0usize;
     let start = Instant::now();
+    let mut observer_time = std::time::Duration::ZERO;
+    let t = Instant::now();
+    observe(&backend, 0, 0, 0.);
+    observer_time += t.elapsed();
 
     let mut s_t = vec![0.0f32; if cfg.fpo_pp { batch * m } else { 0 }];
     let mut s_eps = vec![0.0f32; if cfg.fpo_pp { batch * m * ad } else { 0 }];
@@ -398,8 +599,9 @@ fn train(cfg: &Config, envs: Envs<'_>) -> f32 {
         for step in 0..steps_per_env {
             let base = step * n_envs;
             storage.obs[base * od..(base + n_envs) * od].copy_from_slice(&obs);
-            let flow_acts = vel.sample_raw(&obs, n_envs, cfg.integration_steps, &mut rng);
-            let vals = critic.forward_eval(&obs, n_envs);
+            let noise = (0..n_envs * ad).map(|_| rng.normal()).collect();
+            let flow_acts = backend.sample_from_noise(&obs, noise, n_envs, cfg.integration_steps);
+            let vals = backend.values(&obs, n_envs);
             storage.act[base * ad..(base + n_envs) * ad].copy_from_slice(&flow_acts);
             storage.val[base..base + n_envs].copy_from_slice(&vals);
 
@@ -412,16 +614,16 @@ fn train(cfg: &Config, envs: Envs<'_>) -> f32 {
                         s_eps[eps_base + i * ad + d] = rng.normal();
                     }
                 }
-                let (old_l, _, _) = cfm_eval(
-                    &vel,
-                    &flow_acts,
-                    &obs,
-                    &s_t[t_base..t_base + n_envs * m],
-                    &s_eps[eps_base..eps_base + n_envs * m * ad],
-                    n_envs,
-                    m,
-                    0.0,
-                    true,
+                let old_l = backend.cfm_losses(
+                    cfg,
+                    FpoSamples {
+                        observations: &obs,
+                        actions: &flow_acts,
+                        times: &s_t[t_base..t_base + n_envs * m],
+                        noise: &s_eps[eps_base..eps_base + n_envs * m * ad],
+                        batch_size: n_envs,
+                    },
+                    false,
                 );
                 s_cfm_old[t_base..t_base + n_envs * m].copy_from_slice(&old_l);
             }
@@ -435,19 +637,17 @@ fn train(cfg: &Config, envs: Envs<'_>) -> f32 {
             }
             obs = rollout.step(&env_acts, &mut rng, None);
             for (i, last) in &rollout.timeouts {
-                rollout.rewards[*i] += cfg.gamma * critic.forward_eval(last, 1)[0];
+                rollout.rewards[*i] += cfg.gamma * backend.values(last, 1)[0];
             }
             storage.rew[base..base + n_envs].copy_from_slice(&rollout.rewards);
             storage.done[base..base + n_envs].copy_from_slice(&rollout.dones);
         }
         storage
-            .compute_gae(
-                &critic.forward_eval(&obs, n_envs),
-                cfg.gamma,
-                cfg.gae_lambda,
-            )
+            .compute_gae(&backend.values(&obs, n_envs), cfg.gamma, cfg.gae_lambda)
             .unwrap();
-        let old_vel = if cfg.fpo_pp { None } else { Some(vel.clone()) };
+        if !cfg.fpo_pp {
+            backend.freeze_old();
+        }
         let lr_now = cfg.lr * (1.0 - iter as f32 / total_iters as f32);
         let mut order: Vec<usize> = (0..batch).collect();
 
@@ -498,41 +698,34 @@ fn train(cfg: &Config, envs: Envs<'_>) -> f32 {
                 let std_a = var_a.sqrt() + 1e-8;
                 let adv_b: Vec<f32> = raw_adv_b.iter().map(|a| (a - mean_a) / std_a).collect();
 
-                let huber = if cfg.fpo_pp { 0.0 } else { cfg.huber_delta };
-                let sqrt_red = cfg.fpo_pp;
-                if let Some(ref ov) = old_vel {
-                    let (ol, _, _) =
-                        cfm_eval(ov, &act_b, &obs_b, &t_b, &eps_b, b, m, huber, sqrt_red);
-                    old_l_b = ol;
+                let samples = FpoSamples {
+                    observations: &obs_b,
+                    actions: &act_b,
+                    times: &t_b,
+                    noise: &eps_b,
+                    batch_size: b,
+                };
+                if !cfg.fpo_pp {
+                    old_l_b = backend.cfm_losses(cfg, samples, true);
                 }
-                let (new_l_b, diff, vcache) =
-                    cfm_eval(&vel, &act_b, &obs_b, &t_b, &eps_b, b, m, huber, sqrt_red);
-
-                let grad_vout = velocity_gradient(cfg, &adv_b, &old_l_b, &new_l_b, &diff, ad);
-                vel.net.zero_grad();
-                let _ = vel.net.backward(&vcache, b * m, &grad_vout, false);
-
-                let (vals, ccache) = critic.forward(&obs_b, b);
-                let mut grad_v = vec![0.0f32; b];
-                for k in 0..b {
-                    grad_v[k] = cfg.vf_coef * (vals[k] - ret_b[k]) / b as f32;
-                }
-                critic.zero_grad();
-                let _ = critic.backward(&ccache, b, &grad_v, false);
-
-                let norm = (vel.net.grad_norm_sq() + critic.grad_norm_sq()).sqrt();
-                if cfg.max_grad_norm > 0.0 && norm > cfg.max_grad_norm {
-                    let sc = cfg.max_grad_norm / norm;
-                    vel.net.scale_grad(sc);
-                    critic.scale_grad(sc);
-                }
-                vel.net.adam_step(lr_now, adam_t);
-                critic.adam_step(lr_now, adam_t);
-                adam_t += 1.0;
+                backend.update(
+                    cfg,
+                    FpoBatch {
+                        samples,
+                        old_losses: &old_l_b,
+                        advantages: &adv_b,
+                        returns: &ret_b,
+                    },
+                    lr_now,
+                );
+                updates += 1;
                 start_idx = end;
             }
         }
 
+        let t = Instant::now();
+        observe(&backend, (iter + 1) * batch, updates, rollout.average());
+        observer_time += t.elapsed();
         if iter % 5 == 4 || iter + 1 == total_iters {
             let avg = rollout.average();
             let tag = if cfg.fpo_pp { "fpo++" } else { "fpo" };
@@ -543,11 +736,16 @@ fn train(cfg: &Config, envs: Envs<'_>) -> f32 {
                 total_iters,
                 (iter + 1) * batch,
                 avg,
-                start.elapsed().as_secs_f64()
+                start.elapsed().saturating_sub(observer_time).as_secs_f64()
             );
         }
     }
-    rollout.average()
+    FpoTrainingReport {
+        transitions: total_iters * batch,
+        updates,
+        average_return: rollout.average(),
+        training_seconds: start.elapsed().saturating_sub(observer_time).as_secs_f64(),
+    }
 }
 
 #[cfg(test)]
@@ -602,5 +800,58 @@ mod tests {
         cfg.fpo_pp = true;
         let r2 = run(&cfg, &mut env);
         assert!(r2.is_finite());
+    }
+}
+
+#[cfg(test)]
+mod shared_driver_tests {
+    use super::*;
+    use crate::env::Pendulum;
+
+    #[test]
+    fn external_driver_matches_legacy_and_counts_partial_minibatches() {
+        let cfg = Config {
+            total_steps: 256,
+            rollout_steps: 128,
+            minibatch: 48,
+            epochs: 2,
+            hidden_dim: 16,
+            integration_steps: 3,
+            num_mc: 4,
+            group_size: 2,
+            ..Config::default()
+        };
+        let mut observations = Vec::new();
+        let report = run_with_backend(
+            &cfg,
+            &mut Pendulum::new(100),
+            NativeFpoBackend::new,
+            |_, steps, updates, avg| {
+                observations.push((steps, updates));
+                assert!(avg.is_finite());
+            },
+        );
+        let legacy = run(&cfg, &mut Pendulum::new(100));
+        assert_eq!(legacy.to_bits(), report.average_return.to_bits());
+        assert_eq!(observations, [(0, 0), (128, 6), (256, 12)]);
+        assert_eq!(report.transitions, 256);
+        assert_eq!(report.updates, 12);
+    }
+
+    #[test]
+    #[should_panic(expected = "FPO external backend requires complete rollouts")]
+    fn external_driver_rejects_truncated_budget() {
+        let cfg = Config {
+            total_steps: 129,
+            rollout_steps: 128,
+            hidden_dim: 8,
+            ..Config::default()
+        };
+        run_with_backend(
+            &cfg,
+            &mut Pendulum::new(100),
+            NativeFpoBackend::new,
+            |_, _, _, _| {},
+        );
     }
 }

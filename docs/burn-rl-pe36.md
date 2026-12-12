@@ -1,0 +1,11 @@
+# PE-36: environment-driven generative RL
+
+The native crate owns environment resets, rollout storage, terminal/timeout semantics, GAE, external random draws, cached FPO++ old CFM losses, minibatch order, advantage normalization and learning-rate schedule. The backend owns actor/critic forward passes, frozen old-policy inference where required, gradient calculation, joint clipping and Adam.
+
+Preserve legacy native entry-point budget behavior. New external-backend entry points require a positive exact number of full rollouts; reject invalid budgets before collecting transitions. Start with FPO++ (including grouped MC, ASPO/PPO/SPO, squared-error/sqrt(action_dim) reduction and asymmetric clamps). Keep raw flow actions in the objective, clipping and scaling only at the environment boundary. Critic uses the native activation and half-squared value objective. Native Adam epsilon is 1e-5, with shared update counter and combined actor/critic norm clipping. No hidden parameter initialization or RNG changes.
+
+Stage A: same-source native driver extraction, compare fixed native probe traces against Bprev. Stage B: optional Burn adapter, fixed input/gradient/optimizer fixtures and environment smoke on CPU. Stage C: WGPU hardware parity and matched learning/throughput screen. Full independent learning and formal sustained performance gates remain separate.
+
+## Shared driver screen
+
+Twelve fixed native Pendulum probes (seeds 1 and 4; FPO and FPO++; PPO, SPO and ASPO; grouped Monte Carlo targets; partial minibatches; episode timeouts) reproduced all 288 minibatch and model/optimizer state trace hashes and 12 final return bit patterns. The temporary gradient-access instrumentation was removed before production testing. Artifacts: `/run/media/dung-pham/DATA/personal/ferroflow-pe36/artifacts/runs/pe36-shared-driver-1797083534`. Native preservation only; Burn integration and learning acceptance remain open.

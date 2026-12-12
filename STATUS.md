@@ -134,3 +134,9 @@ Implement exact-budget observed PPO while preserving legacy entry points. W7 con
 **PE-35 exact AVX2 screen:** bitwise learning parity on diagnostic seeds 1 and 4; median speedup 1.1873x, below 1.20x screening target. Preserve optional feature and investigate PPO scratch reuse.
 
 **PE-35 scratch screen:** PASS (exploratory), 1.253870x median combined speedup, 1.102695x incremental speedup, all six trajectories bitwise identical to reference. Retain optional exact-cpu and ppo-scratch. Formal acceptance remains open; defer further Gaussian PPO tuning and proceed to PE-36 real generative-policy RL.
+
+### PE-36 Shared generative RL driver (in progress)
+
+Bprev `07af584`. PE-35 screen EXP-029 is recorded but not a generative RL baseline. Hypothesis: share native FPO/FPO++ rollout orchestration with optional Burn actor/critic training while preserving the native reference. Target W3-shaped objective/optimizer parity and W7-style environment-driven learning. First gate: exact native minibatch inputs, parameters, gradients, Adam state and returns before/after extraction on fixed seeded Pendulum probes. Subsequent Burn FP32 gates: max absolute output/gradient error <=1e-5 CPU and <=1e-4 WGPU, identical sampling/target semantics, joint gradient clipping and matched Adam. Learning validation and throughput measured separately, no speedup claim from unit fixtures. Keep native default, CUDA hardware validation blocked locally. Scope fpo.rs, optional gen-burn RL adapter, tests and reproducible benchmark/evaluation harness.
+
+**PE-36 stage A:** Native shared-driver extraction passed 12 fixed trajectory probes and all 288 update trace comparisons. Production workspace formatting, strict Clippy and tests passed. Burn backend not yet integrated.
