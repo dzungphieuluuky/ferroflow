@@ -25,3 +25,19 @@ The opt-in WGPU backend passed the same 18 fixed-batch actor/critic gradient and
 ## Phase diagnosis protocol (preregistered)
 
 Compare native, Burn Flex and integrated WGPU with the same shared FPO++ driver, seed 42, Pendulum horizon 200, 16/64 parallel lanes, 64 steps per rollout, minibatch 256, two epochs, MC 8/group 2, width 64, Euler K=10 and learning rate 0.002. Run four complete rollouts in each independent process; report the first separately as startup and the remaining three as a diagnostic window. Time sampling, critic predictions, old CFM loss evaluation, completed updates (fenced mode), explicit boundary synchronization and residual driver work. WGPU 64-lane unfenced control preserves ordinary update execution; its individual phase times may attribute earlier queued GPU work to a later readback/fence, so only total completed wall time is comparable to fenced execution. No learning acceptance or formal speedup claim: one seed and one process per case, short warmup, no confidence intervals. All models and algorithm semantics are unchanged.
+
+## Phase diagnosis results (EXP-030)
+
+| Backend | Envs | Per-update fence | Transitions/s | vs native |
+|---|---:|---|---:|---:|
+| native | 16 | fenced | 9995.54 | 1.0000x |
+| flex | 16 | fenced | 13677.25 | 1.3683x |
+| wgpu | 16 | fenced | 2472.30 | 0.2473x |
+| native | 64 | fenced | 9792.94 | 1.0000x |
+| flex | 64 | fenced | 14712.20 | 1.5023x |
+| wgpu | 64 | fenced | 5995.43 | 0.6122x |
+| wgpu | 64 | unfenced | 6567.97 | 0.6707x |
+
+Flex updates dominate 65.87% of 64-lane training time. WGPU fenced updates take 52.32%, and sampling plus critic predictions take 39.17%. Removing per-update fencing yields a 9.55% throughput increase for the single 64-lane WGPU diagnostic. Flex is the leading experimental CPU candidate, not a new default. No formal speedup, non-inferiority or release claim: one process and one seed per case, sub-three-second measurement windows, short warmup, no confidence intervals.
+
+Artifacts: `artifacts/runs/pe36-phase-profile-1797084927`.

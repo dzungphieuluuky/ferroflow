@@ -146,3 +146,5 @@ Bprev `07af584`. PE-35 screen EXP-029 is recorded but not a generative RL baseli
 **PE-36 stage C:** Burn FPO++ actor-critic adapter passed CPU fixed-batch gradient/Adam parity and actual vectorized Pendulum smoke. Optional feature only. WGPU hardware parity, matched multi-seed learning and sustained throughput remain open.
 
 **PE-36 stage D:** Integrated WGPU fixed-batch numerical parity and real environment smoke passed. Matched independent multi-seed learning, performance profiling and CUDA validation remain open.
+
+**PE-36 stage E:** EXP-030 completed all seven diagnostic cases. At 64 lanes, Flex 14,712/s vs native 9,793/s and unfenced WGPU 6,568/s. Flex is the leading experimental backend; no promotion or accepted speedup. Proceed to independent held-out learning evaluation.
