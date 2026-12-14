@@ -2,6 +2,13 @@
 
 FerroFlow is a pure-Rust workspace for training reinforcement learning agents, fine-tuning generative flow policies, and serving low-latency action chunks across CPU and GPU backends (AMD Radeon via WGPU/Vulkan, NVIDIA CUDA, and portable CPU via [Burn](https://burn.dev)).
 
+## Learning health
+
+Run the [Burn FPO++ and PPO audit](docs/learning-health-pe39.md) before evaluating execution changes. It records held-out returns, optimizer diagnostics and time to a fixed return on analytic Pendulum.
+
+Use the [Colab CPU procedure](docs/learning-health-pe39.md#colab-cpu-reproduction) to train remotely with the Rust release executable.
+See the [PPO comparison](docs/ppo-parity-pe40.md) for the pinned LeanRL, CleanRL and Stable-Baselines3 implementations and the Rust return check.
+
 ## Train with Burn (CPU / AMD Radeon / NVIDIA CUDA)
 
 `crates/gen-burn` provides differentiable flow, diffusion, and policy objectives on Burn 0.22 with runtime device dispatch and FFIF export for native rollout collection. See [crates/gen-burn/README.md](crates/gen-burn/README.md).

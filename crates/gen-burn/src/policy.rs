@@ -1,5 +1,8 @@
 use burn::{module::Param, nn::Linear, prelude::*, tensor::activation::silu};
-use ferroflow_runtime::{EngineError, FlowInferencePolicy, InferenceLayer, Layout, ModelRunner};
+use ferroflow_runtime::{
+    check_buffers, time_frequencies, validate_model, EngineError, FlowInferencePolicy,
+    InferenceLayer, Layout, ModelRunner, TIME_DIM,
+};
 
 /// External-noise sampling, independent of access to a differentiable field.
 pub trait GenerativePolicy {
@@ -68,27 +71,7 @@ fn values<const D: usize>(t: Tensor<D>) -> Vec<f32> {
 impl FlowMlp {
     /// Import a validated FFIF checkpoint without changing the initialization.
     pub fn from_ffif(p: &FlowInferencePolicy, device: &Device) -> Result<Self, EngineError> {
-        if p.obs_dim == 0 || p.chunk_dim == 0 || p.layers.is_empty() {
-            return Err(EngineError::Layout);
-        }
-        let mut width = p
-            .obs_dim
-            .checked_add(p.chunk_dim)
-            .and_then(|w| w.checked_add(8))
-            .ok_or(EngineError::Layout)?;
-        for l in &p.layers {
-            if l.in_dim != width
-                || l.out_dim == 0
-                || l.in_dim.checked_mul(l.out_dim) != Some(l.w.len())
-                || l.b.len() != l.out_dim
-            {
-                return Err(EngineError::Layout);
-            }
-            width = l.out_dim;
-        }
-        if width != p.chunk_dim {
-            return Err(EngineError::Layout);
-        }
+        validate_model(p, 1)?;
         let layers = p
             .layers
             .iter()
@@ -108,13 +91,11 @@ impl FlowMlp {
                 }
             })
             .collect();
-        let freqs: [f32; 4] =
-            std::array::from_fn(|i| ((2 * i) as f32 * -10_000f32.ln() / 8.).exp());
         Ok(Self {
             layers,
             observation: p.obs_dim,
             latent: p.chunk_dim,
-            frequencies: Tensor::from_data([freqs], device),
+            frequencies: Tensor::from_data([time_frequencies()], device),
         })
     }
     /// Snapshot trained FP32 parameters for the native CPU or resident Vulkan runner.
@@ -140,7 +121,7 @@ impl FlowMlp {
         }
     }
     pub fn forward(&self, mut packed: Tensor<2>) -> Tensor<2> {
-        assert_eq!(packed.dims()[1], self.observation + 8 + self.latent);
+        assert_eq!(packed.dims()[1], self.observation + TIME_DIM + self.latent);
         let (last, hidden) = self.layers.split_last().unwrap();
         for l in hidden {
             packed = silu(l.forward(packed));
@@ -164,6 +145,39 @@ impl FlowMlp {
     }
 }
 impl FlowMlp {
+    fn embed_time(&self, t: Tensor<1>) -> [Tensor<2>; 2] {
+        let [n] = t.dims();
+        let phase = t.reshape([n, 1]) * self.frequencies.clone() * std::f32::consts::TAU;
+        [phase.clone().sin(), phase.cos()]
+    }
+
+    /// Freeze weights and cache the fixed Euler schedule on the inference device.
+    /// Rebuild after training or changing batch size, device or step count.
+    /// Limit cached FP32 features to 64 MiB and bound the per-step tensor handles.
+    pub fn prepare_euler(&self, batch: usize, steps: usize) -> Result<PreparedEuler, EngineError> {
+        if batch == 0
+            || !(1..=65536).contains(&steps)
+            || batch
+                .checked_mul(steps)
+                .and_then(|n| n.checked_mul(TIME_DIM))
+                .is_none_or(|n| n > 1 << 24)
+        {
+            return Err(EngineError::Layout);
+        }
+        let model = self.valid();
+        let device = model.frequencies.device();
+        let dt = 1. / steps as f32;
+        let times = (0..steps)
+            .map(|i| model.embed_time(Tensor::full([batch], i as f32 * dt, &device)))
+            .collect();
+        Ok(PreparedEuler {
+            model,
+            times,
+            batch,
+            dt,
+        })
+    }
+
     pub(crate) fn pack_input(
         &self,
         x: Tensor<3>,
@@ -174,16 +188,17 @@ impl FlowMlp {
         assert_eq!(h * d, self.latent);
         assert_eq!(condition.dims(), [n, self.observation]);
         assert_eq!(t.dims(), [n]);
-        let phase = t.reshape([n, 1]) * self.frequencies.clone() * std::f32::consts::TAU;
-        Tensor::cat(
-            vec![
-                x.reshape([n, h * d]),
-                phase.clone().sin(),
-                phase.cos(),
-                condition.clone(),
-            ],
-            1,
-        )
+        self.pack_features(x, self.embed_time(t), condition)
+    }
+
+    fn pack_features(
+        &self,
+        x: Tensor<3>,
+        [sin, cos]: [Tensor<2>; 2],
+        condition: &Tensor<2>,
+    ) -> Tensor<2> {
+        let [n, h, d] = x.dims();
+        Tensor::cat(vec![x.reshape([n, h * d]), sin, cos, condition.clone()], 1)
     }
 }
 impl VelocityField for FlowMlp {
@@ -216,14 +231,8 @@ impl ModelRunner for BurnRunner {
     }
     fn evaluate(&mut self, rows: usize, input: &[f32], out: &mut [f32]) -> Result<(), EngineError> {
         let l = self.layout;
-        let width = l.latent + 8 + l.observation;
-        if rows == 0
-            || rows > l.batch
-            || rows.checked_mul(width) != Some(input.len())
-            || rows.checked_mul(l.latent) != Some(out.len())
-        {
-            return Err(EngineError::Layout);
-        }
+        check_buffers(l, rows, input, out)?;
+        let width = l.latent + TIME_DIM + l.observation;
         let device = self.model.layers[0].weight.val().device();
         let x = Tensor::from_data(TensorData::new(input.to_vec(), [rows, width]), &device);
         let y = self.model.forward(x).into_data();
@@ -232,5 +241,28 @@ impl ModelRunner for BurnRunner {
                 .map_err(|e| EngineError::Runner(format!("{e:?}")))?,
         );
         Ok(())
+    }
+}
+
+/// Inference snapshot for repeated fixed-shape requests. Inputs and output stay on device.
+pub struct PreparedEuler {
+    model: FlowMlp,
+    times: Vec<[Tensor<2>; 2]>,
+    batch: usize,
+    dt: f32,
+}
+
+impl PreparedEuler {
+    pub fn sample(&self, condition: &Tensor<2>, mut x: Tensor<3>) -> Tensor<3> {
+        let [n, h, d] = x.dims();
+        assert_eq!(n, self.batch);
+        assert_eq!(h * d, self.model.latent);
+        assert_eq!(condition.dims(), [n, self.model.observation]);
+        for time in &self.times {
+            let input = self.model.pack_features(x.clone(), time.clone(), condition);
+            let v = self.model.forward(input).reshape([n, h, d]);
+            x = x + v * self.dt;
+        }
+        x
     }
 }

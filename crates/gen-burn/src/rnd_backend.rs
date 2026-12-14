@@ -1,0 +1,209 @@
+//! Random Network Distillation: frozen target, trainable predictor and
+//! intrinsic novelty scores. This component can be attached to on-policy
+//! reward collection; it is not itself a complete actor-critic algorithm.
+use crate::{
+    ddpg_backend::Network,
+    fpo_backend::{read, upload},
+    rnd_prediction_loss,
+};
+use burn::{
+    optim::{AdamConfig, GradientsParams, ModuleOptimizer},
+    prelude::*,
+};
+use ferroflow::env::Rng;
+
+#[derive(Debug, Clone, Copy)]
+pub struct RndHealth {
+    pub predictor_mse: f32,
+    /// Mean novelty on the same observations after the predictor step.
+    pub novelty_mean: f32,
+}
+pub struct BurnRnd {
+    predictor: Network,
+    fixed_target: Network,
+    optimizer: ModuleOptimizer,
+    device: Device,
+    obs_dim: usize,
+    feature_dim: usize,
+}
+impl BurnRnd {
+    pub fn new(
+        rng: &mut Rng,
+        obs_dim: usize,
+        features: usize,
+        hidden: usize,
+        device: &Device,
+    ) -> Self {
+        assert!(obs_dim > 0 && features > 0 && hidden > 0);
+        let d = device.clone().autodiff();
+        let predictor = Network::new(rng, &[obs_dim, hidden, hidden, features], &d).train();
+        let fixed_target = Network::new(rng, &[obs_dim, hidden, hidden, features], &d).valid();
+        Self {
+            predictor,
+            fixed_target,
+            optimizer: AdamConfig::new().init(),
+            device: d,
+            obs_dim,
+            feature_dim: features,
+        }
+    }
+    /// Mean squared feature surprise for each state (nonnegative, unnormalized).
+    pub fn intrinsic_rewards(&self, observations: &[f32]) -> Vec<f32> {
+        assert!(!observations.is_empty() && observations.len().is_multiple_of(self.obs_dim));
+        let b = observations.len() / self.obs_dim;
+        let x = upload(observations, [b, self.obs_dim], &self.device);
+        let prediction = self.predictor.valid().forward(x.clone());
+        let fixed = self.fixed_target.forward(x);
+        let novelty = (prediction - fixed).square().sum_dim(1) / self.feature_dim as f32;
+        read(novelty.reshape([b]))
+    }
+    /// Update predictor only. The target's parameter IDs and values never change.
+    pub fn update(&mut self, observations: &[f32], learning_rate: f32) -> RndHealth {
+        let predictor_mse = self.update_predictor(observations, learning_rate);
+        let novel = self.intrinsic_rewards(observations);
+        RndHealth {
+            predictor_mse,
+            novelty_mean: novel.iter().sum::<f32>() / novel.len() as f32,
+        }
+    }
+    fn update_predictor(&mut self, observations: &[f32], learning_rate: f32) -> f32 {
+        assert!(learning_rate.is_finite() && learning_rate > 0.);
+        assert!(!observations.is_empty() && observations.len().is_multiple_of(self.obs_dim));
+        let b = observations.len() / self.obs_dim;
+        let x = upload(observations, [b, self.obs_dim], &self.device);
+        let fixed = self.fixed_target.forward(x.clone());
+        let predicted = self.predictor.forward(x);
+        let loss = rnd_prediction_loss(predicted, fixed);
+        let loss_value = loss.clone().into_scalar::<f32>();
+        assert!(loss_value.is_finite(), "RND predictor MSE nonfinite");
+        let grads = GradientsParams::from_grads(loss.backward(), &self.predictor);
+        self.predictor = self
+            .optimizer
+            .step(learning_rate as f64, self.predictor.clone(), grads);
+        loss_value
+    }
+}
+
+/// PPO with trainable RND predictor, frozen novelty target, and positive
+/// intrinsic bonus added to each collected transition before GAE.
+#[derive(Clone)]
+pub struct RndPpoConfig {
+    pub ppo: ferroflow::ppo::Config,
+    pub predictor_hidden: usize,
+    pub feature_dim: usize,
+    pub predictor_learning_rate: f32,
+    pub intrinsic_weight: f32,
+    pub max_intrinsic_reward: f32,
+}
+impl Default for RndPpoConfig {
+    fn default() -> Self {
+        Self {
+            ppo: ferroflow::ppo::Config::default(),
+            predictor_hidden: 64,
+            feature_dim: 32,
+            predictor_learning_rate: 3e-4,
+            intrinsic_weight: 0.05,
+            max_intrinsic_reward: 10.,
+        }
+    }
+}
+
+/// Online RND + continuous PPO. Learning is reserved for the Colab CPU run.
+pub fn run_burn_rnd_ppo(
+    cfg: &RndPpoConfig,
+    venv: &mut ferroflow::vec_env::VecEnv,
+    device: &Device,
+) -> f32 {
+    run_burn_rnd_ppo_observed(cfg, venv, device, |_, _, _, _| {})
+}
+
+/// RND-PPO snapshots report observed PPO plus predictor optimizer calls.
+pub fn run_burn_rnd_ppo_observed(
+    cfg: &RndPpoConfig,
+    venv: &mut ferroflow::vec_env::VecEnv,
+    device: &Device,
+    mut observe: impl FnMut(&crate::BurnPpoBackend, usize, usize, f32),
+) -> f32 {
+    assert!(cfg.predictor_hidden > 0 && cfg.feature_dim > 0);
+    assert!(cfg.predictor_learning_rate.is_finite() && cfg.predictor_learning_rate > 0.);
+    assert!(cfg.intrinsic_weight.is_finite() && cfg.intrinsic_weight >= 0.);
+    assert!(cfg.max_intrinsic_reward.is_finite() && cfg.max_intrinsic_reward > 0.);
+    let mut rng = Rng::new(cfg.ppo.seed);
+    let rollout = ferroflow::backend::StdBackend::new(
+        &mut rng,
+        venv.obs_dim(),
+        venv.act_dim(),
+        venv.act_bound(),
+    );
+    let mut backend = crate::BurnPpoBackend::new(rollout, device);
+    let mut rnd = BurnRnd::new(
+        &mut rng,
+        venv.obs_dim(),
+        cfg.feature_dim,
+        cfg.predictor_hidden,
+        device,
+    );
+    let predictor_updates = std::cell::Cell::new(0usize);
+    let predictor_loss = std::cell::Cell::new(0.0f32);
+    let mut ppo_updates = 0usize;
+    let mut ppo_loss = 0.0f32;
+    ferroflow::ppo::run_vec_with_backend_and_intrinsic_observed(
+        &cfg.ppo,
+        venv,
+        &mut backend,
+        &mut rng,
+        |observations, count| {
+            let novelty = rnd.intrinsic_rewards(observations);
+            assert_eq!(novelty.len(), count);
+            let bonuses = novelty
+                .iter()
+                .map(|x| (x * cfg.intrinsic_weight).clamp(0., cfg.max_intrinsic_reward))
+                .collect();
+            // Updating the predictor changes future novelty estimates but
+            // never changes the bonus already attached to this transition.
+            predictor_loss.set(rnd.update_predictor(observations, cfg.predictor_learning_rate));
+            predictor_updates.set(predictor_updates.get() + 1);
+            bonuses
+        },
+        |backend, steps, _| {
+            for health in backend.take_health() {
+                assert!(health.actor.is_finite() && health.critic.is_finite());
+                assert!(health.actor_grad.is_finite() && health.critic_grad.is_finite());
+                ppo_loss = health.actor + health.critic;
+                ppo_updates += 1;
+            }
+            observe(
+                backend,
+                steps,
+                ppo_updates + predictor_updates.get(),
+                ppo_loss + predictor_loss.get(),
+            );
+        },
+    )
+}
+
+#[cfg(all(test, feature = "cpu"))]
+mod tests {
+    use super::*;
+    #[test]
+    fn rnd_predictor_trains_and_frozen_target_does_not_change() {
+        let mut r = Rng::new(23);
+        let mut rnd = BurnRnd::new(&mut r, 3, 8, 16, &Device::flex());
+        let observations = [0.3, -0.2, 1., 0.1, 0.6, -0.7, -0.8, 0.2, 0.4];
+        let before = rnd.intrinsic_rewards(&observations);
+        let old = read(rnd.fixed_target.layers[0].weight.val());
+        for _ in 0..18 {
+            let health = rnd.update(&observations, 1e-3);
+            let post = rnd.intrinsic_rewards(&observations);
+            assert_eq!(
+                health.novelty_mean,
+                post.iter().sum::<f32>() / post.len() as f32
+            );
+            assert!(health.predictor_mse.is_finite() && health.novelty_mean.is_finite());
+        }
+        let after = rnd.intrinsic_rewards(&observations);
+        assert!(after.iter().sum::<f32>() < before.iter().sum::<f32>());
+        assert_eq!(read(rnd.fixed_target.layers[0].weight.val()), old);
+        assert!(after.iter().all(|v| *v >= 0.));
+    }
+}

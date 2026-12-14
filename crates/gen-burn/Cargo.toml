@@ -10,6 +10,7 @@ default = []
 training = ["dep:burn", "dep:ferroflow-runtime"]
 rl = ["training", "dep:ferroflow"]
 cpu = ["training", "burn/flex"]
+cubecl-cpu = ["training", "burn/cpu"]
 wgpu = ["training", "burn/wgpu"]
 vulkan = ["training", "burn/vulkan"]
 rocm = ["training", "burn/rocm"]
@@ -28,4 +29,16 @@ required-features = ["training"]
 
 [[example]]
 name = "fpo_gpu_learning"
+required-features = ["rl", "cpu"]
+
+[[example]]
+name = "learning_health"
+required-features = ["rl", "cpu"]
+
+[[example]]
+name = "pe41_baselines"
+required-features = ["rl", "cpu"]
+
+[[example]]
+name = "pe41_health"
 required-features = ["rl", "cpu"]

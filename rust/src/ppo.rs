@@ -79,6 +79,44 @@ impl Default for Config {
     }
 }
 
+impl Config {
+    /// Reject invalid or unrepresentable PPO schedules before collecting data.
+    pub fn validate(&self, n_envs: usize) -> Result<(), String> {
+        if n_envs == 0 || self.rollout_steps == 0 || self.minibatch == 0 || self.epochs == 0 {
+            return Err(
+                "PPO environment count, rollout, minibatch and epochs must be positive".into(),
+            );
+        }
+        if self.total_steps == 0 || !self.total_steps.is_multiple_of(n_envs) {
+            return Err(
+                "PPO total_steps must be positive and divisible by environment count".into(),
+            );
+        }
+        self.rollout_steps
+            .checked_mul(n_envs)
+            .ok_or("PPO rollout batch size overflow")?;
+        if !self.lr.is_finite()
+            || self.lr <= 0.0
+            || !self.gamma.is_finite()
+            || !(0.0..=1.0).contains(&self.gamma)
+            || !self.gae_lambda.is_finite()
+            || !(0.0..=1.0).contains(&self.gae_lambda)
+            || !self.clip.is_finite()
+            || !(0.0..1.0).contains(&self.clip)
+            || !self.vf_coef.is_finite()
+            || self.vf_coef < 0.0
+            || !self.ent_coef.is_finite()
+            || self.ent_coef < 0.0
+            || !self.max_grad_norm.is_finite()
+            || self.max_grad_norm < 0.0
+            || self.target_kl.is_some_and(|v| !v.is_finite() || v <= 0.0)
+        {
+            return Err("PPO hyperparameters must be finite and within supported ranges".into());
+        }
+        Ok(())
+    }
+}
+
 struct RewardNormalizer {
     mean: f64,
     var: f64,
@@ -170,7 +208,7 @@ pub fn run_with_backend<B: PolicyBackend>(
     backend: &mut B,
     rng: &mut Rng,
 ) -> f32 {
-    train(cfg, Envs::Single(env), backend, rng)
+    train(cfg, Envs::Single(env), backend, rng, |_, _, _| {})
 }
 
 // Batched PPO over a VecEnv. cfg.rollout_steps is steps per env per
@@ -188,10 +226,103 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
     backend: &mut B,
     rng: &mut Rng,
 ) -> f32 {
-    train(cfg, Envs::Batch(venv, cfg.parallel_steps), backend, rng)
+    run_vec_observed(cfg, venv, backend, rng, |_, _, _| {})
 }
-fn train<B: PolicyBackend>(cfg: &Config, envs: Envs<'_>, backend: &mut B, rng: &mut Rng) -> f32 {
+
+/// Report the initial policy and each complete rollout without consuming trainer RNG.
+pub fn run_vec_observed<B: PolicyBackend>(
+    cfg: &Config,
+    venv: &mut crate::vec_env::VecEnv,
+    backend: &mut B,
+    rng: &mut Rng,
+    observe: impl FnMut(&B, usize, f32),
+) -> f32 {
+    train(
+        cfg,
+        Envs::Batch(venv, cfg.parallel_steps),
+        backend,
+        rng,
+        observe,
+    )
+}
+/// A2C: n-step GAE rollout, one synchronous full-batch update, no policy
+/// clipping, constant learning rate, and no advantage normalization.
+pub fn run_vec_a2c_observed<B: PolicyBackend>(
+    cfg: &Config,
+    venv: &mut crate::vec_env::VecEnv,
+    backend: &mut B,
+    rng: &mut Rng,
+    observe: impl FnMut(&B, usize, f32),
+) -> f32 {
+    train_impl(
+        cfg,
+        Envs::Batch(venv, cfg.parallel_steps),
+        backend,
+        rng,
+        observe,
+        true,
+        None,
+    )
+}
+
+fn train<B: PolicyBackend>(
+    cfg: &Config,
+    envs: Envs<'_>,
+    backend: &mut B,
+    rng: &mut Rng,
+    observe: impl FnMut(&B, usize, f32),
+) -> f32 {
+    train_impl(cfg, envs, backend, rng, observe, false, None)
+}
+
+/// PPO with an opt-in state-novelty reward hook. Called before each environment
+/// step with the current observation batch; return one intrinsic bonus per env.
+/// By default PPO does not allocate or evaluate intrinsic rewards.
+pub fn run_vec_with_backend_and_intrinsic_observed<B: PolicyBackend>(
+    cfg: &Config,
+    venv: &mut crate::vec_env::VecEnv,
+    backend: &mut B,
+    rng: &mut Rng,
+    mut intrinsic: impl FnMut(&[f32], usize) -> Vec<f32>,
+    observe: impl FnMut(&B, usize, f32),
+) -> f32 {
+    train_impl(
+        cfg,
+        Envs::Batch(venv, cfg.parallel_steps),
+        backend,
+        rng,
+        observe,
+        false,
+        Some(&mut intrinsic),
+    )
+}
+
+fn add_intrinsic_rewards(rewards: &mut [f32], bonuses: &[f32]) {
+    assert_eq!(
+        rewards.len(),
+        bonuses.len(),
+        "intrinsic reward shape mismatch"
+    );
+    for (reward, &bonus) in rewards.iter_mut().zip(bonuses) {
+        assert!(bonus.is_finite() && bonus >= 0., "invalid intrinsic reward");
+        *reward += bonus;
+    }
+}
+
+type IntrinsicRewardHook<'a> = dyn FnMut(&[f32], usize) -> Vec<f32> + 'a;
+
+fn train_impl<B: PolicyBackend>(
+    cfg: &Config,
+    envs: Envs<'_>,
+    backend: &mut B,
+    rng: &mut Rng,
+    mut observe: impl FnMut(&B, usize, f32),
+    a2c: bool,
+    mut intrinsic: Option<&mut IntrinsicRewardHook<'_>>,
+) -> f32 {
     let (od, ad, n_envs) = envs.shape();
+    cfg.validate(n_envs)
+        .unwrap_or_else(|e| panic!("invalid PPO config: {e}"));
     let single = envs.single();
     assert_eq!(backend.obs_dim(), od, "backend obs dim mismatch");
     assert_eq!(backend.act_dim(), ad, "backend act dim mismatch");
@@ -201,18 +332,40 @@ fn train<B: PolicyBackend>(cfg: &Config, envs: Envs<'_>, backend: &mut B, rng: &
             .expect("load checkpoint");
     }
     let (mut rollout, mut obs) = Collector::start(envs, rng);
-    let steps_per_env = cfg.rollout_steps;
-    let batch = steps_per_env * n_envs;
-    let total_iters = cfg.total_steps / batch;
+    let full_batch = cfg.rollout_steps * n_envs;
+    if a2c {
+        assert!(
+            cfg.epochs == 1 && cfg.minibatch >= full_batch,
+            "A2C requires exactly one update over a full rollout"
+        );
+        assert!(
+            cfg.target_kl.is_none() && !cfg.clip_vloss,
+            "A2C does not use PPO clipping or target KL"
+        );
+    }
+    let total_iters = (cfg.total_steps / n_envs).div_ceil(cfg.rollout_steps);
     let mut global = 0usize;
     let mut rew_norm = RewardNormalizer::new(n_envs, cfg.gamma);
     let mut storage =
-        TrajectoryStorage::new(RolloutShape::new(steps_per_env, n_envs, od, ad).unwrap());
-    let mut mb_scratch = MinibatchScratch::new(cfg.minibatch.min(batch), od, ad);
-    let mut order: Vec<usize> = (0..batch).collect();
+        TrajectoryStorage::new(RolloutShape::new(cfg.rollout_steps, n_envs, od, ad).unwrap());
+    let mut mb_scratch = MinibatchScratch::new(cfg.minibatch.min(full_batch), od, ad);
+    let mut order: Vec<usize> = (0..full_batch).collect();
     let (mut logps, mut vals) = (vec![0.], vec![0.]);
     let start = Instant::now();
+    observe(backend, 0, 0.);
     for iter in 0..total_iters {
+        let remaining_per_env = (cfg.total_steps - global) / n_envs;
+        let steps_per_env = remaining_per_env.min(cfg.rollout_steps);
+        let batch = steps_per_env * n_envs;
+        if storage.shape.steps != steps_per_env {
+            // Only the final partial rollout changes shape; full updates reuse scratch.
+            storage =
+                TrajectoryStorage::new(RolloutShape::new(steps_per_env, n_envs, od, ad).unwrap());
+        }
+        if order.len() != batch {
+            order.clear();
+            order.extend(0..batch);
+        }
         for step in 0..steps_per_env {
             // Scalar backends may implement act and act_batch differently.
             let actions;
@@ -221,7 +374,13 @@ fn train<B: PolicyBackend>(cfg: &Config, envs: Envs<'_>, backend: &mut B, rng: &
             } else {
                 (actions, logps, vals) = backend.act_batch(rng, &obs, n_envs);
             }
+            // Evaluate novelty on the pre-step observation, never on the
+            // auto-reset observation returned after a terminal transition.
+            let bonuses = intrinsic.as_mut().map(|hook| hook(&obs, n_envs));
             let next = rollout.step(&actions, rng, None);
+            if let Some(bonuses) = bonuses {
+                add_intrinsic_rewards(&mut rollout.rewards, &bonuses);
+            }
             if cfg.norm_reward {
                 for (i, r) in rollout.rewards.iter_mut().enumerate() {
                     *r = rew_norm.normalize(i, *r, rollout.dones[i] == 1.);
@@ -252,8 +411,13 @@ fn train<B: PolicyBackend>(cfg: &Config, envs: Envs<'_>, backend: &mut B, rng: &
         storage
             .compute_gae(&last_values, cfg.gamma, cfg.gae_lambda)
             .unwrap();
-        let lr_now = cfg.lr * (1.0 - iter as f32 / total_iters as f32);
+        let lr_now = if a2c {
+            cfg.lr
+        } else {
+            cfg.lr * (1.0 - iter as f32 / total_iters as f32)
+        };
         let params = PpoUpdateParams {
+            a2c,
             lr: lr_now,
             clip: cfg.clip,
             vf_coef: cfg.vf_coef,
@@ -267,7 +431,7 @@ fn train<B: PolicyBackend>(cfg: &Config, envs: Envs<'_>, backend: &mut B, rng: &
             let mut kl_sum = 0.0f32;
             let mut mb_count = 0usize;
             while start_idx != batch {
-                let end = (start_idx + cfg.minibatch).min(batch);
+                let end = start_idx.saturating_add(cfg.minibatch).min(batch);
                 let mb = &order[start_idx..end];
                 let st = update_minibatch(backend, &storage, &mut mb_scratch, mb, &params);
                 kl_sum += st.approx_kl;
@@ -280,6 +444,7 @@ fn train<B: PolicyBackend>(cfg: &Config, envs: Envs<'_>, backend: &mut B, rng: &
                 }
             }
         }
+        observe(backend, global, rollout.average());
         if iter % 10 == 9 || iter + 1 == total_iters {
             let mean_ret = rollout.average();
             let v_mse: f32 = storage
@@ -337,15 +502,17 @@ fn update_minibatch<B: PolicyBackend>(
         sc.ret[k] = st.ret[i];
     }
     let adv_b = &mut sc.adv[..b];
-    let mean_a: f32 = adv_b.iter().sum::<f32>() / b as f32;
-    let var_a: f32 = adv_b
-        .iter()
-        .map(|a| (a - mean_a) * (a - mean_a))
-        .sum::<f32>()
-        / b as f32;
-    let std_a = var_a.sqrt() + 1e-8;
-    for a in adv_b.iter_mut() {
-        *a = (*a - mean_a) / std_a;
+    if !params.a2c {
+        let mean_a: f32 = adv_b.iter().sum::<f32>() / b as f32;
+        let var_a: f32 = adv_b
+            .iter()
+            .map(|a| (a - mean_a) * (a - mean_a))
+            .sum::<f32>()
+            / b as f32;
+        let std_a = var_a.sqrt() + 1e-8;
+        for a in adv_b.iter_mut() {
+            *a = (*a - mean_a) / std_a;
+        }
     }
     let batch = PpoBatch {
         batch_size: b,
@@ -362,6 +529,74 @@ fn update_minibatch<B: PolicyBackend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intrinsic_bonus_keeps_environment_reward_and_rejects_invalid_shapes() {
+        let mut rewards = vec![1.5, -2.0, 0.0];
+        add_intrinsic_rewards(&mut rewards, &[0.0, 0.5, 1.2]);
+        assert_eq!(rewards, [1.5, -1.5, 1.2]);
+        assert!(std::panic::catch_unwind(|| {
+            add_intrinsic_rewards(&mut [0.], &[0., 1.]);
+        })
+        .is_err());
+        assert!(std::panic::catch_unwind(|| {
+            add_intrinsic_rewards(&mut [0.], &[f32::NAN]);
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn invalid_configurations_are_rejected_before_collection() {
+        let defaults = Config::default();
+        assert!(defaults.validate(1).is_ok());
+        for count in [0, 3] {
+            let mut cfg = defaults.clone();
+            cfg.total_steps = 10;
+            assert!(cfg.validate(count).is_err());
+        }
+        for change in [(0, 64, 10), (128, 0, 10), (128, 64, 0)] {
+            let mut cfg = defaults.clone();
+            (cfg.rollout_steps, cfg.minibatch, cfg.epochs) = change;
+            assert!(cfg.validate(1).is_err());
+        }
+        for bad in [f32::NAN, f32::INFINITY, -1.0, 0.0] {
+            let mut cfg = defaults.clone();
+            cfg.lr = bad;
+            assert!(cfg.validate(1).is_err());
+        }
+        let mut cfg = defaults.clone();
+        cfg.target_kl = Some(f32::NAN);
+        assert!(cfg.validate(1).is_err());
+        let mut cfg = defaults;
+        cfg.rollout_steps = usize::MAX;
+        assert!(cfg.validate(2).is_err());
+    }
+
+    #[test]
+    fn partial_final_rollout_consumes_entire_requested_budget() {
+        use crate::env::Pendulum;
+        use crate::vec_env::VecEnv;
+        let envs: Vec<Box<dyn Env>> = (0..3)
+            .map(|_| Box::new(Pendulum::new(200)) as Box<dyn Env>)
+            .collect();
+        let mut venv = VecEnv::new(envs);
+        let cfg = Config {
+            total_steps: 33,
+            rollout_steps: 4,
+            epochs: 1,
+            minibatch: 3,
+            norm_reward: false,
+            ..Default::default()
+        };
+        let mut rng = Rng::new(113);
+        let mut backend = StdBackend::new(&mut rng, 3, 1, vec![2.]);
+        let mut progress = Vec::new();
+        run_vec_observed(&cfg, &mut venv, &mut backend, &mut rng, |_, steps, avg| {
+            assert!(avg.is_finite());
+            progress.push(steps);
+        });
+        assert_eq!(progress, [0, 12, 24, 33]);
+    }
 
     #[test]
     fn run_vec_smoke_pendulum() {
@@ -411,6 +646,7 @@ mod tests {
             ret: &val,
         };
         let params = PpoUpdateParams {
+            a2c: false,
             lr: 0.0,
             clip: 0.2,
             vf_coef: 0.5,
@@ -419,10 +655,137 @@ mod tests {
             clip_vloss: false,
         };
         let st = be.ppo_update(&batch, &params);
+        let stale = PpoBatch {
+            old_logp: &[-30.; 2],
+            adv: &[1.; 2],
+            ..batch
+        };
+        let a2c = be.ppo_update(
+            &stale,
+            &PpoUpdateParams {
+                a2c: true,
+                ..params
+            },
+        );
+        assert!((a2c.pg_loss + (logp[0] + logp[1]) * 0.5).abs() < 1e-5);
         assert!(
             st.approx_kl.abs() < 1e-6,
             "expected ~0 KL, got {}",
             st.approx_kl
         );
+    }
+}
+
+#[cfg(test)]
+mod trainer_contract {
+    use super::*;
+    use crate::{backend::UpdateStats, vec_env::VecEnv};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct OneStep(Arc<AtomicUsize>);
+    impl Env for OneStep {
+        fn obs_dim(&self) -> usize {
+            1
+        }
+        fn act_dim(&self) -> usize {
+            1
+        }
+        fn act_bound(&self) -> Vec<f32> {
+            vec![1.]
+        }
+        fn reset(&mut self, _: &mut Rng) -> Vec<f32> {
+            vec![self.0.load(Ordering::SeqCst) as f32]
+        }
+        fn step(&mut self, _: &[f32]) -> (Vec<f32>, f32, bool) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            (vec![-1.], 3., true)
+        }
+    }
+
+    #[derive(Default)]
+    struct Recorder(Vec<(PpoUpdateParams, Vec<f32>, Vec<f32>)>);
+    impl PolicyBackend for Recorder {
+        fn obs_dim(&self) -> usize {
+            1
+        }
+        fn act_dim(&self) -> usize {
+            1
+        }
+        fn act_bound(&self) -> &[f32] {
+            &[1.]
+        }
+        fn act(&self, _: &mut Rng, _: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32) {
+            unreachable!()
+        }
+        fn act_batch(&self, _: &mut Rng, _: &[f32], n: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+            (vec![0.; n], vec![0.; n], vec![1.; n])
+        }
+        fn value(&self, _: &[f32]) -> f32 {
+            1.
+        }
+        fn value_batch(&self, _: &[f32], n: usize) -> Vec<f32> {
+            vec![1.; n]
+        }
+        fn ppo_update(&mut self, b: &PpoBatch<'_>, p: &PpoUpdateParams) -> UpdateStats {
+            self.0.push((*p, b.adv.to_vec(), b.ret.to_vec()));
+            UpdateStats::default()
+        }
+        fn log_std_mean(&self) -> f32 {
+            0.
+        }
+        fn save_checkpoint(&self, _: &Path) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn load_checkpoint(&mut self, _: &Path) -> std::io::Result<()> {
+            unreachable!()
+        }
+    }
+    #[test]
+    fn objective_advantages_and_pre_step_bonus() {
+        let cfg = Config {
+            total_steps: 4,
+            rollout_steps: 2,
+            minibatch: 2,
+            epochs: 1,
+            norm_reward: false,
+            target_kl: None,
+            clip_vloss: false,
+            ..Default::default()
+        };
+        let mut rng = Rng::new(77);
+        let steps = Arc::new(AtomicUsize::new(0));
+        let mut env = VecEnv::new(vec![Box::new(OneStep(steps.clone()))]);
+        let mut backend = Recorder::default();
+        run_vec_a2c_observed(&cfg, &mut env, &mut backend, &mut rng, |_, _, _| {});
+        assert_eq!(backend.0.len(), 2);
+        for (p, adv, ret) in backend.0.drain(..) {
+            assert!(p.a2c);
+            assert_eq!(p.lr, cfg.lr);
+            assert_eq!(adv, [2.; 2]);
+            assert_eq!(ret, [3.; 2]);
+        }
+        let mut seen = 4;
+        run_vec_with_backend_and_intrinsic_observed(
+            &cfg,
+            &mut env,
+            &mut backend,
+            &mut rng,
+            |obs, n| {
+                assert_eq!(steps.load(Ordering::SeqCst), seen);
+                assert_eq!(obs, [seen as f32]);
+                seen += 1;
+                vec![0.5; n]
+            },
+            |_, _, _| {},
+        );
+        assert_eq!(seen, 8);
+        assert_eq!(backend.0.len(), 2);
+        for (p, _, ret) in backend.0 {
+            assert!(!p.a2c);
+            assert_eq!(ret, [3.5; 2]);
+        }
     }
 }

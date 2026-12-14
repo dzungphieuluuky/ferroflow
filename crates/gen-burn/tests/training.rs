@@ -116,3 +116,50 @@ fn reject_malformed_ffif() {
         Err(EngineError::Layout)
     ));
 }
+
+#[test]
+fn prepared_snapshot_reuses_only_the_clock() {
+    let device = &Device::flex();
+    let mut p = FlowInferencePolicy::new_seeded(3, 6, 13, 42);
+    let model = FlowMlp::from_ffif(&p, &device.clone().autodiff()).unwrap();
+    assert!(model.prepare_euler(0, 1).is_err());
+    assert!(model.prepare_euler(1, 0).is_err());
+    assert!(model.prepare_euler(usize::MAX, 2).is_err());
+    assert!(model.prepare_euler(8, 1 << 24).is_err());
+    assert!(model.prepare_euler((1 << 21) + 1, 1).is_err());
+    for steps in [1, 5, 8] {
+        let sampler = model.prepare_euler(2, steps).unwrap();
+        for value in [-0.4, 0.9] {
+            let obs = Tensor::full([2, 3], value, device);
+            let z = Tensor::full([2, 2, 3], -value, device);
+            let expected = model.valid().sample_from_noise(&obs, z.clone(), steps);
+            assert_eq!(flat(sampler.sample(&obs, z)), flat(expected));
+        }
+    }
+    p.layers[1].w.pop();
+    assert!(matches!(
+        FlowMlp::from_ffif(&p, device),
+        Err(EngineError::Layout)
+    ));
+}
+
+#[test]
+fn gaussian_ppo_matches_clipped_surrogate_and_log_prob_gradient() {
+    let device = &Device::flex().autodiff();
+    // Both advantage signs on each side of the clipping interval and in its interior.
+    let ratios = [0.6f32, 0.6, 1., 1., 1.4, 1.4];
+    let new = Tensor::from_data(ratios.map(f32::ln), device).require_grad();
+    let old = Tensor::zeros([6], device).require_grad();
+    let adv = Tensor::from_data([2f32, -1., 2., -1., 2., -1.], device).require_grad();
+    let ratio = compute_importance_ratio(new.clone(), old.clone());
+    let loss = ppo_clip_loss(ratio, adv.clone(), 0.2);
+    // Negative mean of the smaller unclipped and clipped reward terms.
+    let expected = -(1.2 - 0.8 + 2. - 1. + 2.4 - 1.4) / 6.;
+    assert!((flat(loss.clone())[0] - expected).abs() < 1e-6);
+    let grads = loss.backward();
+    let grad = flat(new.grad(&grads).unwrap());
+    for (actual, numerator) in grad.iter().zip([-1.2, 0., -2., 1., 0., 1.4]) {
+        assert!((actual - numerator / 6.).abs() < 1e-6);
+    }
+    assert!(adv.grad(&grads).is_none() && old.grad(&grads).is_none());
+}

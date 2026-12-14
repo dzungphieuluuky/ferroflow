@@ -18,7 +18,22 @@ use std::time::Instant;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAGIC: &[u8; 4] = b"FFIF";
 const FORMAT_VER: u8 = 1;
-const TIME_DIM: usize = 8;
+pub const TIME_DIM: usize = 8;
+
+/// FFIF v1 uses four sine channels followed by four cosine channels.
+pub fn time_frequencies() -> [f32; TIME_DIM / 2] {
+    std::array::from_fn(|i| ((2 * i) as f32 * -10_000f32.ln() / TIME_DIM as f32).exp())
+}
+
+fn time_features(t: f32, freqs: &[f32; TIME_DIM / 2]) -> [f32; TIME_DIM] {
+    let mut features = [0.; TIME_DIM];
+    for (i, f) in freqs.iter().enumerate() {
+        let arg = t * f * 2. * std::f32::consts::PI;
+        features[i] = arg.sin();
+        features[i + TIME_DIM / 2] = arg.cos();
+    }
+    features
+}
 
 #[derive(Clone)]
 pub struct InferenceLayer {
@@ -55,16 +70,12 @@ impl SamplerScratch {
             .max()
             .unwrap_or(in_dim)
             .max(in_dim);
-        let mut freqs = [0.0f32; TIME_DIM / 2];
-        for (i, f) in freqs.iter_mut().enumerate() {
-            *f = ((2 * i) as f32 * -(10_000.0f32.ln()) / TIME_DIM as f32).exp();
-        }
         Self {
             max_dim,
             buf_a: vec![0.0; max_batch * max_dim],
             buf_b: vec![0.0; max_batch * max_dim],
             cond_inp: vec![0.0; max_batch * in_dim],
-            freqs,
+            freqs: time_frequencies(),
         }
     }
 }
@@ -77,33 +88,25 @@ pub struct DeadlineConfig {
     pub step_estimate_us: u64,
 }
 
+impl DeadlineConfig {
+    /// Bounds must be ordered; never silently substitute a different sampler.
+    pub fn validate(&self) -> Result<(), EngineError> {
+        if self.min_k == 0
+            || self.min_k > self.max_k
+            || self.max_k > (1 << 24)
+            || self.step_estimate_us == 0
+        {
+            return Err(EngineError::InvalidRequest);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct InferenceDecision {
     pub chosen_k: usize,
     pub elapsed_us: u64,
     pub deadline_missed: bool,
-}
-
-#[inline(always)]
-fn dot8(a: &[f32], b: &[f32]) -> f32 {
-    let mut s = [0.0f32; 8];
-    let (ac, ar) = a.as_chunks::<8>();
-    let (bc, br) = b.as_chunks::<8>();
-    for (x, y) in ac.iter().zip(bc.iter()) {
-        s[0] += x[0] * y[0];
-        s[1] += x[1] * y[1];
-        s[2] += x[2] * y[2];
-        s[3] += x[3] * y[3];
-        s[4] += x[4] * y[4];
-        s[5] += x[5] * y[5];
-        s[6] += x[6] * y[6];
-        s[7] += x[7] * y[7];
-    }
-    let mut sum = (s[0] + s[1]) + (s[2] + s[3]) + (s[4] + s[5]) + (s[6] + s[7]);
-    for (&x, &y) in ar.iter().zip(br.iter()) {
-        sum += x * y;
-    }
-    sum
 }
 
 impl FlowInferencePolicy {
@@ -153,19 +156,7 @@ impl FlowInferencePolicy {
                     &mut sc.buf_a[..batch * layer.out_dim],
                 )
             };
-            for row in 0..batch {
-                let xr = &src[row * layer.in_dim..(row + 1) * layer.in_dim];
-                let yr = &mut dst[row * layer.out_dim..(row + 1) * layer.out_dim];
-                for o in 0..layer.out_dim {
-                    let wr = &layer.w[o * layer.in_dim..(o + 1) * layer.in_dim];
-                    let z = layer.b[o] + dot8(xr, wr);
-                    yr[o] = if li != last {
-                        z / (1.0 + (-z).exp())
-                    } else {
-                        z
-                    };
-                }
-            }
+            ferroflow_kernels::linear_into(src, &layer.w, &layer.b, dst, li != last);
             a_is_src = !a_is_src;
         }
         if !a_is_src {
@@ -185,23 +176,21 @@ impl FlowInferencePolicy {
         out: &mut [f32],
         sc: &mut SamplerScratch,
     ) {
+        assert!(
+            batch > 0 && k_steps > 0,
+            "batch and sampling steps must be positive"
+        );
         let cd = self.chunk_dim;
         let od = self.obs_dim;
         let in_dim = cd + TIME_DIM + od;
         debug_assert!(sc.buf_a.len() >= batch * sc.max_dim);
         debug_assert_eq!(out.len(), batch * cd);
         out.copy_from_slice(init_noise);
-        let dt = 1.0 / k_steps.max(1) as f32;
-        let half = TIME_DIM / 2;
+        let dt = 1.0 / k_steps as f32;
 
-        for step in 0..k_steps.max(1) {
+        for step in 0..k_steps {
             let t = step as f32 * dt;
-            let mut te = [0.0f32; TIME_DIM];
-            for i in 0..half {
-                let arg = t * sc.freqs[i] * 2.0 * std::f32::consts::PI;
-                te[i] = arg.sin();
-                te[half + i] = arg.cos();
-            }
+            let te = time_features(t, &sc.freqs);
             for k in 0..batch {
                 let base = k * in_dim;
                 sc.cond_inp[base..base + cd].copy_from_slice(&out[k * cd..(k + 1) * cd]);
@@ -224,21 +213,33 @@ impl FlowInferencePolicy {
         cfg: DeadlineConfig,
         out: &mut [f32],
         sc: &mut SamplerScratch,
-    ) -> InferenceDecision {
+    ) -> Result<InferenceDecision, EngineError> {
+        cfg.validate()?;
         let t0 = Instant::now();
-        let est = cfg.step_estimate_us.max(1);
-        let affordable = (cfg.budget_us / est) as usize;
-        let chosen_k = affordable.clamp(cfg.min_k.max(1), cfg.max_k.max(1));
+        let affordable = (cfg.budget_us / cfg.step_estimate_us).min(usize::MAX as u64) as usize;
+        let chosen_k = affordable.clamp(cfg.min_k, cfg.max_k);
         self.sample_batch_in_place(obs, init_noise, 1, chosen_k, out, sc);
         let elapsed_us = t0.elapsed().as_micros() as u64;
-        InferenceDecision {
+        Ok(InferenceDecision {
             chosen_k,
             elapsed_us,
             deadline_missed: elapsed_us > cfg.budget_us,
-        }
+        })
     }
 
     pub fn save_checkpoint(&self, path: &Path) -> io::Result<()> {
+        let invalid = |msg| io::Error::new(io::ErrorKind::InvalidInput, msg);
+        validate_model(self, 1).map_err(|_| invalid("invalid FFIF model layout"))?;
+        if self.obs_dim > u32::MAX as usize
+            || self.chunk_dim > u32::MAX as usize
+            || self.layers.len() > 32
+            || self
+                .layers
+                .iter()
+                .any(|l| l.in_dim > u32::MAX as usize || l.out_dim > u32::MAX as usize)
+        {
+            return Err(invalid("FFIF dimension exceeds v1 representation"));
+        }
         let mut buf = Vec::new();
         buf.extend_from_slice(MAGIC);
         buf.push(FORMAT_VER);
@@ -277,15 +278,24 @@ impl FlowInferencePolicy {
         if obs_dim == 0 || chunk_dim == 0 || n_layers == 0 || n_layers > 32 {
             return Err(inv("invalid FFIF dimensions"));
         }
+        let mut expected_in = chunk_dim
+            .checked_add(TIME_DIM)
+            .and_then(|n| n.checked_add(obs_dim))
+            .ok_or_else(|| inv("FFIF input dimension overflow"))?;
         let mut layers = Vec::with_capacity(n_layers);
         for _ in 0..n_layers {
             let in_dim = read_u32(&mut pos)?;
             let out_dim = read_u32(&mut pos)?;
+            if in_dim != expected_in || out_dim == 0 {
+                return Err(inv("disconnected or zero-sized FFIF layer"));
+            }
             let nw = in_dim.checked_mul(out_dim).ok_or_else(|| inv("overflow"))?;
-            let nbytes = (nw + out_dim)
-                .checked_mul(4)
+            let nbytes = nw
+                .checked_add(out_dim)
+                .and_then(|n| n.checked_mul(4))
                 .ok_or_else(|| inv("overflow"))?;
-            if pos + nbytes > data.len() {
+            let end = pos.checked_add(nbytes).ok_or_else(|| inv("overflow"))?;
+            if end > data.len() {
                 return Err(inv("truncated weights"));
             }
             let mut w = Vec::with_capacity(nw);
@@ -298,21 +308,27 @@ impl FlowInferencePolicy {
                 b.push(f32::from_le_bytes(c));
             }
             pos += out_dim * 4;
+            if !w.iter().chain(&b).all(|v| v.is_finite()) {
+                return Err(inv("nonfinite FFIF parameter"));
+            }
             layers.push(InferenceLayer {
                 in_dim,
                 out_dim,
                 w,
                 b,
             });
+            expected_in = out_dim;
         }
-        if pos != data.len() {
-            return Err(inv("trailing bytes in FFIF checkpoint"));
+        if expected_in != chunk_dim || pos != data.len() {
+            return Err(inv("invalid FFIF final layer or trailing bytes"));
         }
-        Ok(Self {
+        let policy = Self {
             obs_dim,
             chunk_dim,
             layers,
-        })
+        };
+        validate_model(&policy, 1).map_err(|_| inv("invalid FFIF model layout"))?;
+        Ok(policy)
     }
 }
 
@@ -367,7 +383,84 @@ mod tests {
             &mut o1,
             &mut sc,
         );
+        let dec = dec.unwrap();
         assert_eq!(dec.chosen_k, 8);
         assert!(!dec.deadline_missed);
+    }
+
+    #[test]
+    fn malformed_ffif_is_rejected_at_load_and_save() {
+        let good = FlowInferencePolicy::new_seeded(2, 1, 3, 7);
+        let p = std::env::temp_dir().join(format!("ffif-validation-{}.bin", std::process::id()));
+        good.save_checkpoint(&p).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        for (offset, bits) in [
+            (17, 0u32),                                            // Zero first-layer input width.
+            (21, 0u32),                                            // Zero first-layer output width.
+            (17, u32::MAX),                                        // Wrong first-layer input width.
+            (25 + good.layers[0].w.len() * 4, f32::NAN.to_bits()), // First bias.
+            (25, f32::NAN.to_bits()),                              // Nonfinite first weight.
+            (25, f32::INFINITY.to_bits()),
+            (21, u32::MAX), // Declared tensor exceeds payload.
+        ] {
+            let mut corrupted = bytes.clone();
+            corrupted[offset..offset + 4].copy_from_slice(&bits.to_le_bytes());
+            std::fs::write(&p, corrupted).unwrap();
+            assert!(
+                FlowInferencePolicy::load_checkpoint(&p).is_err(),
+                "offset={offset}, bits={bits}"
+            );
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        std::fs::write(&p, trailing).unwrap();
+        assert!(FlowInferencePolicy::load_checkpoint(&p).is_err());
+
+        // Keep the input width and payload consistent while changing the expected output.
+        let mut wrong_width = bytes;
+        wrong_width[5..9].copy_from_slice(&1u32.to_le_bytes());
+        wrong_width[9..13].copy_from_slice(&2u32.to_le_bytes());
+        std::fs::write(&p, wrong_width).unwrap();
+        assert!(FlowInferencePolicy::load_checkpoint(&p).is_err());
+        let mut disconnected = good.clone();
+        disconnected.layers[1].in_dim += 1;
+        assert!(disconnected.save_checkpoint(&p).is_err());
+        let mut nonfinite = good;
+        nonfinite.layers[0].w[0] = f32::NAN;
+        assert!(nonfinite.save_checkpoint(&p).is_err());
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn deadline_configuration_rejects_invalid_ranges() {
+        let p = FlowInferencePolicy::new_seeded(2, 1, 3, 7);
+        let mut scratch = SamplerScratch::new(&p, 1);
+        let mut out = [0.0];
+        for (min_k, max_k, estimate) in [
+            (2, 1, 10),
+            (0, 1, 10),
+            (1, 0, 10),
+            (1, 2, 0),
+            (1, (1 << 24) + 1, 10),
+        ] {
+            let cfg = DeadlineConfig {
+                min_k,
+                max_k,
+                step_estimate_us: estimate,
+                budget_us: 100,
+            };
+            assert!(matches!(
+                p.sample_deadline_aware(&[0.; 2], &[0.], cfg, &mut out, &mut scratch),
+                Err(EngineError::InvalidRequest)
+            ));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "batch and sampling steps must be positive")]
+    fn zero_sampling_steps_cannot_be_silently_promoted() {
+        let p = FlowInferencePolicy::new_seeded(2, 1, 3, 7);
+        let mut scratch = SamplerScratch::new(&p, 1);
+        p.sample_batch_in_place(&[0.; 2], &[0.], 1, 0, &mut [0.], &mut scratch);
     }
 }

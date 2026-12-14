@@ -1,6 +1,7 @@
 //! FerroFlow developer CLI (`cargo xtask ...`): minimal, fast, std-only
 //! workload runner (W0/W4) and paired bootstrap comparator (ROADMAP.md §2.3).
 
+mod learning;
 use ferroflow::backend::{PolicyBackend, PpoBatch, PpoUpdateParams, StdBackend};
 use ferroflow::env::{Env, Pendulum, Rng};
 use ferroflow::fpo::VelocityNet;
@@ -21,7 +22,8 @@ fn usage() {
   cargo xtask bench run --workload <W0..W7> [--config <path>] [--seed <u64>] [--reps <N>]
   cargo xtask bench compare --baseline <run_id> --candidate <run_id>
   cargo xtask soak [--seconds <u64>]
-  cargo xtask validate --suite <numerical|learning>
+  cargo xtask score-ppo --actors <directory> --burn-results <directory> --runs <directory>
+  cargo xtask validate --suite <numerical|learning> [--runs <directory>]
   cargo xtask profile --workload <W0..W7> --tool <perf|nsys|ncu|flamegraph>
   cargo xtask check"
     );
@@ -281,6 +283,7 @@ fn bench_w2(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
         ret: &ret,
     };
     let params = PpoUpdateParams {
+        a2c: false,
         lr: 3e-4,
         clip: 0.2,
         vf_coef: 0.5,
@@ -638,6 +641,7 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("bench") => cmd_bench(&args[1..]),
         Some("soak") => cmd_soak(&args[1..]),
+        Some("score-ppo") => learning::score(&args),
         Some("validate") => match flag_val(&args[1..], "--suite")
             .as_deref()
             .unwrap_or("numerical")
@@ -649,10 +653,7 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
-            "learning" => {
-                println!("BLOCKED: learning suite lands in PE-09/PE-13");
-                ExitCode::SUCCESS
-            }
+            "learning" => learning::check(flag_val(&args, "--runs").as_deref()),
             s => {
                 eprintln!("unknown suite: {s}");
                 ExitCode::FAILURE

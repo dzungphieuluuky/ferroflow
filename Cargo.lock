@@ -2647,9 +2647,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferroflow-kernels"
+version = "0.1.0"
+
+[[package]]
 name = "ferroflow-runtime"
 version = "0.0.1"
 dependencies = [
+ "ferroflow-kernels",
  "gen-samplers",
 ]
 

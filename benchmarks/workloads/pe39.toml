@@ -1,0 +1,34 @@
+schema_version = 1
+workload_id = "W7-style-Pendulum"
+backend = "Burn Flex FP32"
+screen_seeds = [11,12,13,14,15]
+confirmation_seeds = [101,102,103,104,105,106,107,108,109,110]
+screen_reset_start = 300001
+confirmation_reset_start = 700001
+noise_seed_offset = 100000
+episodes = 16
+episode_horizon = 200
+lanes = 8
+rollout = 128
+minibatch = 256
+total_steps = 102400
+eval_interval = 10240
+target = -50
+gamma = 0.99
+gae_lambda = 0.95
+max_grad_norm = 0.5
+clip = 0.2
+[fpopp]
+lr = 0.002
+epochs = 4
+surrogate = "ASPO"
+num_mc = 8
+group_size = 2
+integration_steps = 10
+hidden_dim = 64
+[ppo]
+lr = 0.0005
+epochs = 10
+target_kl = 0.02
+norm_reward = true
+clip_vloss = false

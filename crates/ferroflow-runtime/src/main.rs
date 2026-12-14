@@ -35,12 +35,18 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(42);
 
+    assert!(
+        od > 0 && cd > 0 && width > 0 && batch > 0 && k > 0 && reqs > 0,
+        "dimensions, batch, sampling steps and request count must be positive"
+    );
     let t_cold = Instant::now();
     let pol = if let Some(p) = arg_val(&args, "--load") {
         FlowInferencePolicy::load_checkpoint(Path::new(&p)).expect("load FFIF checkpoint")
     } else {
         FlowInferencePolicy::new_seeded(od, cd, width, seed)
     };
+    ferroflow_runtime::validate_model(&pol, batch)
+        .expect("invalid serving model or batch dimensions");
     if let Some(p) = arg_val(&args, "--save") {
         pol.save_checkpoint(Path::new(&p))
             .expect("save FFIF checkpoint");
@@ -61,13 +67,16 @@ fn main() {
         let mut lats = Vec::with_capacity(reqs);
         let mut misses = 0usize;
         let dcfg = DeadlineConfig {
-            min_k: 2,
+            min_k: k.min(2),
             max_k: k,
             budget_us: deadline_us,
             step_estimate_us: 10,
         };
+        dcfg.validate().expect("invalid deadline configuration");
         for _ in 0..reqs {
-            let dec = pol.sample_deadline_aware(&obs, &noise, dcfg, &mut out, &mut sc);
+            let dec = pol
+                .sample_deadline_aware(&obs, &noise, dcfg, &mut out, &mut sc)
+                .expect("validated deadline configuration");
             if dec.deadline_missed {
                 misses += 1;
             }

@@ -14,6 +14,16 @@ pub fn fpo_pp_loss(
     old_losses: Tensor<2>,
     advantages: Tensor<1>,
 ) -> Tensor<1> {
+    loss_and_ratio(cfg, prediction, target, old_losses, advantages).0
+}
+
+pub(crate) fn loss_and_ratio(
+    cfg: &Config,
+    prediction: Tensor<3>,
+    target: Tensor<3>,
+    old_losses: Tensor<2>,
+    advantages: Tensor<1>,
+) -> (Tensor<1>, Tensor<2>) {
     let [b, m, ad] = prediction.dims();
     assert!(cfg.fpo_pp && b > 0 && m > 0 && ad > 0);
     assert_eq!(m, cfg.num_mc);
@@ -56,7 +66,7 @@ pub fn fpo_pp_loss(
     let ppo_grad = unclipped
         .clone()
         .mask_fill(unclipped.clone().greater(clipped), 0.);
-    let spo_grad = ratio * (advantage.clone() - advantage.abs() / cfg.clip * diff);
+    let spo_grad = ratio.clone() * (advantage.clone() - advantage.abs() / cfg.clip * diff);
     let (value, slope) = match cfg.surrogate {
         Surrogate::Ppo => (ppo, ppo_grad),
         Surrogate::Spo => (spo, spo_grad),
@@ -71,7 +81,10 @@ pub fn fpo_pp_loss(
         .detach();
     // Exact forward surrogate value, explicit native derivative. Autodiff still
     // propagates through the CFM residuals and every network parameter.
-    (value.detach() + (new.clone() - new.detach()) * slope).mean()
+    (
+        (value.detach() + (new.clone() - new.detach()) * slope).mean(),
+        ratio.detach(),
+    )
 }
 
 #[cfg(all(test, feature = "cpu"))]

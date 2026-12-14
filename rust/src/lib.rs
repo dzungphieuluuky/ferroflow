@@ -11,6 +11,7 @@ mod collector;
 mod critics;
 pub mod dqn;
 pub mod env;
+pub mod evaluation;
 pub mod fpo;
 pub mod gen_policy;
 #[cfg(feature = "mujoco")]

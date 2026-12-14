@@ -5,6 +5,7 @@ Enable one or more backends in `gen-burn`. Burn 0.22 uses `Tensor<D>` and choose
 | Feature | Device | Use |
 |---|---|---|
 | `cpu` | `Device::flex()` | Portable CPU training and inference |
+| `cubecl-cpu` | `Device::cpu()` | CubeCL CPU with the Tracel LLVM bundle |
 | `wgpu` | `Device::wgpu(DeviceKind::DefaultDevice)` | Cross-vendor GPU (AMD Radeon, NVIDIA, Metal, DX12) |
 | `vulkan` | `Device::vulkan(DeviceKind::DefaultDevice)` | Direct Vulkan backend (AMD Radeon, NVIDIA, Intel) |
 | `rocm` | `Device::rocm(0)` | Native AMD ROCm/HIP backend |
@@ -58,3 +59,37 @@ Import a seeded model or existing weights with `FlowMlp::from_ffif(&policy, &dev
 For mixed K, pass `model.runner(batch)?` to the [continuous scheduler](../ferroflow-runtime/README.md). This freezes a snapshot on the model's Burn device. For dependency-free CPU serving, call `model.valid().to_ffif()` and load the `FFIF` policy in `ferroflow-runtime`. Never change the model of an in-flight request.
 
 See [PE-31 measurements and reproduction](../../docs/burn-training.md).
+
+## Repeated flow inference
+
+Use `FlowMlp` for both differentiable training and fixed-step deployment.
+For changing clocks or gradients, call `sample_from_noise`. For repeated
+inference with fixed batch and step counts, freeze a snapshot once.
+
+```rust
+let sampler = model.prepare_euler(batch, steps)?;
+let actions = sampler.sample(&observations, noise);
+```
+
+Keep inputs on the snapshot device. The sampler caches eight FP32 time
+features per row per step. Refresh it after updating the weights or changing
+the device, batch size or step count. Export `model.to_ffif()` to serve
+through the standalone runtime without linking Burn.
+
+### W4 parity diagnostic
+
+```sh
+cargo run --release --locked -p gen-burn --features cpu --example burn_lab -- cpu w4
+cargo run --locked -p gen-burn --features cubecl-cpu --example burn_lab -- cubecl-cpu w4
+cargo run --locked -p gen-burn --features wgpu --example burn_lab -- integrated w4
+cargo run --locked -p gen-burn --features cuda --example burn_lab -- cuda w4
+```
+
+The first CubeCL CPU build may download LLVM. Each command runs one device
+and compares its direct and prepared Burn paths with the portable CPU
+runtime using the same deterministic FFIF policy and external noise.
+The optional argument after `w4` saves the native output as little-endian FP32.
+Request 0 is the first call for each path. CSV times include host inputs
+through output readback and exclude weight import and schedule preparation.
+These six requests per path are a correctness smoke test. Use separate
+paired release runs before making performance decisions.

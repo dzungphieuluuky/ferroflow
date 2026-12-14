@@ -14,7 +14,10 @@ fn arg_value(name: &str) -> Option<String> {
 
 fn option<T: std::str::FromStr>(name: &str, default: T) -> T {
     arg_value(name)
-        .and_then(|v| v.parse().ok())
+        .map(|v| {
+            v.parse()
+                .unwrap_or_else(|_| panic!("invalid value for {name}"))
+        })
         .unwrap_or(default)
 }
 
@@ -76,8 +79,12 @@ fn main() {
     if has_flag("--clip-vloss") {
         cfg.clip_vloss = true;
     }
-    if let Some(s) = arg_value("--target-kl") {
-        cfg.target_kl = s.parse::<f32>().ok().filter(|v| *v > 0.0);
+    if has_flag("--target-kl") {
+        let value = arg_value("--target-kl")
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.)
+            .expect("--target-kl requires a finite positive value");
+        cfg.target_kl = Some(value);
     }
     cfg.load_checkpoint = arg_value("--load");
     cfg.save_checkpoint = arg_value("--save");
@@ -329,7 +336,10 @@ fn main() {
     }
     if has_flag("--vec-train") {
         cfg.parallel_steps = has_flag("--par");
-        let envs = environments(&env_name, option("--envs", 8));
+        let count: usize = option("--envs", 8);
+        cfg.validate(count)
+            .unwrap_or_else(|e| panic!("invalid PPO config: {e}"));
+        let envs = environments(&env_name, count);
         let mut venv = ferroflow::vec_env::VecEnv::new(envs);
         let final_ret = ppo::run_vec(&cfg, &mut venv);
         println!("final avg episodic return: {:.1}", final_ret);

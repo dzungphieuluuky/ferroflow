@@ -1,6 +1,6 @@
 # FerroFlow Status (`ROADMAP.md` Work-Package Tracker)
 
-Last updated: 2026-12-12
+Last updated: 2026-12-13
 
 ## Gate A: Foundation (P0–P3)
 | ID | Task | Status | Notes / Evidence |
@@ -100,3 +100,42 @@ Measured on `perf/PE-32-trainer-dedup` with the pending work present on both sid
 AMD Ryzen 7 PRO 7840U / Linux x86_64 / Rust 1.100.1 / MuJoCo 3.17.0. All 36 seeded CLI outputs matched after stripping elapsed time. Eight checkpoints and 8,192 MuJoCo transitions matched byte for byte. Formatting, Clippy, 76 workspace tests, 50 all-feature trainer tests and 45 sanitizer tests passed. A stale shared target needed a rebuild of gen-objectives. Full learning and performance gates remain unmeasured.
 
 Run `cargo build --locked --release -p ferroflow && python3 artifacts/runs/pe32-1797070001/compare.py target/release/ferroflow after && cmp artifacts/runs/pe32-1797070001/before.json artifacts/runs/pe32-1797070001/after.json` with the local run files. See `artifacts/runs/pe32-1797070001/manifest.json` for configuration 55eba242b8476b490debeea0d186d29688cc51f7c6b913157a29bf59cf34f8ab, replay and hashes. Revert the PE-32 commit to roll back the refactor.
+
+### PE-38 Burn flow consolidation (EXP-025, CPU and WGPU parity passed, CUDA BLOCKED)
+Bprev 3d11f8d15d3dbd4f82413663734e76cfd56d5396. EXP-023 covered smaller fixtures, no matched W4 run. Hypothesis sharing FFIF layout, extracting portable kernels and preparing Burn Euler time features preserves fixed-noise W4 actions. Primary metric max absolute FP32 error against direct Burn Flex ≤1e-4 across all 2,048 outputs, finite results required. Test gen-burn, ferroflow-runtime and ferroflow-kernels, compare pre-change native output and run workspace gates. Timing diagnostic only.
+
+Prepared vs direct max error 0 on Flex, CubeCL CPU and integrated WGPU. Native vs Flex 1.79e-7, byte-identical to Bprev. CUDA unavailable. [Reproduction, gates and rollback](docs/burn-flow-pe38.md). No performance or learning claim.
+
+### PE-39 Learning health (EXP-039–041, local Pendulum passed)
+Bprev 3d11f8d15d3dbd4f82413663734e76cfd56d5396 plus uncommitted PE-38. Prior EXP-014 training-only and sibling PE-36 EXP-031. W7-style Pendulum screen, registered HalfCheetah learning unmeasured, MuJoCo fixtures verified. Hypothesis Burn Flex FPO++ and Gaussian PPO improve held-out return. Require positive median final minus initial return, at least 4/5 improving, finite updates, and parity tests. Report first mean return >= -50 or censored. Five screening seeds 11–15, reserve 101–110 for independent confirmation. Test gen-burn objectives, native update parity, rollout observations, workspace gates. No performance adoption.
+
+PE-39 diagnostic EXP-040. No PPO seed reached −50 with 256-row minibatches. Test whether native PPO also misses this target and whether restoring the EXP-014 minibatch of 64 improves median held-out return by at least 20 points on training seeds 21–25. Same 102400 transitions, epochs and LR. Smaller batches allow four times as many Adam updates. No speed claim.
+
+PE-39 EXP-041. Native PPO recovered at minibatch 64 in EXP-040. Freeze minibatch 64 for PPO and FPO++ with all other EXP-039 settings fixed. Independent seeds 201–210 and fresh evaluation streams. Require ≥8/10 final held-out means at or above −50 for each configuration plus the prior progress and finite gates. Increased update budget is explicit. No compute speed claim.
+
+Local trials completed before the switch to Colab. EXP-039 both improved but only 5/10 FPO++ and 0/10 PPO reached −50 on confirmation. EXP-040 paired gains +73.84 native and +76.09 Burn with four times as many PPO updates. EXP-041 both cleared −50 on all ten independent seeds. [Handoff and evidence](docs/learning-health-pe39.md). Local training stopped. Further training uses Colab CPU only.
+
+PE-39 EXP-042. Reproduce EXP-041 (pe39-screen) on the user's Colab CPU with the same Burn Flex release executable, Bprev 3d11f8d15d3dbd4f82413663734e76cfd56d5396 plus PE-38/39. W7-style Pendulum, confirm-64, seeds 201–210. Require ≥8/10 final means ≥−50 per algorithm, positive median gain, ≥8/10 improving, all monitored values finite. Verify binary and artifact hashes, episode means, updates and the local reference. No local training or cross-host speed claim.
+
+EXP-042 passed on Colab Standard CPU. Both algorithms finished above −50 on all 10 seeds. All 3,520 evaluation episodes and 223,824 optimizer update rows matched EXP-041 byte for byte. [Remote evidence](docs/learning-health-pe39.md#colab-cpu-results). Dedicated session released after verification.
+
+### PE-40 Cross-framework policy quality audit (EXP-043, implementation parity BLOCKED)
+Bprev 3d11f8d15d3dbd4f82413663734e76cfd56d5396 plus uncommitted PE-38/39. Reference EXP-042 pe39-colab-042. W7-style Pendulum continuous PPO. Hypothesis the existing Burn configuration matches the three upstream trainers. Require matching task dynamics, preprocessing, update semantics and evaluation budget before comparing trained returns. Primary metric paired final return difference. Proposed equivalence gate is a paired 95% interval wholly inside ±5 FerroFlow return points over at least ten held-out seeds per reference. Check pinned upstream sources and fixed fixtures. Missing matched trained reference runs block acceptance. No local training.
+
+[EXP-043 results and reproduction](docs/ppo-parity-pe40.md). All 30 external Colab CPU runs finished. Rust reproduced PyTorch actor means within 4.77e-7. Burn minus SB3 −0.2401 [−3.1866, 3.3158] meets the proposed ±5 return margin. LeanRL +87.2737 and CleanRL +80.6005 are outside it. The comparisons are exploratory because update semantics differ. No backend superiority or universal parity claim. Dedicated session released.
+
+### PE-41: Rust/Burn baseline algorithm coverage (IN PROGRESS)
+Baseline: 3d11f8d (with pre-existing uncommitted PE-38/39/40 work). Hypothesis: share typed Burn objectives, replay and optimizer building blocks across missing classical RL families without changing existing trainers. Workloads W2/W7; correctness gates: strict Clippy, workspace tests, Burn CPU RL gradient and deterministic reference tests; full learned-performance claims require remote Colab seeds. Branch: perf/PE-41-burn-baselines. No local training. Quantitative performance metric and acceptance require independent seeded training and are not yet claimed.
+
+
+PE-41 EXP-044: Colab Tesla T4 CUDA prototype **executed** with all nine algorithms producing finite collection returns on seeds 11 and 12. Off-policy replay learners ran 530/600 steps beyond their 500-step warm-up, but optimizer counters and held-out learning gains were not independently measured. CUDA teardown warnings remain; learned-performance and robotics acceptance stay OPEN. Verified executable SHA-256 and archived T4 logs; see [Colab T4 evidence](docs/pe41-colab-t4.md).
+
+PE-41 EXP-045: **Limited held-out learning-health PASS** on Colab T4 for QDagger and PPG at 2048 training steps across ten independent seeds (11–20): 10/10 strictly positive return gains for both; median +421.3125 QDagger (heuristic teacher) and +14.6875 PPG (CartPole). All 20 runs recorded optimizer updates and policy-output probe changes; 16 new runs used a corrected five-checkpoint observer and all exited 0. The other seven algorithms remain OPEN for ten-seed learning validation; no robotics, model-parity or throughput claim. See [EXP-045 evidence and reproduction](docs/pe41-learning-health.md).
+
+PE-41 EXP-046: **TQC and RND-PPO ten-seed learning-health FAIL at 2048 steps** on Colab Tesla T4. Each improved on 7/10 seeds, below the >=8/10 gate, with median gains +2.199655 TQC and +0.331273 RND-PPO; exploratory 95% mean-gain intervals overlap zero. All 16 new GPU runs completed with finite metrics, policy-output changes and nonzero updates. Preserve this failed gate; test longer budgets as a new experiment only. Four of nine PE-41 algorithms now have ten-seed evidence (two pass, two fail), five remain unvalidated. [EXP-046 evidence](docs/pe41-learning-health-rnd-tqc.md).
+
+PE-41 EXP-047 (RUNNING): Preregistered fresh TQC and RND-PPO 8,192-step ten-seed Colab T4 training with unchanged configs and held-out Pendulum evaluator; evaluate at steps 0/2048/4096/6144/8192, require >=8/10 positive gains and positive median per algorithm. Retain failed EXP-046 unchanged; longer budget is a separate experiment.
+
+PE-41 review follow-up (claimed on perf/PE-41-burn-baselines). Bprev 3d11f8d plus working tree snapshot artifacts/runs/pe41-review/before.tar.gz. W2/W7 correctness hypothesis — explicit objective selection and replay validation eliminate silent incorrect updates. Primary metric is failing regression cases, target zero across CPU workspace and Burn RL tests. No speed or learning claim.
+
+PE-41 review follow-up (EXP-048) — correctness PASS. Default workspace 95 passed, Burn CPU feature suite 56 passed including nine observed training loops on Colab CPU. Formatting and strict Clippy passed with default and CPU RL features. PE-40 scoring regenerated four identical CSVs. See artifacts/runs/pe41-review/handoff.md. No change to EXP-046/047 learning decisions.

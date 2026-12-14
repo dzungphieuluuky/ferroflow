@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="490" viewBox="0 0 1000 490" role="img" aria-labelledby="title desc">
+<title id="title">Held-out Pendulum return by training budget</title><desc id="desc">Median of ten seeds per configuration, assessed on sixteen episodes every 10240 transitions. The 64 and 256 sample cohorts have different seeds.</desc>
+<style>text{fill:#19364b;font-family:system-ui,sans-serif;font-size:14px}.title{font-size:22px;font-weight:600}.head{font-size:17px;font-weight:600}</style>
+<rect width="1000" height="490" fill="white"/>
+<text x="34" y="36" class="title">Held-out return on Pendulum</text>
+<text x="34" y="62">Median of 10 training seeds · 16 episodes per evaluation · higher is better</text>
+<path d="M615 33h32" stroke="#007963" stroke-width="4"/><text x="655" y="38">64 rows</text>
+<path d="M759 33h32" stroke="#6148b5" stroke-width="4"/><text x="799" y="38">256 rows</text>
+<text x="75" y="102" class="head">FPO++</text>
+<path d="M75 124h380" stroke="#d7e1e6"/><text x="65" y="129" text-anchor="end">0</text>
+<path d="M75 169h380" stroke="#d7e1e6"/><text x="65" y="174" text-anchor="end">-25</text>
+<path d="M75 214h380" stroke="#b35118" stroke-dasharray="6 4"/><text x="65" y="219" text-anchor="end">-50</text>
+<path d="M75 259h380" stroke="#d7e1e6"/><text x="65" y="264" text-anchor="end">-75</text>
+<path d="M75 304h380" stroke="#d7e1e6"/><text x="65" y="309" text-anchor="end">-100</text>
+<path d="M75 349h380" stroke="#d7e1e6"/><text x="65" y="354" text-anchor="end">-125</text>
+<path d="M75 394h380" stroke="#d7e1e6"/><text x="65" y="399" text-anchor="end">-150</text>
+<text x="75" y="419" text-anchor="middle">0</text>
+<text x="170" y="419" text-anchor="middle">25600</text>
+<text x="265" y="419" text-anchor="middle">51200</text>
+<text x="360" y="419" text-anchor="middle">76800</text>
+<text x="455" y="419" text-anchor="middle">102400</text>
+<circle cx="75.0" cy="330.3" r="3.6" fill="#007963"/>
+<circle cx="113.0" cy="326.6" r="3.6" fill="#007963"/>
+<circle cx="151.0" cy="304.5" r="3.6" fill="#007963"/>
+<circle cx="189.0" cy="284.7" r="3.6" fill="#007963"/>
+<circle cx="227.0" cy="266.2" r="3.6" fill="#007963"/>
+<circle cx="265.0" cy="231.0" r="3.6" fill="#007963"/>
+<circle cx="303.0" cy="172.9" r="3.6" fill="#007963"/>
+<circle cx="341.0" cy="152.6" r="3.6" fill="#007963"/>
+<circle cx="379.0" cy="150.2" r="3.6" fill="#007963"/>
+<circle cx="417.0" cy="149.1" r="3.6" fill="#007963"/>
+<circle cx="455.0" cy="148.7" r="3.6" fill="#007963"/>
+<polyline fill="none" stroke="#007963" stroke-width="3" points="75.0,330.3 113.0,326.6 151.0,304.5 189.0,284.7 227.0,266.2 265.0,231.0 303.0,172.9 341.0,152.6 379.0,150.2 417.0,149.1 455.0,148.7"/>
+<circle cx="75.0" cy="351.1" r="3.6" fill="#6148b5"/>
+<circle cx="113.0" cy="344.6" r="3.6" fill="#6148b5"/>
+<circle cx="151.0" cy="342.0" r="3.6" fill="#6148b5"/>
+<circle cx="189.0" cy="329.2" r="3.6" fill="#6148b5"/>
+<circle cx="227.0" cy="313.7" r="3.6" fill="#6148b5"/>
+<circle cx="265.0" cy="294.9" r="3.6" fill="#6148b5"/>
+<circle cx="303.0" cy="272.3" r="3.6" fill="#6148b5"/>
+<circle cx="341.0" cy="259.8" r="3.6" fill="#6148b5"/>
+<circle cx="379.0" cy="242.3" r="3.6" fill="#6148b5"/>
+<circle cx="417.0" cy="220.6" r="3.6" fill="#6148b5"/>
+<circle cx="455.0" cy="212.5" r="3.6" fill="#6148b5"/>
+<polyline fill="none" stroke="#6148b5" stroke-width="3" points="75.0,351.1 113.0,344.6 151.0,342.0 189.0,329.2 227.0,313.7 265.0,294.9 303.0,272.3 341.0,259.8 379.0,242.3 417.0,220.6 455.0,212.5"/>
+<text x="552" y="102" class="head">Gaussian PPO</text>
+<path d="M552 124h380" stroke="#d7e1e6"/><text x="542" y="129" text-anchor="end">0</text>
+<path d="M552 169h380" stroke="#d7e1e6"/><text x="542" y="174" text-anchor="end">-25</text>
+<path d="M552 214h380" stroke="#b35118" stroke-dasharray="6 4"/><text x="542" y="219" text-anchor="end">-50</text>
+<path d="M552 259h380" stroke="#d7e1e6"/><text x="542" y="264" text-anchor="end">-75</text>
+<path d="M552 304h380" stroke="#d7e1e6"/><text x="542" y="309" text-anchor="end">-100</text>
+<path d="M552 349h380" stroke="#d7e1e6"/><text x="542" y="354" text-anchor="end">-125</text>
+<path d="M552 394h380" stroke="#d7e1e6"/><text x="542" y="399" text-anchor="end">-150</text>
+<text x="552" y="419" text-anchor="middle">0</text>
+<text x="647" y="419" text-anchor="middle">25600</text>
+<text x="742" y="419" text-anchor="middle">51200</text>
+<text x="837" y="419" text-anchor="middle">76800</text>
+<text x="932" y="419" text-anchor="middle">102400</text>
+<circle cx="552.0" cy="329.3" r="3.6" fill="#007963"/>
+<circle cx="590.0" cy="341.1" r="3.6" fill="#007963"/>
+<circle cx="628.0" cy="314.0" r="3.6" fill="#007963"/>
+<circle cx="666.0" cy="293.6" r="3.6" fill="#007963"/>
+<circle cx="704.0" cy="282.0" r="3.6" fill="#007963"/>
+<circle cx="742.0" cy="258.6" r="3.6" fill="#007963"/>
+<circle cx="780.0" cy="210.4" r="3.6" fill="#007963"/>
+<circle cx="818.0" cy="161.3" r="3.6" fill="#007963"/>
+<circle cx="856.0" cy="158.0" r="3.6" fill="#007963"/>
+<circle cx="894.0" cy="156.4" r="3.6" fill="#007963"/>
+<circle cx="932.0" cy="154.3" r="3.6" fill="#007963"/>
+<polyline fill="none" stroke="#007963" stroke-width="3" points="552.0,329.3 590.0,341.1 628.0,314.0 666.0,293.6 704.0,282.0 742.0,258.6 780.0,210.4 818.0,161.3 856.0,158.0 894.0,156.4 932.0,154.3"/>
+<circle cx="552.0" cy="352.7" r="3.6" fill="#6148b5"/>
+<circle cx="590.0" cy="342.7" r="3.6" fill="#6148b5"/>
+<circle cx="628.0" cy="341.9" r="3.6" fill="#6148b5"/>
+<circle cx="666.0" cy="336.5" r="3.6" fill="#6148b5"/>
+<circle cx="704.0" cy="318.9" r="3.6" fill="#6148b5"/>
+<circle cx="742.0" cy="311.2" r="3.6" fill="#6148b5"/>
+<circle cx="780.0" cy="304.7" r="3.6" fill="#6148b5"/>
+<circle cx="818.0" cy="302.6" r="3.6" fill="#6148b5"/>
+<circle cx="856.0" cy="300.6" r="3.6" fill="#6148b5"/>
+<circle cx="894.0" cy="300.4" r="3.6" fill="#6148b5"/>
+<circle cx="932.0" cy="298.7" r="3.6" fill="#6148b5"/>
+<polyline fill="none" stroke="#6148b5" stroke-width="3" points="552.0,352.7 590.0,342.7 628.0,341.9 666.0,336.5 704.0,318.9 742.0,311.2 780.0,304.7 818.0,302.6 856.0,300.6 894.0,300.4 932.0,298.7"/>
+<text x="500" y="447" text-anchor="middle">Training transitions</text>
+<text x="500" y="476" text-anchor="middle">Dashed line marks −50. The two batch sizes used independent seed sets and different update counts.</text></svg>

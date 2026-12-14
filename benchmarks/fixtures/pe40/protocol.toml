@@ -1,0 +1,62 @@
+# Shared EXP-043 settings only. See docs/ppo-parity-pe40.md for implementation differences.
+schema_version = 1
+algorithm = "gaussian_ppo"
+environment = "ferroflow_pendulum_post_step_v1"
+observation = "cos_theta,sin_theta,omega/8"
+reward = "-0.1*(theta_next^2+0.1*omega_next^2+0.001*clipped_torque^2)"
+torque_limit = 2
+episode_horizon = 200
+training_seeds = [201,202,203,204,205,206,207,208,209,210]
+total_steps = 102400
+lanes = 8
+rollout = 128
+minibatch = 64
+max_epochs = 10
+learning_rate = 0.0005
+lr_schedule = "linear_by_rollout"
+gamma = 0.99
+gae_lambda = 0.95
+normalize_advantage = "minibatch"
+normalize_reward = "shared_discounted_return_running_variance_clip10"
+actor_critic = "separate_64_64_tanh"
+clip = 0.2
+entropy_coefficient = 0.0
+value_coefficient = 0.5
+max_grad_norm = 0.5
+adam_epsilon = 0.00001
+target_kl = 0.02
+evaluation = "stochastic_final_policy_raw_returns"
+reset_seed_start = 1300001
+action_noise_seed = 1400001
+eval_episodes = 16
+margin_return_points = 5
+bootstrap_draws = 20000
+bootstrap_seed = 43
+
+[burn]
+source = "EXP-042"
+timeout_bootstrap = true
+advantage_std = "population"
+value_loss = "half_mse"
+kl_stop = "epoch_mean_after_update"
+
+[leanrl]
+revision = "760837e0844e32bb5e1b06afb612ac694f7240ca"
+timeout_bootstrap = false
+advantage_std = "sample"
+value_loss = "half_mse"
+kl_stop = "each_minibatch_after_update"
+
+[cleanrl]
+revision = "fe8d8a03c41a7ef5b523e2e354bd01c363e786bb"
+timeout_bootstrap = false
+advantage_std = "sample"
+value_loss = "half_mse"
+kl_stop = "last_minibatch_after_epoch"
+
+[sb3]
+revision = "928637704bac7a3334a82c5f01b5f022d514384c"
+timeout_bootstrap = true
+advantage_std = "sample"
+value_loss = "mse"
+kl_stop = "each_minibatch_before_update_1.5x"

@@ -1,4 +1,6 @@
 //! Fixed FP32 parity fixtures and synchronized W3/W4-shaped smoke benchmarks.
+#[path = "burn_lab/w4.rs"]
+mod w4;
 use burn::{
     optim::{AdamConfig, GradientsParams},
     prelude::*,
@@ -216,6 +218,8 @@ fn main() {
     let device: Device = match std::env::args().nth(1).as_deref() {
         #[cfg(feature = "cpu")]
         Some("cpu") => Device::flex(),
+        #[cfg(feature = "cubecl-cpu")]
+        Some("cubecl-cpu") => Device::cpu(),
         #[cfg(feature = "wgpu")]
         Some("wgpu") => Device::wgpu(DeviceKind::DefaultDevice),
         #[cfg(feature = "wgpu")]
@@ -230,9 +234,12 @@ fn main() {
         Some("cuda") => Device::cuda(0),
         #[cfg(feature = "metal")]
         Some("metal") => Device::metal(DeviceKind::DefaultDevice),
-        _ => panic!("choose an enabled device: cpu, wgpu, integrated, discrete, vulkan, rocm, cuda, or metal"),
+        _ => panic!("choose an enabled device: cpu, cubecl-cpu, wgpu, integrated, discrete, vulkan, rocm, cuda, or metal"),
     };
     eprintln!("device {device:?}");
+    if std::env::args().nth(2).as_deref() == Some("w4") {
+        return w4::run(&device);
+    }
     fixtures(&device);
     parity(&device);
     if std::env::args().nth(2).as_deref() == Some("bench") {

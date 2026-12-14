@@ -13,16 +13,20 @@ use ferroflow::{
 };
 use ferroflow_runtime::{FlowInferencePolicy, InferenceLayer};
 
-fn upload<const D: usize>(data: &[f32], shape: [usize; D], device: &Device) -> Tensor<D> {
+pub(crate) fn upload<const D: usize>(
+    data: &[f32],
+    shape: [usize; D],
+    device: &Device,
+) -> Tensor<D> {
     Tensor::from_data(TensorData::new(data.to_vec(), shape), device)
 }
-fn read<const D: usize>(tensor: Tensor<D>) -> Vec<f32> {
+pub(crate) fn read<const D: usize>(tensor: Tensor<D>) -> Vec<f32> {
     tensor
         .into_data()
         .try_into_vec::<f32>()
         .expect("FP32 tensor")
 }
-fn import_linear(layer: &ferroflow::mlp::Lin, device: &Device) -> Linear {
+pub(crate) fn import_linear(layer: &ferroflow::mlp::Lin, device: &Device) -> Linear {
     let mut weight = vec![0.; layer.w.len()];
     for o in 0..layer.out_dim {
         for i in 0..layer.in_dim {
@@ -72,11 +76,11 @@ fn native_tanh(z: Tensor<2>) -> Tensor<2> {
 }
 
 #[derive(Module, Debug)]
-struct Critic {
-    layers: Vec<Linear>,
+pub(crate) struct Critic {
+    pub(crate) layers: Vec<Linear>,
 }
 impl Critic {
-    fn forward(&self, mut x: Tensor<2>) -> Tensor<2> {
+    pub(crate) fn forward(&self, mut x: Tensor<2>) -> Tensor<2> {
         let (last, hidden) = self.layers.split_last().expect("critic layers");
         for layer in hidden {
             x = native_tanh(layer.forward(x));
@@ -224,6 +228,7 @@ pub struct BurnFpoBackend {
     inference: Option<ActorCritic>,
     resident_updates: bool,
     resident: Option<ResidentRollout>,
+    health: Option<std::cell::RefCell<Vec<crate::UpdateHealth>>>,
 }
 impl BurnFpoBackend {
     pub fn new(cfg: &Config, velocity: VelocityNet, critic: Net, device: &Device) -> Self {
@@ -261,6 +266,7 @@ impl BurnFpoBackend {
             inference: None,
             resident_updates: false,
             resident: None,
+            health: None,
         }
     }
     /// Experimental rollout-only optimization; optimizer semantics are unchanged.
@@ -270,6 +276,10 @@ impl BurnFpoBackend {
     }
     /// Experimental bounded resident input cache, including Stage A rollout batching.
     pub fn with_resident_updates(mut self) -> Self {
+        assert!(
+            self.health.is_none(),
+            "resident updates cannot collect host health diagnostics"
+        );
         self.batched_rollout = true;
         self.resident_updates = true;
         self
@@ -331,12 +341,25 @@ impl BurnFpoBackend {
         clip_joint(&self.model, &mut grads, cfg.max_grad_norm);
         grads
     }
+    /// Enable synchronous per-minibatch diagnostics on the host update path.
+    /// Drain with `take_health` at rollout boundaries, before exceeding 65,536 entries.
+    pub fn with_health(mut self) -> Self {
+        assert!(
+            !self.resident_updates,
+            "health diagnostics require host updates"
+        );
+        self.health = Some(Default::default());
+        self
+    }
+    pub fn take_health(&self) -> Vec<crate::UpdateHealth> {
+        self.health.as_ref().expect("enable with_health").take()
+    }
     fn gradients(&self, cfg: &Config, batch: FpoBatch<'_>) -> GradientsParams {
         let b = batch.samples.batch_size;
         let d = &self.train_device;
         let (pred, target) =
             cfm_prediction(&self.model.actor, cfg, batch.samples, self.od, self.ad, d);
-        let actor = fpo_pp_loss(
+        let (actor, ratio) = crate::fpo_objective::loss_and_ratio(
             cfg,
             pred,
             target,
@@ -349,7 +372,22 @@ impl BurnFpoBackend {
             .forward(upload(batch.samples.observations, [b, self.od], d));
         let critic =
             (values - upload(batch.returns, [b, 1], d)).square().mean() * (0.5 * cfg.vf_coef);
-        let mut grads = GradientsParams::from_grads((actor + critic).backward(), &self.model);
+        let mut grads =
+            GradientsParams::from_grads((actor.clone() + critic.clone()).backward(), &self.model);
+        if let Some(log) = &self.health {
+            let report = crate::UpdateHealth::measure(
+                &self.model.actor.layers,
+                &self.model.critic.layers,
+                &grads,
+                actor,
+                critic,
+                ratio,
+                cfg.clip,
+            );
+            let mut log = log.borrow_mut();
+            assert!(log.len() < 65536, "drain take_health at rollout boundaries");
+            log.push(report);
+        }
         clip_joint(&self.model, &mut grads, cfg.max_grad_norm);
         grads
     }
@@ -538,6 +576,26 @@ mod tests {
         vec_env::VecEnv,
     };
 
+    #[cfg(feature = "cpu")]
+    fn diagnostic_backend() -> BurnFpoBackend {
+        let cfg = Config::default();
+        let mut rng = Rng::new(1);
+        let vel = VelocityNet::new(&mut rng, 3, 1, cfg.hidden_dim);
+        let critic = Net::new(&mut rng, &[3, 64, 64, 1]);
+        BurnFpoBackend::new(&cfg, vel, critic, &Device::flex())
+    }
+    #[cfg(feature = "cpu")]
+    #[test]
+    #[should_panic(expected = "resident updates cannot collect host health diagnostics")]
+    fn resident_after_health_is_rejected() {
+        diagnostic_backend().with_health().with_resident_updates();
+    }
+    #[cfg(feature = "cpu")]
+    #[test]
+    #[should_panic(expected = "health diagnostics require host updates")]
+    fn health_after_resident_is_rejected() {
+        diagnostic_backend().with_resident_updates().with_health();
+    }
     fn data(n: usize, salt: usize) -> Vec<f32> {
         (0..n)
             .map(|i| ((i * 17 + salt * 11) % 43) as f32 / 31. - 0.65)

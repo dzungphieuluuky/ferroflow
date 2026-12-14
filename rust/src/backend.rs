@@ -20,6 +20,8 @@ pub struct PpoBatch<'a> {
 
 #[derive(Clone, Copy)]
 pub struct PpoUpdateParams {
+    /// Use the on-policy log-probability objective instead of the clipped ratio.
+    pub a2c: bool,
     pub lr: f32,
     pub clip: f32,
     pub vf_coef: f32,
@@ -129,11 +131,16 @@ impl PolicyBackend for StdBackend {
             let log_ratio = new_logp - batch.old_logp[k];
             let ratio = log_ratio.exp();
             approx_kl_sum += (ratio - 1.0) - log_ratio;
-            let unclipped = ratio * batch.adv[k];
-            let clipped = ratio.clamp(1.0 - params.clip, 1.0 + params.clip) * batch.adv[k];
-            pg_loss_sum += -unclipped.min(clipped);
-            let active = if unclipped > clipped { 0.0 } else { 1.0 };
-            let dlogp = -active * batch.adv[k] * ratio / b as f32;
+            let dlogp = if params.a2c {
+                pg_loss_sum -= new_logp * batch.adv[k];
+                -batch.adv[k] / b as f32
+            } else {
+                let unclipped = ratio * batch.adv[k];
+                let clipped = ratio.clamp(1.0 - params.clip, 1.0 + params.clip) * batch.adv[k];
+                pg_loss_sum += -unclipped.min(clipped);
+                let active = if unclipped > clipped { 0.0 } else { 1.0 };
+                -active * batch.adv[k] * ratio / b as f32
+            };
             for (d, &m) in means.iter().enumerate() {
                 let idx = k * ad + d;
                 let z = (batch.act[idx] - m) / std;

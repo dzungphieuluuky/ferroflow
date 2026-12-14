@@ -47,10 +47,8 @@ impl std::fmt::Display for EngineError {
 }
 impl std::error::Error for EngineError {}
 
-pub(crate) fn validate_model(
-    policy: &FlowInferencePolicy,
-    batch: usize,
-) -> Result<Layout, EngineError> {
+/// Check FFIF layer connectivity and batch storage bounds before importing weights.
+pub fn validate_model(policy: &FlowInferencePolicy, batch: usize) -> Result<Layout, EngineError> {
     let layout = Layout {
         observation: policy.obs_dim,
         latent: policy.chunk_dim,
@@ -63,6 +61,7 @@ pub(crate) fn validate_model(
             || l.out_dim == 0
             || l.b.len() != l.out_dim
             || l.in_dim.checked_mul(l.out_dim) != Some(l.w.len())
+            || !l.w.iter().chain(&l.b).all(|x| x.is_finite())
             || l.out_dim
                 .checked_mul(batch)
                 .is_none_or(|n| n > isize::MAX as usize / 4)
@@ -110,12 +109,8 @@ impl ModelRunner for CpuRunner<'_> {
         Ok(())
     }
 }
-pub(crate) fn check_buffers(
-    l: Layout,
-    rows: usize,
-    x: &[f32],
-    y: &[f32],
-) -> Result<(), EngineError> {
+pub fn check_buffers(l: Layout, rows: usize, x: &[f32], y: &[f32]) -> Result<(), EngineError> {
+    l.validate(l.batch)?;
     if rows == 0 || rows > l.batch || x.len() != rows * l.width() || y.len() != rows * l.latent {
         return Err(EngineError::Layout);
     }
@@ -240,9 +235,7 @@ impl GenerativeStatePool {
             latents: vec![0.; capacity * l.latent],
             input: vec![0.; l.batch * l.width()],
             output: vec![0.; l.batch * l.latent],
-            freqs: std::array::from_fn(|i| {
-                ((2 * i) as f32 * -10_000f32.ln() / TIME_DIM as f32).exp()
-            }),
+            freqs: super::time_frequencies(),
         }
     }
     /// Numeric payload only, excluding model, queue metadata and backend storage.
@@ -260,11 +253,8 @@ impl GenerativeStatePool {
             let slot = s.slots[i];
             let t = rule.time(slot.step, slot.steps);
             row[..l.latent].copy_from_slice(&self.latents[i * l.latent..][..l.latent]);
-            for (j, &f) in self.freqs.iter().enumerate() {
-                let arg = t * f * 2. * std::f32::consts::PI;
-                row[l.latent + j] = arg.sin();
-                row[l.latent + j + TIME_DIM / 2] = arg.cos();
-            }
+            row[l.latent..l.latent + TIME_DIM]
+                .copy_from_slice(&super::time_features(t, &self.freqs));
             row[l.latent + TIME_DIM..]
                 .copy_from_slice(&self.observations[i * l.observation..][..l.observation]);
         }

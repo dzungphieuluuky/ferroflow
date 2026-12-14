@@ -245,3 +245,205 @@ pub fn fql_actor_loss(
     assert!(distill_weight.is_finite() && distill_weight >= 0.);
     distillation_loss(actions, teacher, None, None) * distill_weight - q.mean()
 }
+
+#[cfg(feature = "rl")]
+mod classic_losses;
+#[cfg(feature = "rl")]
+pub use classic_losses::{
+    c51_project, ddpg_actor_loss, ddpg_critic_loss, her_future_relabel, ppg_aux_loss,
+    qdagger_distillation_loss, rnd_prediction_loss, tqc_quantile_loss, GoalTransition,
+};
+
+#[cfg(feature = "rl")]
+mod recurrent_ppo;
+#[cfg(feature = "rl")]
+pub use recurrent_ppo::{
+    run_burn_recurrent_ppo_cartpole, run_burn_recurrent_ppo_cartpole_observed, BurnRecurrentPpo,
+    RecurrentHealth, RecurrentPpoConfig, RecurrentRollout,
+};
+
+#[cfg(feature = "rl")]
+mod ppg_backend;
+#[cfg(feature = "rl")]
+pub use ppg_backend::{
+    run_burn_ppg_cartpole, run_burn_ppg_cartpole_observed, BurnPpg, PpgBatch, PpgConfig,
+};
+
+#[cfg(feature = "rl")]
+mod tqc_backend;
+#[cfg(feature = "rl")]
+pub use tqc_backend::{
+    run_burn_tqc, run_burn_tqc_observed, truncate_quantiles, BurnTqc, TqcConfig, TqcHealth,
+};
+
+#[cfg(feature = "rl")]
+mod her_backend;
+#[cfg(feature = "rl")]
+pub use her_backend::{
+    run_burn_her_ddpg, run_burn_her_ddpg_observed, GoalEnv, GoalState, GoalStep, HerConfig,
+    HerReplay,
+};
+
+#[cfg(feature = "rl")]
+mod rnd_backend;
+#[cfg(feature = "rl")]
+pub use rnd_backend::{
+    run_burn_rnd_ppo, run_burn_rnd_ppo_observed, BurnRnd, RndHealth, RndPpoConfig,
+};
+#[cfg(feature = "rl")]
+mod qdagger_backend;
+#[cfg(feature = "rl")]
+pub use qdagger_backend::{
+    run_burn_qdagger_cartpole, run_burn_qdagger_cartpole_observed, BurnQdagger, QdaggerConfig,
+};
+
+#[cfg(feature = "rl")]
+mod c51_backend;
+#[cfg(feature = "rl")]
+pub use c51_backend::{run_burn_c51_cartpole, run_burn_c51_cartpole_observed, BurnC51, C51Config};
+
+#[cfg(feature = "rl")]
+mod ddpg_backend;
+#[cfg(feature = "rl")]
+pub use ddpg_backend::{run_burn_ddpg, run_burn_ddpg_observed, BurnDdpg, DdpgHealth};
+
+#[cfg(feature = "rl")]
+mod ppo_backend;
+#[cfg(feature = "rl")]
+pub use ppo_backend::{BurnPpoBackend, UpdateHealth};
+
+/// Adapt the common PPO hyperparameter container to A2C's synchronous
+/// one-epoch, full-rollout, unclipped optimization semantics.
+#[cfg(feature = "rl")]
+pub fn a2c_configuration(
+    cfg: &ferroflow::ppo::Config,
+    environments: usize,
+) -> ferroflow::ppo::Config {
+    assert!(environments > 0);
+    let mut config = cfg.clone();
+    config.epochs = 1;
+    config.minibatch = config
+        .rollout_steps
+        .checked_mul(environments)
+        .expect("A2C rollout size overflow");
+    config.target_kl = None;
+    config.clip_vloss = false;
+    config
+}
+
+/// Run continuous-action A2C with Burn trainable weights and Adam, while the
+/// existing native collector handles deterministic environment interaction.
+#[cfg(feature = "rl")]
+pub fn run_burn_a2c(
+    cfg: &ferroflow::ppo::Config,
+    venv: &mut ferroflow::vec_env::VecEnv,
+    device: &Device,
+) -> f32 {
+    run_burn_a2c_observed(cfg, venv, device, |_, _, _, _| {})
+}
+
+/// A2C learning-health snapshots measure real Burn optimizer updates.
+#[cfg(feature = "rl")]
+pub fn run_burn_a2c_observed(
+    cfg: &ferroflow::ppo::Config,
+    venv: &mut ferroflow::vec_env::VecEnv,
+    device: &Device,
+    mut observe: impl FnMut(&BurnPpoBackend, usize, usize, f32),
+) -> f32 {
+    let a2c_cfg = a2c_configuration(cfg, venv.num_envs());
+    let mut rng = ferroflow::env::Rng::new(a2c_cfg.seed);
+    let rollout = ferroflow::backend::StdBackend::new(
+        &mut rng,
+        venv.obs_dim(),
+        venv.act_dim(),
+        venv.act_bound(),
+    );
+    let mut backend = BurnPpoBackend::new(rollout, device);
+    let mut updates = 0usize;
+    let mut last_loss = 0.0f32;
+    ferroflow::ppo::run_vec_a2c_observed(
+        &a2c_cfg,
+        venv,
+        &mut backend,
+        &mut rng,
+        |backend, steps, _| {
+            for health in backend.take_health() {
+                assert!(health.actor.is_finite() && health.critic.is_finite());
+                assert!(health.actor_grad.is_finite() && health.critic_grad.is_finite());
+                last_loss = health.actor + health.critic;
+                updates += 1;
+            }
+            observe(backend, steps, updates, last_loss);
+        },
+    )
+}
+
+#[cfg(all(test, feature = "cpu", feature = "rl"))]
+mod a2c_config_tests {
+    #[test]
+    fn ppo_defaults_are_adapted_to_a2c_full_batch_update() {
+        let ppo = ferroflow::ppo::Config::default();
+        let cfg = super::a2c_configuration(&ppo, 4);
+        assert_eq!(cfg.epochs, 1);
+        assert_eq!(cfg.minibatch, cfg.rollout_steps * 4);
+        assert_eq!(cfg.target_kl, None);
+        assert!(!cfg.clip_vloss);
+        assert_eq!(cfg.lr, ppo.lr);
+        assert_eq!(cfg.total_steps, ppo.total_steps);
+        assert_eq!(cfg.gamma, ppo.gamma);
+        assert!(cfg.validate(4).is_ok());
+    }
+}
+
+#[cfg(all(test, feature = "rl"))]
+#[test]
+fn replay_requires_an_attainable_update() {
+    for (total_steps, learning_starts, capacity, valid) in [
+        (500, 500, 64, false),
+        (501, 500, 63, false),
+        (63, 0, 64, false),
+        (501, 500, 64, true),
+    ] {
+        macro_rules! check {
+            ($ty:ident) => {
+                assert_eq!(
+                    $ty {
+                        total_steps,
+                        learning_starts,
+                        capacity,
+                        batch_size: 64,
+                        ..Default::default()
+                    }
+                    .validate()
+                    .is_ok(),
+                    valid
+                );
+            };
+        }
+        check!(C51Config);
+        check!(QdaggerConfig);
+        check!(TqcConfig);
+    }
+}
+
+#[cfg(feature = "rl")]
+fn validate_replay(
+    steps: usize,
+    warmup: usize,
+    capacity: usize,
+    batch: usize,
+    rows_per_step: usize,
+) -> Result<(), &'static str> {
+    if warmup >= steps {
+        return Err("learning_starts must be below total_steps");
+    }
+    if batch == 0 || batch > capacity || batch > steps.saturating_mul(rows_per_step) {
+        return Err("replay must be able to fill a nonempty batch");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "rl")]
+fn should_observe_checkpoint(step: usize, total_steps: usize, eval_every: usize) -> bool {
+    step == total_steps || (eval_every > 0 && step.is_multiple_of(eval_every))
+}

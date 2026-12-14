@@ -4,6 +4,7 @@ members = [
     "rust",
     "crates/gen-*",
     "crates/ferroflow-runtime",
+    "crates/ferroflow-kernels",
     "xtask",
 ]
 

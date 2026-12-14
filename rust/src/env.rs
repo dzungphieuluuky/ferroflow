@@ -264,3 +264,20 @@ mod tests {
         assert!(first != a.next_u64());
     }
 }
+
+#[test]
+fn gaussian_moments_and_lag_one_are_stable() {
+    let mut rng = Rng::new(739);
+    let mut prev = 0.;
+    let (mut sum, mut squares, mut lag) = (0., 0., 0.);
+    for _ in 0..65536 {
+        let x = f64::from(rng.normal());
+        sum += x;
+        squares += x * x;
+        lag += prev * x;
+        prev = x;
+    }
+    assert!((sum / 65536.).abs() < 0.02);
+    assert!((squares / 65536. - 1.).abs() < 0.03);
+    assert!((lag / 65536.).abs() < 0.02);
+}
