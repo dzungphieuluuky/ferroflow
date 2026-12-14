@@ -2,9 +2,9 @@
 //! intrinsic novelty scores. This component can be attached to on-policy
 //! reward collection; it is not itself a complete actor-critic algorithm.
 use crate::{
+    classic_losses::rnd_squared_error,
     ddpg_backend::Network,
     fpo_backend::{read, upload},
-    rnd_prediction_loss,
 };
 use burn::{
     optim::{AdamConfig, GradientsParams, ModuleOptimizer},
@@ -15,7 +15,7 @@ use ferroflow::env::Rng;
 #[derive(Debug, Clone, Copy)]
 pub struct RndHealth {
     pub predictor_mse: f32,
-    /// Mean novelty on the same observations after the predictor step.
+    /// Mean per-state novelty before the predictor step, as used by the PPO bonus.
     pub novelty_mean: f32,
 }
 pub struct BurnRnd {
@@ -59,28 +59,31 @@ impl BurnRnd {
     }
     /// Update predictor only. The target's parameter IDs and values never change.
     pub fn update(&mut self, observations: &[f32], learning_rate: f32) -> RndHealth {
-        let predictor_mse = self.update_predictor(observations, learning_rate);
-        let novel = self.intrinsic_rewards(observations);
+        let (predictor_mse, novel) = self.update_predictor(observations, learning_rate);
         RndHealth {
             predictor_mse,
             novelty_mean: novel.iter().sum::<f32>() / novel.len() as f32,
         }
     }
-    fn update_predictor(&mut self, observations: &[f32], learning_rate: f32) -> f32 {
+    fn update_predictor(&mut self, observations: &[f32], learning_rate: f32) -> (f32, Vec<f32>) {
         assert!(learning_rate.is_finite() && learning_rate > 0.);
         assert!(!observations.is_empty() && observations.len().is_multiple_of(self.obs_dim));
         let b = observations.len() / self.obs_dim;
         let x = upload(observations, [b, self.obs_dim], &self.device);
         let fixed = self.fixed_target.forward(x.clone());
         let predicted = self.predictor.forward(x);
-        let loss = rnd_prediction_loss(predicted, fixed);
+        let error = rnd_squared_error(predicted, fixed);
+        // Freeze the per-state bonuses before the optimizer changes the predictor.
+        let bonus =
+            read((error.clone().detach().sum_dim(1) / self.feature_dim as f32).reshape([b]));
+        let loss = error.mean();
         let loss_value = loss.clone().into_scalar::<f32>();
         assert!(loss_value.is_finite(), "RND predictor MSE nonfinite");
         let grads = GradientsParams::from_grads(loss.backward(), &self.predictor);
         self.predictor = self
             .optimizer
             .step(learning_rate as f64, self.predictor.clone(), grads);
-        loss_value
+        (loss_value, bonus)
     }
 }
 
@@ -153,15 +156,13 @@ pub fn run_burn_rnd_ppo_observed(
         &mut backend,
         &mut rng,
         |observations, count| {
-            let novelty = rnd.intrinsic_rewards(observations);
+            let (loss, novelty) = rnd.update_predictor(observations, cfg.predictor_learning_rate);
             assert_eq!(novelty.len(), count);
             let bonuses = novelty
                 .iter()
                 .map(|x| (x * cfg.intrinsic_weight).clamp(0., cfg.max_intrinsic_reward))
                 .collect();
-            // Updating the predictor changes future novelty estimates but
-            // never changes the bonus already attached to this transition.
-            predictor_loss.set(rnd.update_predictor(observations, cfg.predictor_learning_rate));
+            predictor_loss.set(loss);
             predictor_updates.set(predictor_updates.get() + 1);
             bonuses
         },
@@ -192,12 +193,14 @@ mod tests {
         let observations = [0.3, -0.2, 1., 0.1, 0.6, -0.7, -0.8, 0.2, 0.4];
         let before = rnd.intrinsic_rewards(&observations);
         let old = read(rnd.fixed_target.layers[0].weight.val());
+        let (_, bonus) = rnd.update_predictor(&observations, 1e-3);
+        assert_eq!(before, bonus);
         for _ in 0..18 {
+            let pre = rnd.intrinsic_rewards(&observations);
             let health = rnd.update(&observations, 1e-3);
-            let post = rnd.intrinsic_rewards(&observations);
             assert_eq!(
                 health.novelty_mean,
-                post.iter().sum::<f32>() / post.len() as f32
+                pre.iter().sum::<f32>() / pre.len() as f32
             );
             assert!(health.predictor_mse.is_finite() && health.novelty_mean.is_finite());
         }

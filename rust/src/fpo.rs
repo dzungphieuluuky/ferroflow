@@ -2,12 +2,11 @@
 
 use crate::collector::{Collector, Envs};
 use crate::env::{Env, Rng};
+use crate::gen_policy::{time_embed, TIME_DIM};
 use crate::mlp::{Activation, Net};
 use crate::ppo::shuffle;
 use crate::storage::{RolloutShape, TrajectoryStorage};
 use std::time::Instant;
-
-const TIME_DIM: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Surrogate {
@@ -118,21 +117,13 @@ impl VelocityNet {
 
     fn build_input(&self, x_t: &[f32], t: &[f32], obs: &[f32], batch: usize) -> Vec<f32> {
         let in_dim = self.act_dim + TIME_DIM + self.obs_dim;
-        let half = TIME_DIM / 2;
-        let mut freqs = [0.0f32; TIME_DIM / 2];
-        for (i, f) in freqs.iter_mut().enumerate() {
-            *f = ((2 * i) as f32 * -(10_000.0f32.ln()) / TIME_DIM as f32).exp();
-        }
         let mut inp = vec![0.0f32; batch * in_dim];
         for k in 0..batch {
             let base = k * in_dim;
             inp[base..base + self.act_dim]
                 .copy_from_slice(&x_t[k * self.act_dim..(k + 1) * self.act_dim]);
-            for i in 0..half {
-                let arg = t[k] * freqs[i] * 2.0 * std::f32::consts::PI;
-                inp[base + self.act_dim + i] = arg.sin();
-                inp[base + self.act_dim + half + i] = arg.cos();
-            }
+            inp[base + self.act_dim..base + self.act_dim + TIME_DIM]
+                .copy_from_slice(&time_embed(t[k]));
             inp[base + self.act_dim + TIME_DIM..base + in_dim]
                 .copy_from_slice(&obs[k * self.obs_dim..(k + 1) * self.obs_dim]);
         }
@@ -198,13 +189,24 @@ impl VelocityNet {
     ) -> Vec<f32> {
         assert_eq!(x.len(), batch * self.act_dim);
         let dt = 1.0 / steps as f32;
-        let mut t = vec![0.0f32; batch];
+        assert_eq!(obs.len(), batch * self.obs_dim);
+        let width = self.act_dim + TIME_DIM + self.obs_dim;
+        let mut inp = vec![0.; batch * width];
+        for (row, state) in inp
+            .chunks_exact_mut(width)
+            .zip(obs.chunks_exact(self.obs_dim))
+        {
+            row[self.act_dim + TIME_DIM..].copy_from_slice(state);
+        }
         for i in 0..steps {
-            let tv = i as f32 * dt;
-            for v in t.iter_mut() {
-                *v = tv;
+            let time = time_embed(i as f32 * dt);
+            for (row, action) in inp
+                .chunks_exact_mut(width)
+                .zip(x.chunks_exact(self.act_dim))
+            {
+                row[..self.act_dim].copy_from_slice(action);
+                row[self.act_dim..self.act_dim + TIME_DIM].copy_from_slice(&time);
             }
-            let inp = self.build_input(&x, &t, obs, batch);
             let v = self.net.forward_eval(&inp, batch);
             for (xi, &vi) in x.iter_mut().zip(v.iter()) {
                 *xi += vi * dt;
@@ -537,14 +539,14 @@ impl FpoBackend for NativeFpoBackend {
             cfm_eval(vel, act_b, obs_b, t_b, eps_b, b, m, huber, cfg.fpo_pp);
         let grad_vout = velocity_gradient(cfg, adv_b, old_l_b, &new_l_b, &diff, ad);
         vel.net.zero_grad();
-        let _ = vel.net.backward(&vcache, b * m, &grad_vout, false);
+        vel.net.backward_parameters(&vcache, b * m, &grad_vout);
         let (vals, ccache) = critic.forward(obs_b, b);
         let mut grad_v = vec![0.0f32; b];
         for k in 0..b {
             grad_v[k] = cfg.vf_coef * (vals[k] - ret_b[k]) / b as f32;
         }
         critic.zero_grad();
-        let _ = critic.backward(&ccache, b, &grad_v, false);
+        critic.backward_parameters(&ccache, b, &grad_v);
         let norm = (vel.net.grad_norm_sq() + critic.grad_norm_sq()).sqrt();
         if cfg.max_grad_norm > 0.0 && norm > cfg.max_grad_norm {
             let sc = cfg.max_grad_norm / norm;
@@ -853,6 +855,43 @@ fn train_backend<B: FpoBackend>(
 mod tests {
     use super::*;
     use crate::env::Pendulum;
+
+    #[test]
+    fn training_clock_matches_direct_formula_for_distinct_times() {
+        let flow = VelocityNet::new(&mut Rng::new(11), 1, 1, 8);
+        let times = [0., 0.125, 0.63, 1.];
+        let input = flow.build_input(&[0.; 4], &times, &[0.; 4], 4);
+        for (row, t) in input.as_chunks::<{ TIME_DIM + 2 }>().0.iter().zip(times) {
+            for i in 0..TIME_DIM / 2 {
+                let freq = ((2 * i) as f32 * -(10_000.0f32.ln()) / TIME_DIM as f32).exp();
+                let arg = t * freq * 2.0 * std::f32::consts::PI;
+                assert_eq!(row[1 + i], arg.sin());
+                assert_eq!(row[1 + TIME_DIM / 2 + i], arg.cos());
+            }
+        }
+    }
+
+    #[test]
+    fn batched_euler_matches_per_row_time_features() {
+        let mut rng = Rng::new(11);
+        let flow = VelocityNet::new(&mut rng, 3, 2, 32);
+        let state: Vec<_> = (0..51).map(|_| rng.normal()).collect();
+        let noise: Vec<_> = (0..34).map(|_| rng.normal()).collect();
+        for steps in [1, 7, 16] {
+            let dt = 1. / steps as f32;
+            let mut expected = noise.clone();
+            for i in 0..steps {
+                let input = flow.build_input(&expected, &[i as f32 * dt; 17], &state, 17);
+                for (x, v) in expected.iter_mut().zip(flow.net.forward_eval(&input, 17)) {
+                    *x += v * dt;
+                }
+            }
+            assert_eq!(
+                flow.decode_from_noise(&state, 17, steps, noise.clone()),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn ratio_reduction_and_clamps_match_surrogate() {

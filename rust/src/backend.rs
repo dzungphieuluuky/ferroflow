@@ -253,7 +253,7 @@ impl PolicyBackend for StdBackend {
         }
         self.net.add_log_std_grad(grad_log_std);
         #[cfg(not(feature = "ppo-scratch"))]
-        let _ = self.net.actor.backward(&acts, b, &grad_raw, false);
+        self.net.actor.backward_parameters(&acts, b, &grad_raw);
         #[cfg(feature = "ppo-scratch")]
         self.net
             .actor
@@ -294,7 +294,7 @@ impl PolicyBackend for StdBackend {
             grad_v[k] = params.vf_coef * dval / b as f32;
         }
         #[cfg(not(feature = "ppo-scratch"))]
-        let _ = self.net.critic.backward(&vacts, b, &grad_v, false);
+        self.net.critic.backward_parameters(&vacts, b, &grad_v);
         #[cfg(feature = "ppo-scratch")]
         self.net
             .critic

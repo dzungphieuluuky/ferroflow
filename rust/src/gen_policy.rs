@@ -9,7 +9,7 @@
 use crate::env::Rng;
 use crate::mlp::{Activation, Net, NetScratch};
 
-const TIME_DIM: usize = 8;
+pub(crate) const TIME_DIM: usize = 8;
 
 /// Normalized state -> H-step action-chunk dataset (`PE-10`).
 pub struct ChunkDataset {
@@ -83,10 +83,12 @@ impl ChunkDataset {
 }
 
 pub fn time_embed(t: f32) -> [f32; TIME_DIM] {
+    static FREQUENCIES: std::sync::LazyLock<[f32; TIME_DIM / 2]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| ((2 * i) as f32 * -(10_000.0f32.ln()) / TIME_DIM as f32).exp())
+    });
     let mut out = [0.0f32; TIME_DIM];
     let half = TIME_DIM / 2;
-    for i in 0..half {
-        let freq = ((2 * i) as f32 * -(10_000.0f32.ln()) / TIME_DIM as f32).exp();
+    for (i, &freq) in FREQUENCIES.iter().enumerate() {
         let arg = t * freq * 2.0 * std::f32::consts::PI;
         out[i] = arg.sin();
         out[half + i] = arg.cos();
@@ -197,7 +199,7 @@ impl DiffusionPolicy {
             grad[i] = 2.0 * df / n;
         }
         self.net.zero_grad();
-        let _ = self.net.backward(&cache, batch, &grad, false);
+        self.net.backward_parameters(&cache, batch, &grad);
         self.net.clip_grad_norm(1.0);
         self.net.adam_step(lr, self.adam_t);
         self.adam_t += 1.0;
@@ -296,7 +298,7 @@ impl DiffusionPolicy {
             grad_eps[d] = dloss_dlogp * ((x_prev[d] - mu[d]) / var) * (-inv_sqrt_a * coef);
         }
         self.net.zero_grad();
-        let _ = self.net.backward(&cache, 1, &grad_eps, false);
+        self.net.backward_parameters(&cache, 1, &grad_eps);
         self.net.clip_grad_norm(0.5);
         self.net.adam_step(lr, self.adam_t);
         self.adam_t += 1.0;
@@ -384,7 +386,7 @@ impl FlowPolicy {
             grad[i] = 2.0 * df / n;
         }
         self.net.zero_grad();
-        let _ = self.net.backward(&cache, batch, &grad, false);
+        self.net.backward_parameters(&cache, batch, &grad);
         self.net.clip_grad_norm(1.0);
         self.net.adam_step(lr, self.adam_t);
         self.adam_t += 1.0;

@@ -94,11 +94,15 @@ pub fn truncate_quantiles(
 ) -> Vec<f32> {
     assert!(critics > 0 && quantiles > 1 && drop < quantiles);
     assert_eq!(values.len(), critics * quantiles);
-    assert!(values.iter().all(|x| x.is_finite()));
     let mut sorted = values.to_vec();
-    sorted.sort_by(f32::total_cmp);
-    sorted.truncate(critics * (quantiles - drop));
+    sort_and_trim(&mut sorted, critics * (quantiles - drop));
     sorted
+}
+
+fn sort_and_trim(pool: &mut Vec<f32>, retained: usize) {
+    assert!(pool.iter().all(|x| x.is_finite()));
+    pool.sort_unstable_by(f32::total_cmp);
+    pool.truncate(retained);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -234,31 +238,25 @@ impl BurnTqc {
             .iter()
             .map(|t| read(t.forward(next_sa.clone())))
             .collect::<Vec<_>>();
-        let mut labels = Vec::with_capacity(
-            b * self.config.critics * (self.config.quantiles - self.config.drop_per_critic),
-        );
+        let retained = self.config.critics * (self.config.quantiles - self.config.drop_per_critic);
+        let mut labels = Vec::with_capacity(b * retained);
         let next_lp = read(next_logp.detach());
+        let mut pool = Vec::with_capacity(self.config.critics * self.config.quantiles);
         for i in 0..b {
-            let mut pool = Vec::with_capacity(self.config.critics * self.config.quantiles);
+            pool.clear();
             for c in &target_dist {
                 pool.extend_from_slice(
                     &c[i * self.config.quantiles..(i + 1) * self.config.quantiles],
                 );
             }
-            let filtered = truncate_quantiles(
-                &pool,
-                self.config.critics,
-                self.config.quantiles,
-                self.config.drop_per_critic,
-            );
-            labels.extend(filtered.into_iter().map(|z| {
+            sort_and_trim(&mut pool, retained);
+            labels.extend(pool.iter().map(|&z| {
                 batch.rew[i]
                     + self.config.gamma
                         * (1. - batch.done[i])
                         * (z - self.config.entropy_alpha * next_lp[i])
             }));
         }
-        let retained = self.config.critics * (self.config.quantiles - self.config.drop_per_critic);
         let target = upload(&labels, [b, retained], d);
         let sa = Tensor::cat(vec![x.clone(), actions], 1);
         let mut critic_sum = 0.;

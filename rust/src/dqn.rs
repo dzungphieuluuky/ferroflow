@@ -65,6 +65,11 @@ fn argmax(vals: &[f32]) -> usize {
 }
 
 pub fn run_cartpole(cfg: &Config) -> f32 {
+    run_cartpole_observed(cfg, |_, _| {})
+}
+
+/// Inspect initial and final Q networks and the completed optimizer step count.
+pub fn run_cartpole_observed(cfg: &Config, mut observe: impl FnMut(&Net, usize)) -> f32 {
     let mut rng = Rng::new(cfg.seed);
     let mut env = CartPole::new(500);
     let od = 4usize;
@@ -74,6 +79,7 @@ pub fn run_cartpole(cfg: &Config) -> f32 {
         &[od, cfg.hidden, cfg.hidden, n_act],
         Activation::ReLU,
     );
+    observe(&q_net, 0);
     let mut target_net = q_net.clone();
     let mut rb = ReplayBuffer::new(cfg.buffer_size, od, 1);
 
@@ -124,7 +130,7 @@ pub fn run_cartpole(cfg: &Config) -> f32 {
                 grad_q[k * n_act + a_idx] = 2.0 * diff / b as f32;
             }
             q_net.zero_grad();
-            let _ = q_net.backward(&cache, b, &grad_q, false);
+            q_net.backward_parameters(&cache, b, &grad_q);
             q_net.clip_grad_norm(10.0);
             q_net.adam_step(cfg.lr, adam_t);
             adam_t += 1.0;
@@ -150,6 +156,7 @@ pub fn run_cartpole(cfg: &Config) -> f32 {
             );
         }
     }
+    observe(&q_net, (adam_t - 1.) as usize);
     if recent.is_empty() {
         0.0
     } else {

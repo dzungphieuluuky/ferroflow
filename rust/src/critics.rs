@@ -47,7 +47,7 @@ impl TwinQ {
                 *g = 2. * (*g - *t) / b as f32;
             }
             net.zero_grad();
-            net.backward(&cache, b, &grad, false);
+            net.backward_parameters(&cache, b, &grad);
             net.adam_step(lr, self.adam_t);
         }
         self.adam_t += 1.;

@@ -66,9 +66,7 @@ pub(crate) fn action_gradient(critic: &mut Net, batch: &ReplayBatch, act: &[f32]
     let ad = act.len() / b;
     let sa = concat_obs_act(&batch.obs, act, b, od, ad);
     let (_, cache) = critic.forward(&sa, b);
-    critic.zero_grad();
-    let grad = critic.backward(&cache, b, &vec![-1.0 / b as f32; b], false);
-    critic.zero_grad();
+    let grad = critic.backward_input(&cache, b, &vec![-1.0 / b as f32; b]);
     grad.chunks_exact(od + ad)
         .flat_map(|row| row[od..].iter().copied())
         .collect()
@@ -106,7 +104,7 @@ impl Policy for Net {
             *g *= *s * (1. - x * x);
         }
         self.zero_grad();
-        self.backward(&cache, b, &grad, false);
+        self.backward_parameters(&cache, b, &grad);
         self.adam_step(lr, t);
     }
     fn polyak_from(&mut self, src: &Self, tau: f32) {
@@ -119,14 +117,26 @@ fn deterministic(rng: &mut Rng, od: usize, ad: usize, cfg: &Config) -> Net {
 }
 
 pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
-    train(cfg, env, |rng, od, ad| deterministic(rng, od, ad, cfg)).0
+    run_observed(cfg, env, |_, _| {})
+}
+
+/// Inspect the deterministic actor before and after training, with its optimizer step count.
+pub fn run_observed(cfg: &Config, env: &mut dyn Env, observe: impl FnMut(&Net, usize)) -> f32 {
+    train(
+        cfg,
+        env,
+        |rng, od, ad| deterministic(rng, od, ad, cfg),
+        observe,
+    )
+    .0
 }
 pub(crate) fn train<P: Policy>(
     cfg: &Config,
     env: &mut dyn Env,
     make: impl FnOnce(&mut Rng, usize, usize) -> P,
+    observe: impl FnMut(&P, usize),
 ) -> (f32, P) {
-    learn(cfg, Envs::Single(env), make)
+    learn(cfg, Envs::Single(env), make, observe)
 }
 
 /// Vectorized TD3 over `VecEnv` (supports persistent thread pool with `parallel_steps`).
@@ -141,18 +151,21 @@ pub(crate) fn train_vec<P: Policy>(
     parallel_steps: bool,
     make: impl FnOnce(&mut Rng, usize, usize) -> P,
 ) -> f32 {
-    learn(cfg, Envs::Batch(venv, parallel_steps), make).0
+    learn(cfg, Envs::Batch(venv, parallel_steps), make, |_, _| {}).0
 }
 fn learn<P: Policy>(
     cfg: &Config,
     envs: Envs<'_>,
     make: impl FnOnce(&mut Rng, usize, usize) -> P,
+    observe: impl FnMut(&P, usize),
 ) -> (f32, P) {
     let single = envs.single();
     let (od, ad, n_envs) = envs.shape();
     let bound = envs.bounds();
     let mut rng = Rng::new(cfg.seed);
     let mut actor = make(&mut rng, od, ad);
+    let mut observe = observe;
+    observe(&actor, 0);
     let mut critics = TwinQ::new(&mut rng, od + ad, cfg.hidden);
     let mut target_actor = actor.clone();
     let mut rb = ReplayBuffer::new(cfg.buffer_size, od, ad);
@@ -237,6 +250,7 @@ fn learn<P: Policy>(
         }
     }
     profile.report();
+    observe(&actor, (a_adam_t - 1.) as usize);
     (rollout.average(), actor)
 }
 

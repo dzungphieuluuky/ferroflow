@@ -298,8 +298,8 @@ fn checked_sgemm(
 
 #[inline]
 fn linear_forward(layer: &Lin, cur: &[f32], pre: &mut [f32], batch: usize) {
-    let in_dim = layer.in_dim;
-    let out_dim = layer.out_dim;
+    #[cfg(feature = "gemm")]
+    let (in_dim, out_dim) = (layer.in_dim, layer.out_dim);
     #[cfg(feature = "gemm")]
     if use_gemm(batch, in_dim, out_dim) {
         let len = batch.checked_mul(out_dim).expect("GEMM output dimensions");
@@ -309,6 +309,25 @@ fn linear_forward(layer: &Lin, cur: &[f32], pre: &mut [f32], batch: usize) {
         checked_sgemm(batch, in_dim, out_dim, cur, false, &layer.w, true, 1.0, pre);
         return;
     }
+    #[cfg(all(feature = "exact-cpu", target_arch = "x86_64"))]
+    if layer.in_dim >= 32 && is_x86_feature_detected!("avx2") {
+        // SAFETY: only the instruction set differs. Slice bounds are checked in both paths.
+        unsafe { forward_avx2(layer, cur, pre, batch) };
+        return;
+    }
+    forward_rows(layer, cur, pre, batch);
+}
+
+#[cfg(all(feature = "exact-cpu", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn forward_avx2(layer: &Lin, cur: &[f32], pre: &mut [f32], batch: usize) {
+    forward_rows(layer, cur, pre, batch);
+}
+
+// Inline into both targets to vectorize the same eight independent accumulators.
+#[inline(always)]
+fn forward_rows(layer: &Lin, cur: &[f32], pre: &mut [f32], batch: usize) {
+    let (in_dim, out_dim) = (layer.in_dim, layer.out_dim);
     let mut row = 0usize;
     // 4-row register-blocked pass: reuses each weight row 4x from L1 cache.
     while row + 4 <= batch {
@@ -854,6 +873,35 @@ impl Net {
         grad_out: &[f32],
         last_tanh: bool,
     ) -> Vec<f32> {
+        self.backprop::<true, true>(cache, batch, grad_out, last_tanh)
+    }
+
+    pub(crate) fn backward_parameters(
+        &mut self,
+        cache: &[Vec<f32>],
+        batch: usize,
+        grad_out: &[f32],
+    ) {
+        self.backprop::<true, false>(cache, batch, grad_out, false);
+    }
+
+    /// Differentiate through a frozen critic without changing its gradients.
+    pub(crate) fn backward_input(
+        &mut self,
+        cache: &[Vec<f32>],
+        batch: usize,
+        grad_out: &[f32],
+    ) -> Vec<f32> {
+        self.backprop::<false, true>(cache, batch, grad_out, false)
+    }
+
+    fn backprop<const PARAMETERS: bool, const INPUT: bool>(
+        &mut self,
+        cache: &[Vec<f32>],
+        batch: usize,
+        grad_out: &[f32],
+        last_tanh: bool,
+    ) -> Vec<f32> {
         let n_layers = self.layers.len();
         let mut delta: Vec<f32> = grad_out.to_vec();
         if last_tanh {
@@ -866,7 +914,12 @@ impl Net {
         for li in (0..n_layers).rev() {
             let layer = &mut self.layers[li];
             let inp = &cache[2 * li];
-            layer.accumulate(inp, &delta, batch);
+            if PARAMETERS {
+                layer.accumulate(inp, &delta, batch);
+            }
+            if li == 0 && !INPUT {
+                return Vec::new();
+            }
             let mut grad_in = vec![0.; batch * layer.in_dim];
             layer.input_gradient(&delta, &mut grad_in, batch);
             if li > 0 {
@@ -1059,6 +1112,30 @@ mod grad_tests {
         }
     }
 
+    #[cfg(all(feature = "exact-cpu", target_arch = "x86_64"))]
+    #[test]
+    fn exact_forward_matches_portable_rows() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut rng = Rng::new(73);
+        for width in [32, 33, 63, 64, 128] {
+            let layer = Lin::new(&mut rng, width, 17);
+            for b in [1, 4, 11, 32] {
+                let x: Vec<_> = (0..width * b).map(|_| rng.normal()).collect();
+                let mut actual = vec![0.; 17 * b];
+                let mut expected = actual.clone();
+                forward_rows(&layer, &x, &mut expected, b);
+                // SAFETY: AVX2 availability checked above.
+                unsafe { forward_avx2(&layer, &x, &mut actual, b) };
+                assert!(actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
+    }
+
     #[test]
     fn backward_matches_finite_differences() {
         for act in [Activation::Tanh, Activation::ReLU, Activation::SiLU] {
@@ -1068,7 +1145,14 @@ mod grad_tests {
             net.zero_grad();
             let (out, cache) = net.forward(&x, 3);
             let grad_out: Vec<f32> = out.iter().map(|o| 2.0 * o / 3.0).collect();
-            let _ = net.backward(&cache, 3, &grad_out, false);
+            let mut params = net.clone();
+            let dx = net.backward(&cache, 3, &grad_out, false);
+            params.backward_parameters(&cache, 3, &grad_out);
+            assert_eq!(params.backward_input(&cache, 3, &grad_out), dx);
+            for (a, b) in params.layers.iter().zip(&net.layers) {
+                assert_eq!(a.gw, b.gw);
+                assert_eq!(a.gb, b.gb);
+            }
             let eps = 1e-3f32;
             for li in 0..net.layers.len() {
                 for j in 0..net.layers[li].w.len() {

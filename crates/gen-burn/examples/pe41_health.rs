@@ -61,6 +61,53 @@ fn eval_cartpole(offset: u64, mut act: impl FnMut(&[f32], &mut Rng, bool) -> usi
         .collect()
 }
 
+// Only stateless greedy policies can share this batch without changing RNG order.
+fn eval_greedy(offset: u64, mut values: impl FnMut(&[f32]) -> Vec<f32>) -> Vec<f64> {
+    let mut lanes: Vec<_> = (0..CARTPOLE_EPISODES)
+        .map(|i| {
+            let mut env = CartPole::new(500);
+            let obs = env.reset(&mut Rng::new(offset + i as u64));
+            (i, env, obs)
+        })
+        .collect();
+    let mut scores = vec![0.; CARTPOLE_EPISODES];
+    let mut packed = Vec::with_capacity(4 * CARTPOLE_EPISODES);
+    while !lanes.is_empty() {
+        packed.clear();
+        for (_, _, obs) in &lanes {
+            packed.extend_from_slice(obs);
+        }
+        let q = values(&packed);
+        assert_eq!(q.len(), 2 * lanes.len());
+        assert!(q.iter().all(|v| v.is_finite()));
+        let mut rows = q.as_chunks::<2>().0.iter();
+        lanes.retain_mut(|(i, env, obs)| {
+            let row = rows.next().unwrap();
+            let (next, r, term, trunc) = env.step_discrete(usize::from(row[1] > row[0]));
+            assert!(r.is_finite() && next.iter().all(|v| v.is_finite()));
+            scores[*i] += f64::from(r);
+            *obs = next;
+            !term && !trunc
+        });
+    }
+    scores
+}
+
+#[test]
+fn greedy_keeps_episode_order_across_early_exits() {
+    let scalar = eval_cartpole(77, |x, _, _| usize::from(x[2] > 0.));
+    assert!(scalar.windows(2).any(|p| p[0] != p[1]));
+    assert_eq!(
+        scalar,
+        eval_greedy(77, |xs| xs
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|x| [0., x[2]])
+            .collect())
+    );
+}
+
 fn eval_pendulum(offset: u64, mut act: impl FnMut(&[f32], &mut Rng) -> Vec<f32>) -> Vec<f64> {
     evaluation::evaluate(offset, |obs, rng| act(obs, rng))
 }
@@ -234,10 +281,7 @@ fn health(algo: &str, seed: u64, steps: usize, eval_every: usize, device: &Devic
                 ..Default::default()
             };
             run_burn_c51_cartpole_observed(&cfg, device, eval_every, |m, t, updates, loss| {
-                let episodes = eval_cartpole(heldout_seed, |obs, _, _| {
-                    let q = m.values(obs);
-                    usize::from(q[1] > q[0])
-                });
+                let episodes = eval_greedy(heldout_seed, |obs| m.values(obs));
                 let probe = m.values(&CARTPOLE_PROBES.concat());
                 record.report(
                     algo,
@@ -266,10 +310,7 @@ fn health(algo: &str, seed: u64, steps: usize, eval_every: usize, device: &Devic
                 qdagger_teacher,
                 eval_every,
                 |m, t, updates, loss| {
-                    let episodes = eval_cartpole(heldout_seed, |obs, _, _| {
-                        let q = m.q_values(obs);
-                        usize::from(q[1] > q[0])
-                    });
+                    let episodes = eval_greedy(heldout_seed, |obs| m.q_values(obs));
                     let probe = m.q_values(&CARTPOLE_PROBES.concat());
                     record.report(
                         algo,

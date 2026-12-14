@@ -4,6 +4,8 @@ FerroFlow is a pure-Rust workspace for training reinforcement learning agents, f
 
 ## Learning health
 
+See the [multi-algorithm health and CPU speed audit](docs/pe53-health.md) for per-seed returns, training budgets and paired timings.
+
 Run the [Burn FPO++ and PPO audit](docs/learning-health-pe39.md) before evaluating execution changes. It records held-out returns, optimizer diagnostics and time to a fixed return on analytic Pendulum.
 
 Use the [Colab CPU procedure](docs/learning-health-pe39.md#colab-cpu-reproduction) to train remotely with the Rust release executable.

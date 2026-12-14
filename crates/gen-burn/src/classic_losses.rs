@@ -52,9 +52,13 @@ pub fn qdagger_distillation_loss(
 
 /// Random-network distillation prediction error; fixed target receives no gradient.
 pub fn rnd_prediction_loss(predictor: Tensor<2>, fixed_target: Tensor<2>) -> Tensor<1> {
+    rnd_squared_error(predictor, fixed_target).mean()
+}
+
+pub(crate) fn rnd_squared_error(predictor: Tensor<2>, fixed_target: Tensor<2>) -> Tensor<2> {
     assert_eq!(predictor.dims(), fixed_target.dims());
     assert!(predictor.dims()[0] > 0);
-    (predictor - fixed_target.detach()).square().mean()
+    (predictor - fixed_target.detach()).square()
 }
 
 /// PPG auxiliary critic regression and policy anchoring to the pre-auxiliary snapshot.

@@ -200,7 +200,7 @@ impl Learner {
                 *v = 2. * (*v - t) / (b * cfg.ensemble) as f32;
             }
             q.zero_grad();
-            q.backward(&cache, b, &out, false);
+            q.backward_parameters(&cache, b, &out);
             q.adam_step(0.001, self.critic_t as f32);
             target.polyak_from(q, 0.05);
         }
@@ -237,7 +237,7 @@ impl Learner {
             "nonfinite VRPI gradient"
         );
         self.actor.net.zero_grad();
-        self.actor.net.backward(&cache, b, &grad, false);
+        self.actor.net.backward_parameters(&cache, b, &grad);
         self.actor_t += 1;
         self.actor.net.adam_step(cfg.lr, self.actor_t as f32);
         self.ema.net.polyak_from(&self.actor.net, 0.05);
@@ -269,17 +269,26 @@ fn pessimistic_gradient(
     }
     let mut result = vec![0.; b * ad];
     for (k, (q, cache)) in critics.iter_mut().zip(caches).enumerate() {
-        if !owner.contains(&k) {
+        // Rows are independent. Backpropagate only the winning rows of each critic.
+        let rows: Vec<_> = owner
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &j)| (j == k).then_some(i))
+            .collect();
+        if rows.is_empty() {
             continue;
         }
-        let mask: Vec<_> = owner.iter().map(|&j| f32::from(j == k)).collect();
-        q.zero_grad();
-        let g = q.backward(&cache, b, &mask, false);
-        for (i, &j) in owner.iter().enumerate() {
-            if j == k {
-                result[i * ad..(i + 1) * ad]
-                    .copy_from_slice(&g[i * (od + ad) + od..(i + 1) * (od + ad)]);
+        let mut selected = cache;
+        for layer in &mut selected {
+            let width = layer.len() / b;
+            for (dst, &src) in rows.iter().enumerate() {
+                layer.copy_within(src * width..(src + 1) * width, dst * width);
             }
+            layer.truncate(rows.len() * width);
+        }
+        let g = q.backward_input(&selected, rows.len(), &vec![1.; rows.len()]);
+        for (&i, row) in rows.iter().zip(g.chunks_exact(od + ad)) {
+            result[i * ad..(i + 1) * ad].copy_from_slice(&row[od..]);
         }
     }
     result
@@ -491,6 +500,22 @@ mod tests {
         b.layers[0].w.copy_from_slice(&[0., -1., 4.]);
         let grad = pessimistic_gradient(&mut [a, b], &[0., 1., 0., 0., -1., 0.], 2, 1, 2);
         assert_eq!(grad, [-1., 4., 2., 3.]);
+    }
+
+    #[test]
+    fn compacted_hidden_rows_preserve_relu_gradients() {
+        // Q0 = x + |y|, Q1 = -x + |y|. Each wins two disjoint rows
+        // with different active hidden units.
+        let mut a = Net::new_with_act(&mut Rng::new(1), &[3, 4, 1], Activation::ReLU);
+        a.layers[0]
+            .w
+            .copy_from_slice(&[0., 1., 0., 0., -1., 0., 0., 0., 1., 0., 0., -1.]);
+        a.layers[1].w.copy_from_slice(&[1., -1., 1., 1.]);
+        let mut b = a.clone();
+        b.layers[1].w.copy_from_slice(&[-1., 1., 1., 1.]);
+        let sa = [0., 1., 1., 0., -1., -1., 0., 1., -1., 0., -1., 1.];
+        let grad = pessimistic_gradient(&mut [a, b], &sa, 4, 1, 2);
+        assert_eq!(grad, [-1., 1., 1., -1., -1., -1., 1., 1.]);
     }
 
     #[test]

@@ -116,14 +116,19 @@ fn sample_actor(
 }
 
 pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
-    train(cfg, Envs::Single(env))
+    run_observed(cfg, env, |_, _| {})
+}
+
+/// Inspect the Gaussian actor before and after training, with its optimizer step count.
+pub fn run_observed(cfg: &Config, env: &mut dyn Env, observe: impl FnMut(&Net, usize)) -> f32 {
+    train(cfg, Envs::Single(env), observe)
 }
 
 /// Vectorized SAC over `VecEnv` (supports persistent thread pool with `parallel_steps`).
 pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: bool) -> f32 {
-    train(cfg, Envs::Batch(venv, parallel_steps))
+    train(cfg, Envs::Batch(venv, parallel_steps), |_, _| {})
 }
-fn train(cfg: &Config, envs: Envs<'_>) -> f32 {
+fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> f32 {
     let single = envs.single();
     let (od, ad, n_envs) = envs.shape();
     let bound = envs.bounds();
@@ -133,6 +138,7 @@ fn train(cfg: &Config, envs: Envs<'_>) -> f32 {
         &[od, cfg.hidden, cfg.hidden, 2 * ad],
         Activation::ReLU,
     );
+    observe(&actor, 0);
     let mut critics = TwinQ::new(&mut rng, od + ad, cfg.hidden);
     let target_entropy = -(ad as f32);
     let (mut log_alpha, mut m_alpha, mut v_alpha, mut alpha) =
@@ -189,12 +195,8 @@ fn train(cfg: &Config, envs: Envs<'_>) -> f32 {
                         mask2[k] = -1.0 / b as f32;
                     }
                 }
-                qf1.zero_grad();
-                let grad_sa1 = qf1.backward(&q1_c, b, &mask1, false);
-                qf1.zero_grad();
-                qf2.zero_grad();
-                let grad_sa2 = qf2.backward(&q2_c, b, &mask2, false);
-                qf2.zero_grad();
+                let grad_sa1 = qf1.backward_input(&q1_c, b, &mask1);
+                let grad_sa2 = qf2.backward_input(&q2_c, b, &mask2);
 
                 let mut grad_out = vec![0.0f32; b * 2 * ad];
                 let ls_scale = 0.5 * (LOG_STD_MAX - LOG_STD_MIN);
@@ -219,7 +221,7 @@ fn train(cfg: &Config, envs: Envs<'_>) -> f32 {
                     }
                 }
                 actor.zero_grad();
-                let _ = actor.backward(&pi.cache, b, &grad_out, false);
+                actor.backward_parameters(&pi.cache, b, &grad_out);
                 actor.adam_step(cfg.policy_lr, a_adam_t);
 
                 if cfg.autotune {
@@ -259,6 +261,7 @@ fn train(cfg: &Config, envs: Envs<'_>) -> f32 {
         }
     }
     profile.report();
+    observe(&actor, (a_adam_t - 1.) as usize);
     rollout.average()
 }
 

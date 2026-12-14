@@ -103,7 +103,7 @@ impl Policy for Actor {
             *g += j * q;
         }
         self.flow.net.zero_grad();
-        self.flow.net.backward(&cache, b, &grad, false);
+        self.flow.net.backward_parameters(&cache, b, &grad);
         self.flow.net.adam_step(lr, t);
     }
 
@@ -118,7 +118,21 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
 
 /// Return the trained velocity network for downstream fine-tuning.
 pub fn train_flow(cfg: &Config, env: &mut dyn Env) -> (f32, VelocityNet) {
-    let (ret, actor) = td3::train(&cfg.td3, env, |rng, od, ad| cfg.actor(rng, od, ad));
+    train_flow_observed(cfg, env, |_, _| {})
+}
+
+/// Inspect the initial and final velocity networks without consuming training noise.
+pub fn train_flow_observed(
+    cfg: &Config,
+    env: &mut dyn Env,
+    mut observe: impl FnMut(&VelocityNet, usize),
+) -> (f32, VelocityNet) {
+    let (ret, actor) = td3::train(
+        &cfg.td3,
+        env,
+        |rng, od, ad| cfg.actor(rng, od, ad),
+        |a, n| observe(&a.flow, n),
+    );
     (ret, actor.flow)
 }
 
