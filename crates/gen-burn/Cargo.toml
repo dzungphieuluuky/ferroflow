@@ -42,3 +42,19 @@ required-features = ["rl", "cpu"]
 [[example]]
 name = "pe41_health"
 required-features = ["rl", "cpu"]
+
+[[example]]
+name = "fpo_learning"
+required-features = ["rl", "cpu"]
+
+[[example]]
+name = "fpo_profile"
+required-features = ["rl", "cpu"]
+
+[[example]]
+name = "fpo_rollout_profile"
+required-features = ["rl", "cpu"]
+
+[[example]]
+name = "fpo_resident_profile"
+required-features = ["rl", "cpu"]

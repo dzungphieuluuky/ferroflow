@@ -1,6 +1,6 @@
 # PE-38 · Burn flow inference parity
 
-EXP-025 uses `3d11f8d15d3dbd4f82413663734e76cfd56d5396` as Bprev and
+EXP-038 uses `3d11f8d15d3dbd4f82413663734e76cfd56d5396` as Bprev and
 the working tree on `perf/PE-38-burn-flow` as candidate. The checkout
 omits ROADMAP.md. The handoff follows §7 from `80bfc79`.
 

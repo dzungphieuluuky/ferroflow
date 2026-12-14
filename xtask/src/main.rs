@@ -261,6 +261,56 @@ fn bench_w1(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
     (cold_ms, samples)
 }
 
+// Optional sustained windows for independent process-level comparisons.
+// Legacy microbenchmark behavior remains unchanged when the variable is absent.
+fn bench_long_window(
+    items: usize,
+    inner: usize,
+    reps: usize,
+    mut step: impl FnMut(),
+) -> Option<Vec<f64>> {
+    let seconds: f64 = std::env::var("FERROFLOW_BENCH_WINDOW_SECS")
+        .ok()?
+        .parse()
+        .expect("benchmark window seconds");
+    let warmup: f64 = std::env::var("FERROFLOW_BENCH_WARMUP_SECS")
+        .unwrap_or_else(|_| "10".into())
+        .parse()
+        .expect("benchmark warmup seconds");
+    assert!(seconds.is_finite() && seconds > 0.0);
+    assert!(warmup.is_finite() && warmup >= 0.0);
+    let start = Instant::now();
+    let mut calls = 0usize;
+    while calls < 100 || start.elapsed().as_secs_f64() < warmup {
+        for _ in 0..inner {
+            step();
+        }
+        calls += inner;
+    }
+    eprintln!(
+        "LONG_WARMUP calls={calls} seconds={:.6}",
+        start.elapsed().as_secs_f64()
+    );
+    let mut samples = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        let start = Instant::now();
+        let mut calls = 0usize;
+        loop {
+            for _ in 0..inner {
+                step();
+            }
+            calls += inner;
+            if start.elapsed().as_secs_f64() >= seconds {
+                break;
+            }
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        eprintln!("LONG_WINDOW calls={calls} seconds={elapsed:.6}");
+        samples.push(calls as f64 * items as f64 / elapsed);
+    }
+    Some(samples)
+}
+
 /// W2: Gaussian PPO update throughput (`StdBackend::ppo_update`, transitions/s).
 fn bench_w2(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec<f64>) {
     let mb: usize = cfg
@@ -300,6 +350,11 @@ fn bench_w2(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
     }
 
     let inner = 10usize;
+    if let Some(samples) = bench_long_window(mb, inner, reps, || {
+        let _ = std::hint::black_box(be.ppo_update(&batch, &params));
+    }) {
+        return (cold_ms, samples);
+    }
     let mut samples = Vec::with_capacity(reps);
     for _ in 0..reps {
         let t0 = Instant::now();
@@ -339,6 +394,14 @@ fn bench_w3(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
     let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
 
     let inner = 4usize;
+    if let Some(samples) = bench_long_window(batch, inner, reps, || {
+        let loss = std::hint::black_box(
+            fp.train_step_with_scratch(&obs, &chk, batch, 3e-4, &mut rng, &mut sc),
+        );
+        assert!(loss.is_finite(), "nonfinite W3 loss");
+    }) {
+        return (cold_ms, samples);
+    }
     let mut samples = Vec::with_capacity(reps);
     for _ in 0..reps {
         let t0 = Instant::now();
@@ -377,6 +440,11 @@ fn bench_w4(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
         let _ = std::hint::black_box(vel.euler_sample_batch(&obs, batch, k, &mut rng));
     }
     let inner = 4usize;
+    if let Some(samples) = bench_long_window(batch, inner, reps, || {
+        let _ = std::hint::black_box(vel.euler_sample_batch(&obs, batch, k, &mut rng));
+    }) {
+        return (cold_ms, samples);
+    }
     let mut samples = Vec::with_capacity(reps);
     for _ in 0..reps {
         let t0 = Instant::now();

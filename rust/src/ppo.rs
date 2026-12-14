@@ -245,6 +245,34 @@ pub fn run_vec_observed<B: PolicyBackend>(
         observe,
     )
 }
+/// W7 reports cumulative training seconds, excluding observer evaluation and checkpoint I/O.
+pub fn run_vec_timed(
+    cfg: &Config,
+    venv: &mut crate::vec_env::VecEnv,
+    backend: &mut StdBackend,
+    rng: &mut Rng,
+    mut observe: impl FnMut(&StdBackend, usize, f64),
+) -> f32 {
+    let mut elapsed = std::time::Duration::ZERO;
+    let mut last = Instant::now();
+    train_impl::<_, true>(
+        cfg,
+        Envs::Batch(venv, cfg.parallel_steps),
+        backend,
+        rng,
+        |policy, steps, avg| {
+            if steps != 0 {
+                elapsed += last.elapsed();
+            }
+            assert!(avg.is_finite(), "nonfinite collection return");
+            observe(policy, steps, elapsed.as_secs_f64());
+            last = Instant::now();
+        },
+        false,
+        None,
+    )
+}
+
 /// A2C: n-step GAE rollout, one synchronous full-batch update, no policy
 /// clipping, constant learning rate, and no advantage normalization.
 pub fn run_vec_a2c_observed<B: PolicyBackend>(
@@ -254,7 +282,7 @@ pub fn run_vec_a2c_observed<B: PolicyBackend>(
     rng: &mut Rng,
     observe: impl FnMut(&B, usize, f32),
 ) -> f32 {
-    train_impl(
+    train_impl::<_, false>(
         cfg,
         Envs::Batch(venv, cfg.parallel_steps),
         backend,
@@ -272,7 +300,7 @@ fn train<B: PolicyBackend>(
     rng: &mut Rng,
     observe: impl FnMut(&B, usize, f32),
 ) -> f32 {
-    train_impl(cfg, envs, backend, rng, observe, false, None)
+    train_impl::<_, false>(cfg, envs, backend, rng, observe, false, None)
 }
 
 /// PPO with an opt-in state-novelty reward hook. Called before each environment
@@ -286,7 +314,7 @@ pub fn run_vec_with_backend_and_intrinsic_observed<B: PolicyBackend>(
     mut intrinsic: impl FnMut(&[f32], usize) -> Vec<f32>,
     observe: impl FnMut(&B, usize, f32),
 ) -> f32 {
-    train_impl(
+    train_impl::<_, false>(
         cfg,
         Envs::Batch(venv, cfg.parallel_steps),
         backend,
@@ -311,7 +339,7 @@ fn add_intrinsic_rewards(rewards: &mut [f32], bonuses: &[f32]) {
 
 type IntrinsicRewardHook<'a> = dyn FnMut(&[f32], usize) -> Vec<f32> + 'a;
 
-fn train_impl<B: PolicyBackend>(
+fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
     cfg: &Config,
     envs: Envs<'_>,
     backend: &mut B,
@@ -374,10 +402,26 @@ fn train_impl<B: PolicyBackend>(
             } else {
                 (actions, logps, vals) = backend.act_batch(rng, &obs, n_envs);
             }
+            if CHECK_FINITE {
+                assert!(
+                    obs.iter()
+                        .chain(&actions)
+                        .chain(&logps)
+                        .chain(&vals)
+                        .all(|v| v.is_finite()),
+                    "nonfinite policy rollout"
+                );
+            }
             // Evaluate novelty on the pre-step observation, never on the
             // auto-reset observation returned after a terminal transition.
             let bonuses = intrinsic.as_mut().map(|hook| hook(&obs, n_envs));
             let next = rollout.step(&actions, rng, None);
+            if CHECK_FINITE {
+                assert!(
+                    next.iter().chain(&rollout.rewards).all(|v| v.is_finite()),
+                    "nonfinite environment rollout"
+                );
+            }
             if let Some(bonuses) = bonuses {
                 add_intrinsic_rewards(&mut rollout.rewards, &bonuses);
             }
@@ -411,6 +455,16 @@ fn train_impl<B: PolicyBackend>(
         storage
             .compute_gae(&last_values, cfg.gamma, cfg.gae_lambda)
             .unwrap();
+        if CHECK_FINITE {
+            assert!(
+                last_values
+                    .iter()
+                    .chain(&storage.adv)
+                    .chain(&storage.ret)
+                    .all(|v| v.is_finite()),
+                "nonfinite PPO targets"
+            );
+        }
         let lr_now = if a2c {
             cfg.lr
         } else {
@@ -434,6 +488,14 @@ fn train_impl<B: PolicyBackend>(
                 let end = start_idx.saturating_add(cfg.minibatch).min(batch);
                 let mb = &order[start_idx..end];
                 let st = update_minibatch(backend, &storage, &mut mb_scratch, mb, &params);
+                if CHECK_FINITE {
+                    assert!(
+                        [st.pg_loss, st.vf_loss, st.entropy, st.approx_kl]
+                            .iter()
+                            .all(|v| v.is_finite()),
+                        "nonfinite PPO update"
+                    );
+                }
                 kl_sum += st.approx_kl;
                 mb_count += 1;
                 start_idx = end;
@@ -615,6 +677,80 @@ mod tests {
         };
         let ret = run_vec(&cfg, &mut venv);
         assert!(ret.is_finite());
+    }
+
+    fn observed_test_env() -> crate::vec_env::VecEnv {
+        use crate::env::Pendulum;
+        crate::vec_env::VecEnv::new(
+            (0..4)
+                .map(|_| Box::new(Pendulum::new(200)) as Box<dyn Env>)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn observed_training_preserves_full_rollout_updates() {
+        let cfg = Config {
+            total_steps: 128,
+            rollout_steps: 16,
+            epochs: 1,
+            minibatch: 16,
+            ..Default::default()
+        };
+        let mut a = observed_test_env();
+        let mut b = observed_test_env();
+        let mut ra = Rng::new(cfg.seed);
+        let mut rb = Rng::new(cfg.seed);
+        let mut ba = StdBackend::new(&mut ra, a.obs_dim(), a.act_dim(), a.act_bound());
+        let mut bb = StdBackend::new(&mut rb, b.obs_dim(), b.act_dim(), b.act_bound());
+        let legacy = run_vec_with_backend(&cfg, &mut a, &mut ba, &mut ra);
+        let mut observed = Vec::new();
+        let result = run_vec_timed(&cfg, &mut b, &mut bb, &mut rb, |policy, steps, seconds| {
+            assert!(seconds.is_finite());
+            assert_eq!(seconds == 0., steps == 0);
+            let mut independent_rng = Rng::new(99991);
+            let _ = policy.act(&mut independent_rng, &[0.0, 1.0, 0.0]);
+            observed.push(steps);
+        });
+        assert_eq!(observed, [0, 64, 128]);
+        assert_eq!(legacy.to_bits(), result.to_bits());
+        assert_eq!(ra.next_u64(), rb.next_u64());
+        assert_eq!(ba.adam_t.to_bits(), bb.adam_t.to_bits());
+        assert_eq!(ba.net.log_std.to_bits(), bb.net.log_std.to_bits());
+        for (la, lb) in ba
+            .net
+            .actor
+            .layers
+            .iter()
+            .chain(&ba.net.critic.layers)
+            .zip(bb.net.actor.layers.iter().chain(&bb.net.critic.layers))
+        {
+            assert_eq!(la.w, lb.w);
+            assert_eq!(la.b, lb.b);
+            assert_eq!(la.mw, lb.mw);
+            assert_eq!(la.vw, lb.vw);
+        }
+    }
+
+    #[test]
+    fn observed_training_collects_final_partial_rollout() {
+        let cfg = Config {
+            total_steps: 132,
+            rollout_steps: 16,
+            epochs: 1,
+            minibatch: 16,
+            ..Default::default()
+        };
+        let mut env = observed_test_env();
+        let mut rng = Rng::new(cfg.seed);
+        let mut backend = StdBackend::new(&mut rng, env.obs_dim(), env.act_dim(), env.act_bound());
+        let mut steps = Vec::new();
+        let ret = run_vec_timed(&cfg, &mut env, &mut backend, &mut rng, |_, n, _| {
+            steps.push(n)
+        });
+        assert_eq!(steps, [0, 64, 128, 132]);
+        assert!(ret.is_finite());
+        assert_eq!(backend.adam_t, 10.0);
     }
 
     #[test]

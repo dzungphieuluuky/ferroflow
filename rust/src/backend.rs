@@ -53,16 +53,75 @@ pub trait PolicyBackend {
     fn load_checkpoint(&mut self, path: &Path) -> io::Result<()>;
 }
 
+// Lazily allocated once, then reused for all compatible PPO minibatches.
+#[cfg(feature = "ppo-scratch")]
+struct PpoScratch {
+    actor: crate::mlp::NetScratch,
+    critic: crate::mlp::NetScratch,
+    grad_raw: Vec<f32>,
+    grad_v: Vec<f32>,
+}
+
+#[cfg(feature = "ppo-scratch")]
+impl PpoScratch {
+    fn new(net: &ActorCritic, batch: usize) -> Self {
+        Self {
+            actor: crate::mlp::NetScratch::new(&net.actor, batch),
+            critic: crate::mlp::NetScratch::new(&net.critic, batch),
+            grad_raw: vec![0.; batch * net.act_bound.len()],
+            grad_v: vec![0.; batch],
+        }
+    }
+
+    fn fits(&self, net: &ActorCritic, batch: usize) -> bool {
+        fn net_fits(sc: &crate::mlp::NetScratch, net: &crate::mlp::Net, batch: usize) -> bool {
+            sc.pre.len() == net.layers.len()
+                && sc.post.len() == net.layers.len()
+                && net.layers.iter().enumerate().all(|(i, l)| {
+                    let n = batch * l.out_dim;
+                    let delta = batch * l.in_dim.max(l.out_dim);
+                    sc.pre[i].len() >= n
+                        && sc.post[i].len() >= n
+                        && sc.delta_a.len() >= delta
+                        && sc.delta_b.len() >= delta
+                })
+        }
+        self.grad_raw.len() >= batch * net.act_bound.len()
+            && self.grad_v.len() >= batch
+            && net_fits(&self.actor, &net.actor, batch)
+            && net_fits(&self.critic, &net.critic, batch)
+    }
+}
+
 pub struct StdBackend {
     pub net: ActorCritic,
     pub adam_t: f32,
+    #[cfg(feature = "ppo-scratch")]
+    ppo_scratch: Option<PpoScratch>,
+    #[cfg(feature = "gemm-diagnostics")]
+    gemm_rollout: bool,
+    #[cfg(feature = "gemm-diagnostics")]
+    gemm_update: bool,
 }
 
 impl StdBackend {
+    /// Experimental ablation control; not a production routing policy.
+    #[cfg(feature = "gemm-diagnostics")]
+    pub fn set_gemm_phases(&mut self, rollout: bool, update: bool) {
+        self.gemm_rollout = rollout;
+        self.gemm_update = update;
+    }
+
     pub fn new(rng: &mut Rng, obs_dim: usize, act_dim: usize, act_bound: Vec<f32>) -> Self {
         StdBackend {
             net: ActorCritic::new(rng, obs_dim, act_dim, act_bound),
             adam_t: 1.0,
+            #[cfg(feature = "ppo-scratch")]
+            ppo_scratch: None,
+            #[cfg(feature = "gemm-diagnostics")]
+            gemm_rollout: true,
+            #[cfg(feature = "gemm-diagnostics")]
+            gemm_update: true,
         }
     }
 }
@@ -81,6 +140,8 @@ impl PolicyBackend for StdBackend {
     }
 
     fn act(&self, rng: &mut Rng, obs: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32) {
+        #[cfg(feature = "gemm-diagnostics")]
+        let _gemm_scope = crate::mlp::GemmScope::new(self.gemm_rollout);
         self.net.act(rng, obs)
     }
 
@@ -90,25 +151,52 @@ impl PolicyBackend for StdBackend {
         obs: &[f32],
         batch: usize,
     ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        #[cfg(feature = "gemm-diagnostics")]
+        let _gemm_scope = crate::mlp::GemmScope::new(self.gemm_rollout);
         self.net.act_batch(rng, obs, batch)
     }
 
     fn value(&self, obs: &[f32]) -> f32 {
+        #[cfg(feature = "gemm-diagnostics")]
+        let _gemm_scope = crate::mlp::GemmScope::new(self.gemm_rollout);
         self.net.mean_value(obs).1
     }
 
     fn value_batch(&self, obs: &[f32], batch: usize) -> Vec<f32> {
+        #[cfg(feature = "gemm-diagnostics")]
+        let _gemm_scope = crate::mlp::GemmScope::new(self.gemm_rollout);
         self.net.critic.forward_eval(obs, batch)
     }
 
     fn ppo_update(&mut self, batch: &PpoBatch<'_>, params: &PpoUpdateParams) -> UpdateStats {
+        #[cfg(feature = "gemm-diagnostics")]
+        let _gemm_scope = crate::mlp::GemmScope::new(self.gemm_update);
         let b = batch.batch_size;
         let ad = self.act_dim();
         self.net.zero_grad();
 
         let std = self.net.std_dev();
         let log_std = self.net.log_std;
+        #[cfg(feature = "ppo-scratch")]
+        if !self
+            .ppo_scratch
+            .as_ref()
+            .is_some_and(|sc| sc.fits(&self.net, b))
+        {
+            self.ppo_scratch = Some(PpoScratch::new(&self.net, b));
+        }
+        #[cfg(feature = "ppo-scratch")]
+        let scratch = self.ppo_scratch.as_mut().unwrap();
+        #[cfg(feature = "ppo-scratch")]
+        let raw = self
+            .net
+            .actor
+            .forward_with_scratch(batch.obs, b, &mut scratch.actor);
+        #[cfg(feature = "ppo-scratch")]
+        let grad_raw = &mut scratch.grad_raw[..b * ad];
+        #[cfg(not(feature = "ppo-scratch"))]
         let (raw, acts) = self.net.actor.forward(batch.obs, b);
+        #[cfg(not(feature = "ppo-scratch"))]
         let mut grad_raw = vec![0.0f32; b * ad];
         let mut grad_log_std = 0.0f32;
         let mut pg_loss_sum = 0.0f32;
@@ -120,11 +208,21 @@ impl PolicyBackend for StdBackend {
 
         for k in 0..b {
             let mut new_logp = 0.0f32;
+            #[cfg(not(feature = "ppo-scratch"))]
             let mut means = vec![0.0f32; ad];
+            #[cfg(not(feature = "ppo-scratch"))]
             for (d, m) in means.iter_mut().enumerate() {
                 let idx = k * ad + d;
                 let mean = raw[idx];
                 *m = mean;
+                let z = (batch.act[idx] - mean) / std;
+                new_logp += -0.5 * z * z - log_std - half_ln_2pi;
+            }
+            #[cfg(feature = "ppo-scratch")]
+            let means = &raw[k * ad..(k + 1) * ad];
+            #[cfg(feature = "ppo-scratch")]
+            for (d, &mean) in means.iter().enumerate() {
+                let idx = k * ad + d;
                 let z = (batch.act[idx] - mean) / std;
                 new_logp += -0.5 * z * z - log_std - half_ln_2pi;
             }
@@ -154,10 +252,24 @@ impl PolicyBackend for StdBackend {
             grad_log_std -= params.ent_coef * ad as f32;
         }
         self.net.add_log_std_grad(grad_log_std);
+        #[cfg(not(feature = "ppo-scratch"))]
         let _ = self.net.actor.backward(&acts, b, &grad_raw, false);
+        #[cfg(feature = "ppo-scratch")]
+        self.net
+            .actor
+            .backward_with_scratch(batch.obs, b, grad_raw, &mut scratch.actor);
 
+        #[cfg(not(feature = "ppo-scratch"))]
         let (vals, vacts) = self.net.critic.forward(batch.obs, b);
+        #[cfg(not(feature = "ppo-scratch"))]
         let mut grad_v = vec![0.0f32; b];
+        #[cfg(feature = "ppo-scratch")]
+        let vals = self
+            .net
+            .critic
+            .forward_with_scratch(batch.obs, b, &mut scratch.critic);
+        #[cfg(feature = "ppo-scratch")]
+        let grad_v = &mut scratch.grad_v[..b];
         let mut vf_loss_sum = 0.0f32;
         for k in 0..b {
             let e = vals[k] - batch.ret[k];
@@ -181,7 +293,12 @@ impl PolicyBackend for StdBackend {
             };
             grad_v[k] = params.vf_coef * dval / b as f32;
         }
+        #[cfg(not(feature = "ppo-scratch"))]
         let _ = self.net.critic.backward(&vacts, b, &grad_v, false);
+        #[cfg(feature = "ppo-scratch")]
+        self.net
+            .critic
+            .backward_with_scratch(batch.obs, b, grad_v, &mut scratch.critic);
 
         if params.max_grad_norm > 0.0 {
             self.net.clip_grad_norm(params.max_grad_norm);
@@ -234,7 +351,105 @@ impl PolicyBackend for StdBackend {
             ));
         }
         self.net = loaded;
+        #[cfg(feature = "ppo-scratch")]
+        {
+            self.ppo_scratch = None;
+        }
         self.adam_t = t.max(1.0);
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "gemm-diagnostics"))]
+mod phase_tests {
+    use super::*;
+
+    #[test]
+    fn all_phase_modes_preserve_unchanged_policy_ratio() {
+        for (rollout, update) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut rng = Rng::new(35);
+            let mut backend = StdBackend::new(&mut rng, 17, 6, vec![1.; 6]);
+            backend.set_gemm_phases(rollout, update);
+            let obs: Vec<f32> = (0..64 * 17).map(|_| rng.uniform(-1., 1.)).collect();
+            let (actions, logp, val) = backend.act_batch(&mut rng, &obs, 64);
+            let params = PpoUpdateParams {
+                a2c: false,
+                lr: 0.,
+                clip: 0.2,
+                vf_coef: 0.5,
+                ent_coef: 0.,
+                max_grad_norm: 0.5,
+                clip_vloss: false,
+            };
+            let batch = PpoBatch {
+                batch_size: 64,
+                obs: &obs,
+                act: &actions,
+                old_logp: &logp,
+                old_val: &val,
+                adv: &[1.; 64],
+                ret: &val,
+            };
+            let stats = backend.ppo_update(&batch, &params);
+            assert!(
+                stats.approx_kl.abs() < 1e-6,
+                "rollout={rollout} update={update} KL={}",
+                stats.approx_kl
+            );
+            assert!(backend.net.parameters_and_optimizer_are_finite());
+        }
+    }
+}
+
+#[cfg(all(test, feature = "ppo-scratch"))]
+mod ppo_scratch_tests {
+    use super::*;
+
+    #[test]
+    fn scratch_reuses_buffers_and_grows_for_larger_minibatches() {
+        let mut rng = Rng::new(71);
+        let mut backend = StdBackend::new(&mut rng, 17, 6, vec![1.; 6]);
+        let params = PpoUpdateParams {
+            a2c: false,
+            lr: 0.0003,
+            clip: 0.2,
+            vf_coef: 0.5,
+            ent_coef: 0.,
+            max_grad_norm: 0.5,
+            clip_vloss: false,
+        };
+        let mut addresses = None;
+        for (i, b) in [64, 17, 256, 9].into_iter().enumerate() {
+            let obs: Vec<f32> = (0..b * 17).map(|_| rng.uniform(-1., 1.)).collect();
+            let (actions, logp, val) = backend.act_batch(&mut rng, &obs, b);
+            let adv = vec![1.; b];
+            let batch = PpoBatch {
+                batch_size: b,
+                obs: &obs,
+                act: &actions,
+                old_logp: &logp,
+                old_val: &val,
+                adv: &adv,
+                ret: &val,
+            };
+            let stats = backend.ppo_update(&batch, &params);
+            assert!(stats.approx_kl.is_finite());
+            let sc = backend.ppo_scratch.as_ref().unwrap();
+            assert!(sc.fits(&backend.net, b));
+            let ptrs = (
+                sc.grad_raw.as_ptr(),
+                sc.grad_v.as_ptr(),
+                sc.actor.pre[0].as_ptr(),
+                sc.critic.pre[0].as_ptr(),
+                sc.actor.delta_a.as_ptr(),
+                sc.critic.delta_b.as_ptr(),
+            );
+            if i % 2 == 0 {
+                addresses = Some(ptrs);
+            } else {
+                assert_eq!(addresses, Some(ptrs));
+            }
+            assert!(backend.net.parameters_and_optimizer_are_finite());
+        }
     }
 }

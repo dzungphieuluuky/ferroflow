@@ -101,7 +101,64 @@ AMD Ryzen 7 PRO 7840U / Linux x86_64 / Rust 1.100.1 / MuJoCo 3.17.0. All 36 seed
 
 Run `cargo build --locked --release -p ferroflow && python3 artifacts/runs/pe32-1797070001/compare.py target/release/ferroflow after && cmp artifacts/runs/pe32-1797070001/before.json artifacts/runs/pe32-1797070001/after.json` with the local run files. See `artifacts/runs/pe32-1797070001/manifest.json` for configuration 55eba242b8476b490debeea0d186d29688cc51f7c6b913157a29bf59cf34f8ab, replay and hashes. Revert the PE-32 commit to roll back the refactor.
 
-### PE-38 Burn flow consolidation (EXP-025, CPU and WGPU parity passed, CUDA BLOCKED)
+
+### PE-33 Roadmap recovery and CPU baseline (screen complete; release gates open)
+
+Bprev `310ca883ca86304a1c57abae1e9b5f1fa5a6e140`. Restored the original roadmap from historical branch commit `4a4c524` and added follow-on tasks. Native release build: Rust 1.100.1, Ryzen 7 PRO 7840U, `RUSTFLAGS=-C target-cpu=native`, workspace-root invocation, locked offline dependencies. Seven within-process repetitions, seed 42. Raw artifacts are local to the PE-33 worktree under `artifacts/runs/pe33-baseline-1797080303/` and these individual manifests:
+
+| Workload | Run ID | Median | CV |
+| - | - | - | - |
+| W0 | w0-1797080311-s42 | 336976923.745 transitions/s | 0.367% |
+| W2 | w2-1797080311-s42 | 261271.545 transitions/s | 0.477% |
+| W3 | w3-1797080311-s42 | 25203.130 chunks/s | 0.490% |
+| W4 | w4-1797080311-s42 | 101084.447 chunks/s | 1.796% |
+| W6 | w6-1797080311-s42 | 0.034 ms p99 | 0.307% |
+
+These are legacy microbenchmark measurements, not formal release gates. W2 is a synthetic PPO update, W3 includes stochastic CFM target generation, W4 uses VelocityNet and ignores the registered horizon, W6 measures consecutive requests instead of open-loop arrival-to-completion latency. The older PyTorch report is not semantically equivalent for W2/W3 and must not be used as proof of a matched speedup. Throughput repetitions are shorter than the roadmap contract. No new speedup or learning claim is made. Historical EXP-012 on commit 4a4c524 reported +248.22% W3 throughput with matrixmultiply, but that commit is not an ancestor of Bprev and must be revalidated before adoption.
+
+
+### PE-34 CPU GEMM (in progress)
+
+Bprev: PE-33 documentation commit, with implementation baseline 310ca88. Recover the CPU SGEMM approach from historical commit 4a4c524 without reverting PE-32 deduplication. Target W3 >=2x native release baseline throughput, no material protected W2/W4/W6 regression. Optional default-off gemm and gemm-threaded features; retain scalar path for batches below 16 or small matrices. Validate forward, accumulated weight/bias gradients, input gradients, Adam and malformed slice handling against independent fixtures; run workspace tests and paired benchmarks. Learning and full release gates remain open. No measured improvement yet.
+
+**PE-34 decision: INCONCLUSIVE.** Optional implementation and numerical tests complete; screening W3 up to 2.514x and W2 up to 1.923x. All protected gates inconclusive and all A/A controls noisy. See docs/cpu-gemm-pe34.md. Preserve default scalar backend. Formal performance and learning gates remain open.
+
+### PE-35 W7 HalfCheetah learning (in progress)
+
+Implement exact-budget observed PPO while preserving legacy entry points. W7 configuration: 64 environments, 128 rollout steps, 256 minibatch, 4 epochs, 1000000 transitions, training seeds 1-5. Compare default and single-threaded GEMM builds. Independent evaluation environments and fixed evaluation seeds, 30 episodes per checkpoint. Evaluation and checkpoint time excluded from training duration. Record actual steps and update counts. Quality target and scale must be frozen before full runs. No W7 results yet.
+
+**PE-35 W7 screen completed: INCONCLUSIVE.** Ten valid runs, 10M training transitions, 3300 evaluation episodes. Median paired training speedup 1.880x (95% bootstrap CI 1.805–2.163x). Mean final return difference -224.357 (95% CI -526.410 to +25.849); 50-point non-inferiority gate not passed. See docs/w7-learning-results.md. Preserve default backend; diagnose numerical reproducibility.
+
+**PE-35 phase ablation completed.** Eight valid diagnostic runs; all four control trajectories reproduced exactly. Update-only GEMM retained ~1.65x throughput but neither selective mode recovered reference quality on both selected seeds. No promotion. Next: order-preserving CPU optimization with bitwise parity.
+
+**PE-35 exact AVX2 screen:** bitwise learning parity on diagnostic seeds 1 and 4; median speedup 1.1873x, below 1.20x screening target. Preserve optional feature and investigate PPO scratch reuse.
+
+**PE-35 scratch screen:** PASS (exploratory), 1.253870x median combined speedup, 1.102695x incremental speedup, all six trajectories bitwise identical to reference. Retain optional exact-cpu and ppo-scratch. Formal acceptance remains open; defer further Gaussian PPO tuning and proceed to PE-36 real generative-policy RL.
+
+### PE-36 Shared generative RL driver (in progress)
+
+Bprev `07af584`. PE-35 screen EXP-029 is recorded but not a generative RL baseline. Hypothesis: share native FPO/FPO++ rollout orchestration with optional Burn actor/critic training while preserving the native reference. Target W3-shaped objective/optimizer parity and W7-style environment-driven learning. First gate: exact native minibatch inputs, parameters, gradients, Adam state and returns before/after extraction on fixed seeded Pendulum probes. Subsequent Burn FP32 gates: max absolute output/gradient error <=1e-5 CPU and <=1e-4 WGPU, identical sampling/target semantics, joint gradient clipping and matched Adam. Learning validation and throughput measured separately, no speedup claim from unit fixtures. Keep native default, CUDA hardware validation blocked locally. Scope fpo.rs, optional gen-burn RL adapter, tests and reproducible benchmark/evaluation harness.
+
+**PE-36 stage A:** Native shared-driver extraction passed 12 fixed trajectory probes and all 288 update trace comparisons. Production workspace formatting, strict Clippy and tests passed. Burn backend not yet integrated.
+
+**PE-36 stage B objective:** CPU scalar-oracle screen passed all 30 FPO++ configurations, including explicit clamp/tie derivatives and stop-gradient checks. Optional rl feature only; full actor-critic and device-resident optimizer integration pending.
+
+**PE-36 stage C:** Burn FPO++ actor-critic adapter passed CPU fixed-batch gradient/Adam parity and actual vectorized Pendulum smoke. Optional feature only. WGPU hardware parity, matched multi-seed learning and sustained throughput remain open.
+
+**PE-36 stage D:** Integrated WGPU fixed-batch numerical parity and real environment smoke passed. Matched independent multi-seed learning, performance profiling and CUDA validation remain open.
+
+**PE-36 stage E:** EXP-030 completed all seven diagnostic cases. At 64 lanes, Flex 14,712/s vs native 9,793/s and unfenced WGPU 6,568/s. Flex is the leading experimental backend; no promotion or accepted speedup. Proceed to independent held-out learning evaluation.
+
+**PE-36 stage F:** EXP-031 completed and independently reparsed 15/15 runs. Flex median 1.4096x native, WGPU 0.5934x; both pass preregistered analytic learning screen. Absolute target unmet. PE-36 implementation and diagnostic screen complete; release promotion deferred. Next: PE-37 device-resident training optimization.
+
+### PE-37 GPU training (in progress)
+
+Bprev `05e90a4`, EXP-030 phase diagnosis and EXP-031 learning screen. Stage A: optional batched action/value readback, timeout bootstrap, bounded deferred old CFM losses and one inference model per rollout. Hypothesis reduced synchronization improves 64-lane W5 WGPU end-to-end throughput by >=15% (exploratory median across five alternating pairs, positive paired bootstrap lower bound). FP32 absolute parity <=1e-5 Flex / <=1e-4 WGPU, unchanged native fallback and RNG order, finite environment smoke and matched learning before promotion. Measure Flex as a control. Short diagnostic windows are not formal performance acceptance. Scope shared FPO driver, gen-burn RL adapter, profile harness, tests and docs. W2/W3 update-cost benchmarks and CUDA hardware validation remain open.
+
+**PE-37 stage A:** EXP-032 WGPU rollout screen passed, median 1.1802x (95% CI 1.1329–1.2213x). Flex inconclusive. Correctness passed; no formal performance or learning acceptance. Next: device-resident update inputs.
+
+**PE-37 Stage B:** EXP-033 median WGPU 1.0112x vs Stage A, exploratory pass=False. Correctness passed. Learning candidate: wgpu-batched.
+### PE-38 Burn flow consolidation (EXP-038, CPU and WGPU parity passed, CUDA BLOCKED)
 Bprev 3d11f8d15d3dbd4f82413663734e76cfd56d5396. EXP-023 covered smaller fixtures, no matched W4 run. Hypothesis sharing FFIF layout, extracting portable kernels and preparing Burn Euler time features preserves fixed-noise W4 actions. Primary metric max absolute FP32 error against direct Burn Flex ≤1e-4 across all 2,048 outputs, finite results required. Test gen-burn, ferroflow-runtime and ferroflow-kernels, compare pre-change native output and run workspace gates. Timing diagnostic only.
 
 Prepared vs direct max error 0 on Flex, CubeCL CPU and integrated WGPU. Native vs Flex 1.79e-7, byte-identical to Bprev. CUDA unavailable. [Reproduction, gates and rollback](docs/burn-flow-pe38.md). No performance or learning claim.
@@ -139,3 +196,9 @@ PE-41 EXP-047 (RUNNING): Preregistered fresh TQC and RND-PPO 8,192-step ten-seed
 PE-41 review follow-up (claimed on perf/PE-41-burn-baselines). Bprev 3d11f8d plus working tree snapshot artifacts/runs/pe41-review/before.tar.gz. W2/W7 correctness hypothesis — explicit objective selection and replay validation eliminate silent incorrect updates. Primary metric is failing regression cases, target zero across CPU workspace and Burn RL tests. No speed or learning claim.
 
 PE-41 review follow-up (EXP-048) — correctness PASS. Default workspace 95 passed, Burn CPU feature suite 56 passed including nine observed training loops on Colab CPU. Formatting and strict Clippy passed with default and CPU RL features. PE-40 scoring regenerated four identical CSVs. See artifacts/runs/pe41-review/handoff.md. No change to EXP-046/047 learning decisions.
+
+### PE-48 Main integration (claimed on perf/PE-48-main-integration)
+
+Bprev 3d11f8d, PE-41 snapshot 034f496, PE-37 tip fcfa5d8, reference EXP-048. W2/W7 correctness hypothesis — retaining the current trainer and default-off CPU options preserves both branches’ correctness tests. Primary metric is failing tests, target zero on default, Burn CPU and optional CPU paths. PE-38 was renumbered EXP-038 to resolve the EXP-025 collision with PE-34.
+
+PE-48 EXP-049 integration correctness PASS. The default workspace passed 98 tests, Burn CPU passed 56, and four native CPU feature configurations passed 59, 59, 59 and 65 library tests. Four MuJoCo environment tests, two W7 evaluation tests, seven diffusion tests and five targeted sanitizer tests passed. WGPU and Vulkan compile checks passed. Hardware execution on GPU remains BLOCKED here. The optional optimizations remain off by default. No performance promotion or change to learning gates. Evidence is in artifacts/runs/pe42-merge, the initial run directory created before the PE-42 roadmap reservation was recovered.

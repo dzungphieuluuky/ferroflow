@@ -83,6 +83,7 @@ impl Lin {
     pub fn gradients(&self) -> (&[f32], &[f32]) {
         (&self.gw, &self.gb)
     }
+
     /// Check all parameters, gradients and Adam moments without exposing mutable state.
     pub fn training_state_is_finite(&self) -> bool {
         [
@@ -208,10 +209,106 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+// Keep tiny inference batches on the existing register-blocked path.
+// Diagnostic-only scoped kernel routing. Ordinary GEMM builds have no TLS check.
+#[cfg(feature = "gemm-diagnostics")]
+std::thread_local! {
+    static GEMM_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(feature = "gemm-diagnostics")]
+pub(crate) struct GemmScope {
+    previous: bool,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "gemm-diagnostics")]
+impl GemmScope {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            previous: GEMM_ALLOWED.with(|v| v.replace(enabled)),
+            _thread_bound: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(feature = "gemm-diagnostics")]
+impl Drop for GemmScope {
+    fn drop(&mut self) {
+        GEMM_ALLOWED.with(|v| v.set(self.previous));
+    }
+}
+
+#[cfg(feature = "gemm")]
+fn use_gemm(batch: usize, input: usize, output: usize) -> bool {
+    #[cfg(feature = "gemm-diagnostics")]
+    if !GEMM_ALLOWED.with(|v| v.get()) {
+        return false;
+    }
+    batch >= 16 && input.saturating_mul(output) >= 1024
+}
+
+/// C = op(A) * op(B) + beta * C, with contiguous row-major storage.
+/// Validate dimensions and accessible lengths before entering the unsafe library.
+#[cfg(feature = "gemm")]
+#[allow(clippy::too_many_arguments)]
+fn checked_sgemm(
+    m: usize,
+    k: usize,
+    n: usize,
+    a: &[f32],
+    transpose_a: bool,
+    b: &[f32],
+    transpose_b: bool,
+    beta: f32,
+    c: &mut [f32],
+) {
+    assert!(m > 0 && k > 0 && n > 0);
+    assert!(a.len() >= m.checked_mul(k).expect("GEMM A dimensions"));
+    assert!(b.len() >= k.checked_mul(n).expect("GEMM B dimensions"));
+    assert!(c.len() >= m.checked_mul(n).expect("GEMM C dimensions"));
+    let mi = isize::try_from(m).expect("GEMM m stride");
+    let ki = isize::try_from(k).expect("GEMM k stride");
+    let ni = isize::try_from(n).expect("GEMM n stride");
+    let (rsa, csa) = if transpose_a { (1, mi) } else { (ki, 1) };
+    let (rsb, csb) = if transpose_b { (1, ki) } else { (ni, 1) };
+    // SAFETY: checked products fit the borrowed slices. Input strides describe
+    // contiguous matrices or their transposes. The output has unique row-major
+    // elements, and its exclusive mutable borrow cannot overlap either input.
+    // All slices remain alive throughout the synchronous GEMM call.
+    unsafe {
+        matrixmultiply::sgemm(
+            m,
+            k,
+            n,
+            1.0,
+            a.as_ptr(),
+            rsa,
+            csa,
+            b.as_ptr(),
+            rsb,
+            csb,
+            beta,
+            c.as_mut_ptr(),
+            ni,
+            1,
+        );
+    }
+}
+
 #[inline]
 fn linear_forward(layer: &Lin, cur: &[f32], pre: &mut [f32], batch: usize) {
     let in_dim = layer.in_dim;
     let out_dim = layer.out_dim;
+    #[cfg(feature = "gemm")]
+    if use_gemm(batch, in_dim, out_dim) {
+        let len = batch.checked_mul(out_dim).expect("GEMM output dimensions");
+        for row in pre[..len].chunks_exact_mut(out_dim) {
+            row.copy_from_slice(&layer.b[..out_dim]);
+        }
+        checked_sgemm(batch, in_dim, out_dim, cur, false, &layer.w, true, 1.0, pre);
+        return;
+    }
     let mut row = 0usize;
     // 4-row register-blocked pass: reuses each weight row 4x from L1 cache.
     while row + 4 <= batch {
@@ -288,12 +385,210 @@ fn apply_act_inplace(act: Activation, buf: &mut [f32]) {
     }
 }
 
+// Experimental exact arithmetic kernel. Vector lanes represent independent
+// destination elements, never different terms of the same reduction.
+#[cfg(all(feature = "exact-cpu", target_arch = "x86_64"))]
+mod exact_cpu {
+    use std::arch::x86_64::*;
+
+    pub(super) fn try_accumulate(
+        dst: &mut [f32],
+        matrix: &[f32],
+        coeff: &[f32],
+        stride: usize,
+        rows: usize,
+    ) -> bool {
+        let width = dst.len();
+        if width < 32 || rows < 16 || !is_x86_feature_detected!("avx2") {
+            return false;
+        }
+        assert!(stride > 0);
+        assert!(matrix.len() >= rows.checked_mul(width).expect("exact matrix dimensions"));
+        let last = (rows - 1)
+            .checked_mul(stride)
+            .expect("exact coefficient stride");
+        assert!(last < coeff.len());
+        // SAFETY: AVX2 availability and all accessible row/stride bounds were
+        // checked above. Exclusive destination and shared inputs cannot alias.
+        unsafe { accumulate_avx2(dst, matrix, coeff, stride, rows) };
+        true
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn accumulate_avx2(
+        dst: &mut [f32],
+        matrix: &[f32],
+        coeff: &[f32],
+        stride: usize,
+        rows: usize,
+    ) {
+        let width = dst.len();
+        let vector_width = width / 32 * 32;
+        // SAFETY: every block is 32 elements wholly inside dst and each
+        // matrix row; coefficient offsets were validated by the caller.
+        unsafe {
+            for col in (0..vector_width).step_by(32) {
+                let out = dst.as_mut_ptr().add(col);
+                let mut a = _mm256_loadu_ps(out);
+                let mut b = _mm256_loadu_ps(out.add(8));
+                let mut c = _mm256_loadu_ps(out.add(16));
+                let mut d = _mm256_loadu_ps(out.add(24));
+                for row in 0..rows {
+                    let k = _mm256_set1_ps(*coeff.as_ptr().add(row * stride));
+                    let x = matrix.as_ptr().add(row * width + col);
+                    // Separate rounded multiplication and addition, in the
+                    // original row order. Deliberately no FMA or horizontal sum.
+                    a = _mm256_add_ps(a, _mm256_mul_ps(k, _mm256_loadu_ps(x)));
+                    b = _mm256_add_ps(b, _mm256_mul_ps(k, _mm256_loadu_ps(x.add(8))));
+                    c = _mm256_add_ps(c, _mm256_mul_ps(k, _mm256_loadu_ps(x.add(16))));
+                    d = _mm256_add_ps(d, _mm256_mul_ps(k, _mm256_loadu_ps(x.add(24))));
+                }
+                _mm256_storeu_ps(out, a);
+                _mm256_storeu_ps(out.add(8), b);
+                _mm256_storeu_ps(out.add(16), c);
+                _mm256_storeu_ps(out.add(24), d);
+            }
+        }
+        // Preserve the same arithmetic for non-vector-aligned tails.
+        for row in 0..rows {
+            let k = coeff[row * stride];
+            let x = &matrix[row * width + vector_width..(row + 1) * width];
+            for (g, &v) in dst[vector_width..].iter_mut().zip(x) {
+                *g += k * v;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn exact_avx2_additive_gradient_matches_reference_bits() {
+            let mut state = 0x12345678u32;
+            let mut value = || {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                match state & 31 {
+                    0 => -0.0,
+                    1 => f32::from_bits(1),
+                    2 => -f32::from_bits(1),
+                    _ => ((state >> 8) as f32 / 8388608.0 - 1.0) * 3.0,
+                }
+            };
+            let mut exercised = 0;
+            for width in [1, 7, 8, 15, 17, 31, 32, 33, 63, 64, 65, 127, 128] {
+                for rows in [1, 15, 16, 17, 64, 256] {
+                    for stride in [1, 3, 64] {
+                        let matrix: Vec<f32> = (0..width * rows).map(|_| value()).collect();
+                        let coeff: Vec<f32> = (0..rows * stride).map(|_| value()).collect();
+                        let mut reference: Vec<f32> = (0..width).map(|_| value()).collect();
+                        let mut candidate = reference.clone();
+                        for _ in 0..3 {
+                            for row in 0..rows {
+                                for (g, &x) in reference
+                                    .iter_mut()
+                                    .zip(&matrix[row * width..(row + 1) * width])
+                                {
+                                    *g += coeff[row * stride] * x;
+                                }
+                            }
+                            let used =
+                                try_accumulate(&mut candidate, &matrix, &coeff, stride, rows);
+                            assert_eq!(
+                                used,
+                                width >= 32 && rows >= 16 && is_x86_feature_detected!("avx2")
+                            );
+                            if !used {
+                                for row in 0..rows {
+                                    for (g, &x) in candidate
+                                        .iter_mut()
+                                        .zip(&matrix[row * width..(row + 1) * width])
+                                    {
+                                        *g += coeff[row * stride] * x;
+                                    }
+                                }
+                            } else {
+                                exercised += 1;
+                            }
+                            for (i, (&a, &b)) in reference.iter().zip(&candidate).enumerate() {
+                                assert_eq!(
+                                    a.to_bits(),
+                                    b.to_bits(),
+                                    "width={width} rows={rows} stride={stride} element={i}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if is_x86_feature_detected!("avx2") {
+                assert!(exercised > 0);
+            }
+        }
+
+        #[test]
+        fn exact_avx2_checks_matrix_and_coefficient_bounds() {
+            if !is_x86_feature_detected!("avx2") {
+                return;
+            }
+            for (matrix_len, coeff_len) in [(511, 16), (512, 15)] {
+                let result = std::panic::catch_unwind(|| {
+                    try_accumulate(
+                        &mut [0.; 32],
+                        &vec![0.; matrix_len],
+                        &vec![0.; coeff_len],
+                        1,
+                        16,
+                    );
+                });
+                assert!(result.is_err());
+            }
+        }
+    }
+}
+
 impl Lin {
     // Accumulate each weight row across the batch before moving to the next output.
     fn accumulate(&mut self, inp: &[f32], delta: &[f32], batch: usize) {
         let (in_dim, out_dim) = (self.in_dim, self.out_dim);
+        #[cfg(feature = "gemm")]
+        if use_gemm(batch, in_dim, out_dim) {
+            let len = batch.checked_mul(out_dim).expect("GEMM delta dimensions");
+            for (o, gb) in self.gb[..out_dim].iter_mut().enumerate() {
+                let mut sum = 0.0;
+                for row in delta[..len].chunks_exact(out_dim) {
+                    sum += row[o];
+                }
+                *gb += sum;
+            }
+            // Preserve gradient accumulation across repeated backward calls.
+            checked_sgemm(
+                out_dim,
+                batch,
+                in_dim,
+                delta,
+                true,
+                inp,
+                false,
+                1.0,
+                &mut self.gw,
+            );
+            return;
+        }
         for o in 0..out_dim {
             let gw_row = &mut self.gw[o * in_dim..(o + 1) * in_dim];
+            #[cfg(all(feature = "exact-cpu", target_arch = "x86_64"))]
+            if batch >= 16
+                && in_dim >= 32
+                && exact_cpu::try_accumulate(gw_row, inp, &delta[o..], out_dim, batch)
+            {
+                let mut gb_acc = 0.0f32;
+                for row in 0..batch {
+                    gb_acc += delta[row * out_dim + o];
+                }
+                self.gb[o] += gb_acc;
+                continue;
+            }
             let mut gb_acc = 0.0f32;
             for row in 0..batch {
                 let d = delta[row * out_dim + o];
@@ -308,9 +603,21 @@ impl Lin {
     }
     fn input_gradient(&self, delta: &[f32], grad_in: &mut [f32], batch: usize) {
         let (in_dim, out_dim) = (self.in_dim, self.out_dim);
+        #[cfg(feature = "gemm")]
+        if use_gemm(batch, in_dim, out_dim) {
+            // The scalar method adds into grad_in; retain that contract.
+            checked_sgemm(
+                batch, out_dim, in_dim, delta, false, &self.w, false, 1.0, grad_in,
+            );
+            return;
+        }
         for row in 0..batch {
             let gi_row = &mut grad_in[row * in_dim..(row + 1) * in_dim];
             let d_row = &delta[row * out_dim..(row + 1) * out_dim];
+            #[cfg(all(feature = "exact-cpu", target_arch = "x86_64"))]
+            if exact_cpu::try_accumulate(gi_row, &self.w, d_row, 1, out_dim) {
+                continue;
+            }
             for (o, &d) in d_row.iter().enumerate() {
                 let w_row = &self.w[o * in_dim..(o + 1) * in_dim];
                 for (gi, &wv) in gi_row.iter_mut().zip(w_row.iter()) {
@@ -614,6 +921,37 @@ impl ActorCritic {
     pub fn std_dev(&self) -> f32 {
         self.log_std.exp()
     }
+    /// Validate policy parameters and Adam state without exposing optimizer internals.
+    pub fn parameters_and_optimizer_are_finite(&self) -> bool {
+        [
+            self.log_std,
+            self.grad_log_std,
+            self.m_log_std,
+            self.v_log_std,
+        ]
+        .iter()
+        .chain(&self.act_bound)
+        .all(|v| v.is_finite())
+            && self
+                .actor
+                .layers
+                .iter()
+                .chain(&self.critic.layers)
+                .all(|layer| {
+                    layer
+                        .w
+                        .iter()
+                        .chain(&layer.b)
+                        .chain(&layer.gw)
+                        .chain(&layer.gb)
+                        .chain(&layer.mw)
+                        .chain(&layer.vw)
+                        .chain(&layer.mb)
+                        .chain(&layer.vb)
+                        .all(|v| v.is_finite())
+                })
+    }
+
     pub fn mean_value(&self, obs: &[f32]) -> (Vec<f32>, f32) {
         let mean = self.actor.forward_eval(obs, 1);
         let val = self.critic.forward_eval(obs, 1);
@@ -752,6 +1090,246 @@ mod grad_tests {
                         analytic,
                         numeric
                     );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "gemm"))]
+mod gemm_parity_tests {
+    use super::*;
+
+    fn fixture(n: usize, offset: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * 37 + offset * 19) % 101) as f32 - 50.0) / 128.0)
+            .collect()
+    }
+
+    fn close(label: &str, got: &[f32], want: &[f32]) {
+        assert_eq!(got.len(), want.len());
+        for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
+            let tolerance = 1e-5 + 1e-4 * b.abs();
+            assert!(
+                a.is_finite() && b.is_finite() && (a - b).abs() <= tolerance,
+                "{label} index {i}: got {a}, expected {b}, tolerance {tolerance}"
+            );
+        }
+    }
+
+    fn layer_case(batch: usize, input: usize, output: usize) {
+        let mut rng = Rng::new(42);
+        let mut layer = Lin::new(&mut rng, input, output);
+        layer.w = fixture(input * output, 1);
+        layer.b = fixture(output, 2);
+        layer.gw = fixture(input * output, 3);
+        layer.gb = fixture(output, 4);
+        let x = fixture(batch * input, 5);
+        let delta = fixture(batch * output, 6);
+        let mut reference = layer.clone();
+        let mut actual = vec![f32::NAN; batch * output];
+        let expected: Vec<f32> = (0..batch * output)
+            .map(|idx| {
+                let row = idx / output;
+                let o = idx % output;
+                (layer.b[o] as f64
+                    + (0..input)
+                        .map(|i| x[row * input + i] as f64 * layer.w[o * input + i] as f64)
+                        .sum::<f64>()) as f32
+            })
+            .collect();
+        linear_forward(&layer, &x, &mut actual, batch);
+        close("forward", &actual, &expected);
+        // Two backward calls must accumulate rather than overwrite gradients.
+        for _ in 0..2 {
+            layer.accumulate(&x, &delta, batch);
+            for (idx, g) in reference.gw.iter_mut().enumerate() {
+                let o = idx / input;
+                let i = idx % input;
+                *g = (*g as f64
+                    + (0..batch)
+                        .map(|r| delta[r * output + o] as f64 * x[r * input + i] as f64)
+                        .sum::<f64>()) as f32;
+            }
+            for (o, g) in reference.gb.iter_mut().enumerate() {
+                *g = (*g as f64
+                    + (0..batch)
+                        .map(|r| delta[r * output + o] as f64)
+                        .sum::<f64>()) as f32;
+            }
+        }
+        close("weight gradient", &layer.gw, &reference.gw);
+        close("bias gradient", &layer.gb, &reference.gb);
+        let mut dx = fixture(batch * input, 7);
+        let expected_dx: Vec<f32> = dx
+            .iter()
+            .enumerate()
+            .map(|(idx, &initial)| {
+                let row = idx / input;
+                let i = idx % input;
+                (initial as f64
+                    + (0..output)
+                        .map(|o| delta[row * output + o] as f64 * layer.w[o * input + i] as f64)
+                        .sum::<f64>()) as f32
+            })
+            .collect();
+        layer.input_gradient(&delta, &mut dx, batch);
+        close("input gradient", &dx, &expected_dx);
+        layer.adam_step(3e-4, 1.0);
+        reference.adam_step(3e-4, 1.0);
+        close("Adam weight", &layer.w, &reference.w);
+        close("Adam bias", &layer.b, &reference.b);
+        close("Adam first moment", &layer.mw, &reference.mw);
+        close("Adam second moment", &layer.vw, &reference.vw);
+    }
+
+    #[test]
+    fn gemm_forward_backward_adam_parity() {
+        for batch in [1, 15, 16, 17, 32] {
+            for input in [1, 7, 31, 32, 33, 65] {
+                for output in [1, 17, 32, 33] {
+                    layer_case(batch, input, output);
+                }
+            }
+        }
+        layer_case(128, 328, 256);
+    }
+
+    #[test]
+    fn gemm_dispatch_boundaries() {
+        assert!(!use_gemm(15, 256, 256));
+        assert!(!use_gemm(16, 31, 32));
+        assert!(use_gemm(16, 32, 32));
+        assert!(use_gemm(17, 33, 33));
+    }
+
+    #[test]
+    #[should_panic]
+    fn gemm_rejects_short_input() {
+        checked_sgemm(
+            2,
+            3,
+            4,
+            &[0.0; 5],
+            false,
+            &[0.0; 12],
+            false,
+            0.0,
+            &mut [0.0; 8],
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn gemm_rejects_short_output() {
+        checked_sgemm(
+            2,
+            3,
+            4,
+            &[0.0; 6],
+            false,
+            &[0.0; 12],
+            false,
+            0.0,
+            &mut [0.0; 7],
+        );
+    }
+}
+
+#[cfg(test)]
+mod pe35_finite_state_tests {
+    use super::*;
+
+    #[test]
+    fn finite_state_validation_detects_corrupted_optimizer_and_parameters() {
+        let mut rng = Rng::new(42);
+        let mut policy = ActorCritic::new(&mut rng, 3, 1, vec![1.0]);
+        assert!(policy.parameters_and_optimizer_are_finite());
+        policy.actor.layers[0].mw[0] = f32::NAN;
+        assert!(!policy.parameters_and_optimizer_are_finite());
+        policy.actor.layers[0].mw[0] = 0.0;
+        policy.critic.layers[0].b[0] = f32::INFINITY;
+        assert!(!policy.parameters_and_optimizer_are_finite());
+        policy.critic.layers[0].b[0] = 0.0;
+        assert!(policy.parameters_and_optimizer_are_finite());
+        policy.v_log_std = f32::NAN;
+        assert!(!policy.parameters_and_optimizer_are_finite());
+    }
+}
+
+#[cfg(all(test, feature = "gemm-diagnostics"))]
+mod gemm_scope_tests {
+    use super::*;
+
+    #[test]
+    fn scoped_gemm_dispatch_restores_nested_and_unwound_state() {
+        assert!(use_gemm(64, 64, 64));
+        {
+            let _off = GemmScope::new(false);
+            assert!(!use_gemm(64, 64, 64));
+            {
+                let _on = GemmScope::new(true);
+                assert!(use_gemm(64, 64, 64));
+            }
+            assert!(!use_gemm(64, 64, 64));
+        }
+        assert!(use_gemm(64, 64, 64));
+        let result = std::panic::catch_unwind(|| {
+            let _off = GemmScope::new(false);
+            assert!(!use_gemm(64, 64, 64));
+            panic!("test scope unwinding");
+        });
+        assert!(result.is_err());
+        assert!(use_gemm(64, 64, 64));
+    }
+}
+
+#[cfg(all(test, feature = "ppo-scratch"))]
+mod ppo_scratch_parity_tests {
+    use super::*;
+
+    fn same(a: &[f32], b: &[f32]) {
+        assert_eq!(a.len(), b.len());
+        for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "element {i}");
+        }
+    }
+
+    #[test]
+    fn reused_scratch_matches_allocating_forward_backward_and_adam_bits() {
+        for act in [Activation::Tanh, Activation::ReLU, Activation::SiLU] {
+            for dims in [[17, 64, 64, 6], [17, 64, 64, 1], [9, 33, 17, 5]] {
+                let mut rng = Rng::new(71);
+                let mut reference = Net::new_with_act(&mut rng, &dims, act);
+                let mut candidate = reference.clone();
+                let mut sc = NetScratch::new(&candidate, 256);
+                for (step, batch) in [256, 1, 17, 64, 9, 256].into_iter().enumerate() {
+                    let x: Vec<f32> = (0..batch * dims[0]).map(|_| rng.uniform(-1., 1.)).collect();
+                    let g: Vec<f32> = (0..batch * dims[3]).map(|_| rng.uniform(-1., 1.)).collect();
+                    reference.zero_grad();
+                    candidate.zero_grad();
+                    let (out, cache) = reference.forward(&x, batch);
+                    same(&out, candidate.forward_with_scratch(&x, batch, &mut sc));
+                    for _ in 0..2 {
+                        reference.backward(&cache, batch, &g, false);
+                        candidate.backward_with_scratch(&x, batch, &g, &mut sc);
+                    }
+                    for (a, b) in reference.layers.iter().zip(&candidate.layers) {
+                        same(&a.gw, &b.gw);
+                        same(&a.gb, &b.gb);
+                    }
+                    reference.clip_grad_norm(0.5);
+                    candidate.clip_grad_norm(0.5);
+                    reference.adam_step(0.0003, (step + 1) as f32);
+                    candidate.adam_step(0.0003, (step + 1) as f32);
+                    for (a, b) in reference.layers.iter().zip(&candidate.layers) {
+                        same(&a.w, &b.w);
+                        same(&a.b, &b.b);
+                        same(&a.mw, &b.mw);
+                        same(&a.vw, &b.vw);
+                        same(&a.mb, &b.mb);
+                        same(&a.vb, &b.vb);
+                    }
                 }
             }
         }

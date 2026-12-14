@@ -5,6 +5,11 @@ edition = "2021"
 publish = false
 description = "FerroFlow benchmark, validation, and profiling developer CLI (ROADMAP.md §2.3)."
 
+[features]
+default = []
+gemm = ["ferroflow/gemm"]
+gemm-threaded = ["gemm", "ferroflow/gemm-threaded"]
+
 [dependencies]
 ferroflow = { path = "../rust" }
 ferroflow-runtime = { path = "../crates/ferroflow-runtime" }
