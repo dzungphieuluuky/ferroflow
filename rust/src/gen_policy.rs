@@ -206,6 +206,11 @@ impl DiffusionPolicy {
         loss
     }
 
+    // Every scored transition, including the last, must have a Gaussian density.
+    fn transition_variance(&self, ti: usize) -> f32 {
+        self.betas[ti].max(1e-4)
+    }
+
     /// Reverse DDPM sampling from injected initial noise `init_noise` (`[cd]`).
     pub fn sample_chunk(
         &self,
@@ -225,7 +230,7 @@ impl DiffusionPolicy {
             let ab = self.alpha_bars[ti];
             let coef = self.betas[ti] / (1.0 - ab).sqrt().max(1e-6);
             let inv_sqrt_a = 1.0 / a.sqrt();
-            let sigma = if ti > 0 { self.betas[ti].sqrt() } else { 0.0 };
+            let sigma = self.transition_variance(ti).sqrt();
             for d in 0..cd {
                 let mu = inv_sqrt_a * (x[d] - coef * eps_hat[d]);
                 x[d] = mu + sigma * rng.normal();
@@ -245,7 +250,7 @@ impl DiffusionPolicy {
         let ab = self.alpha_bars[ti];
         let coef = self.betas[ti] / (1.0 - ab).sqrt().max(1e-6);
         let inv_sqrt_a = 1.0 / a.sqrt();
-        let var = self.betas[ti].max(1e-4);
+        let var = self.transition_variance(ti);
         let mut lp = 0.0f32;
         for d in 0..cd {
             let mu = inv_sqrt_a * (x_t[d] - coef * eps_hat[d]);
@@ -276,7 +281,7 @@ impl DiffusionPolicy {
         let ab = self.alpha_bars[ti];
         let coef = self.betas[ti] / (1.0 - ab).sqrt().max(1e-6);
         let inv_sqrt_a = 1.0 / a.sqrt();
-        let var = self.betas[ti].max(1e-4);
+        let var = self.transition_variance(ti);
 
         let mut new_logp = 0.0f32;
         let mut mu = vec![0.0f32; cd];
@@ -286,12 +291,7 @@ impl DiffusionPolicy {
             new_logp += -0.5 * (df * df / var + (2.0 * std::f32::consts::PI * var).ln());
         }
         let log_ratio = new_logp - old_logp;
-        let ratio = log_ratio.exp();
-        let approx_kl = (ratio - 1.0) - log_ratio;
-        let unclipped = ratio * adv;
-        let clipped = ratio.clamp(1.0 - clip, 1.0 + clip) * adv;
-        let active = if unclipped > clipped { 0.0 } else { 1.0 };
-        let dloss_dlogp = -active * adv * ratio;
+        let (_, dloss_dlogp, approx_kl) = crate::backend::ppo_surrogate(log_ratio, adv, clip);
         let mut grad_eps = vec![0.0f32; cd];
         for d in 0..cd {
             // d(logp)/d(mu) = (x_prev - mu) / var; d(mu)/d(eps_hat) = -inv_sqrt_a * coef
@@ -502,9 +502,34 @@ mod tests {
 
         // DPPO ratio=1 check at unchanged parameters (lr=0)
         let (_, chain) = dp.sample_chunk(&obs, &[0.1, -0.1], &mut rng);
-        let old_lp = dp.chain_step_log_prob(&obs, &chain[0], &chain[1], 3);
-        let kl = dp.dppo_step(&obs, &chain[0], &chain[1], 3, old_lp, 1.0, 0.2, 0.0);
-        assert!(kl.abs() < 1e-6, "DPPO KL at unchanged params = {kl}");
+        for (ti, pair) in chain.windows(2).rev().enumerate() {
+            let old_lp = dp.chain_step_log_prob(&obs, &pair[0], &pair[1], ti);
+            let kl = dp.dppo_step(&obs, &pair[0], &pair[1], ti, old_lp, 1.0, 0.2, 0.0);
+            assert!(kl.abs() < 1e-6, "DPPO KL at step {ti} = {kl}");
+        }
+    }
+
+    #[test]
+    fn extreme_dppo_ratio() {
+        let mut rng = Rng::new(11);
+        let mut dp = DiffusionPolicy::new(&mut rng, 1, 1, 8, 1);
+        let lp = dp.chain_step_log_prob(&[0.], &[0.], &[0.01], 0);
+        assert!(dp
+            .dppo_step(&[0.], &[0.], &[0.01], 0, lp - 100., 1., 0.2, 1e-4)
+            .is_finite());
+        assert!(dp.net.layers.iter().all(|l| l.training_state_is_finite()));
+    }
+
+    #[test]
+    fn final_transition_variance() {
+        let mut rng = Rng::new(11);
+        let dp = DiffusionPolicy::new(&mut rng, 1, 1, 8, 1);
+        let samples = (0..1024)
+            .map(|_| dp.sample_chunk(&[0.], &[0.], &mut rng).0[0])
+            .collect::<Vec<_>>();
+        let mean = samples.iter().sum::<f32>() / 1024.;
+        let var = samples.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / 1024.;
+        assert!((var / 1e-4 - 1.).abs() < 0.15, "{var}");
     }
 
     #[test]

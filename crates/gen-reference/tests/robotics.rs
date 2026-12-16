@@ -228,3 +228,8 @@ fn distillation_and_budget() -> Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn tiny_bandwidth() {
+    assert_eq!(compute_mmd(&[0.], &[1.], 1, 1e-200).unwrap(), 2f64.sqrt());
+}

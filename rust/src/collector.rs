@@ -27,6 +27,14 @@ impl Envs<'_> {
     }
 }
 
+pub(crate) fn complete_batches(total_steps: usize, batch: usize) -> usize {
+    assert!(
+        batch > 0 && total_steps > 0 && total_steps.is_multiple_of(batch),
+        "total_steps must be positive and divisible by the collection batch size ({batch})"
+    );
+    total_steps / batch
+}
+
 /// Track raw returns before normalization or timeout bootstrapping.
 pub(crate) struct Collector<'a> {
     envs: Envs<'a>,

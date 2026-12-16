@@ -161,6 +161,7 @@ fn learn<P: Policy>(
 ) -> (f32, P) {
     let single = envs.single();
     let (od, ad, n_envs) = envs.shape();
+    let iters = crate::collector::complete_batches(cfg.total_steps, n_envs);
     let bound = envs.bounds();
     let mut rng = Rng::new(cfg.seed);
     let mut actor = make(&mut rng, od, ad);
@@ -177,7 +178,6 @@ fn learn<P: Policy>(
         Default::default()
     };
     let mut a_adam_t = 1.0f32;
-    let iters = cfg.total_steps.div_ceil(n_envs);
 
     for step in 0..iters {
         let global = step * n_envs;
@@ -258,6 +258,23 @@ fn learn<P: Policy>(
 mod tests {
     use super::*;
     use crate::env::Pendulum;
+
+    #[test]
+    #[should_panic(expected = "total_steps")]
+    fn rejects_partial_vector_step() {
+        let mut env = crate::vec_env::VecEnv::new(vec![
+            Box::new(Pendulum::new(32)),
+            Box::new(Pendulum::new(32)),
+        ]);
+        run_vec(
+            &Config {
+                total_steps: 5,
+                ..Default::default()
+            },
+            &mut env,
+            false,
+        );
+    }
 
     #[test]
     fn one_lane_matches_scalar_across_timeouts() {

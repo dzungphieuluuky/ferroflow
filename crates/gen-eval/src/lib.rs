@@ -25,12 +25,10 @@ fn pairs(x: &[f32], y: &[f32], d: usize, k: impl Fn(f64) -> f64) -> Result<f64> 
 /// Biased empirical Gaussian-kernel MMD (square root).
 pub fn compute_mmd(x: &[f32], y: &[f32], d: usize, bandwidth: f64) -> Result<f64> {
     check(bandwidth.is_finite() && bandwidth > 0.)?;
-    let k = |v: f64| (-0.5 * v / bandwidth.powi(2)).exp();
-    Ok(
-        (pairs(x, x, d, k)? + pairs(y, y, d, k)? - 2. * pairs(x, y, d, k)?)
-            .max(0.)
-            .sqrt(),
-    )
+    let k = |v: f64| (-0.5 * (v.sqrt() / bandwidth).powi(2)).exp();
+    let mmd2 = pairs(x, x, d, k)? + pairs(y, y, d, k)? - 2. * pairs(x, y, d, k)?;
+    check(mmd2.is_finite())?;
+    Ok(mmd2.max(0.).sqrt())
 }
 pub fn compute_energy_distance(x: &[f32], y: &[f32], d: usize) -> Result<f64> {
     Ok(

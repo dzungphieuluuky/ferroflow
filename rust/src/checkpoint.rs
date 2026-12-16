@@ -102,6 +102,9 @@ fn load_net(c: &mut Cur) -> io::Result<Net> {
         }
         let nin = in_dim as usize;
         let nout = out_dim as usize;
+        if layers.last().is_some_and(|prev: &Lin| prev.out_dim != nin) {
+            return Err(invalid("disconnected layers"));
+        }
         let nw = nin
             .checked_mul(nout)
             .ok_or_else(|| invalid("layer size overflow"))?;
@@ -111,6 +114,9 @@ fn load_net(c: &mut Cur) -> io::Result<Net> {
         let mb = c.vec_f32(nout)?;
         let vw = c.vec_f32(nw)?;
         let vb = c.vec_f32(nout)?;
+        if vw.iter().chain(&vb).any(|&v| v < 0.) {
+            return Err(invalid("negative Adam second moment"));
+        }
         layers.push(Lin::from_state(nin, nout, w, b, mw, mb, vw, vb));
     }
     Ok(Net {
@@ -158,10 +164,24 @@ pub fn load(path: &Path) -> io::Result<(ActorCritic, f32)> {
     if c.pos != data.len() {
         return Err(invalid("trailing bytes in checkpoint"));
     }
-    Ok((
-        ActorCritic::from_parts(actor, critic, log_std, act_bound, m_log_std, v_log_std),
-        adam_t,
-    ))
+    if actor.layers[0].in_dim != critic.layers[0].in_dim
+        || actor.layers.last().unwrap().out_dim != nb
+        || critic.layers.last().unwrap().out_dim != 1
+    {
+        return Err(invalid("inconsistent actor or critic dimensions"));
+    }
+    let net = ActorCritic::from_parts(actor, critic, log_std, act_bound, m_log_std, v_log_std);
+    if !net.parameters_and_optimizer_are_finite()
+        || !adam_t.is_finite()
+        || adam_t < 1.
+        || adam_t.fract() != 0.
+        || v_log_std < 0.
+        || net.act_bound.iter().any(|&v| v <= 0.)
+        || !net.std_dev().powi(2).is_normal()
+    {
+        return Err(invalid("invalid policy or optimizer state"));
+    }
+    Ok((net, adam_t))
 }
 // Fixed-architecture flow weights for fine-tuning. No Adam history or replay.
 impl crate::fpo::VelocityNet {
@@ -243,6 +263,37 @@ mod tests {
             flow.euler_sample(&[0.; 3], 5, &mut Rng::new(4))
         );
         assert!(VelocityNet::load_flow(&path, 1, 2).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_corrupt_state() {
+        let path = tmp_path("state");
+        for case in 0..9 {
+            let mut rng = Rng::new(7);
+            let mut net = ActorCritic::new(&mut rng, 2, 1, vec![2.]);
+            let mut t = 1.;
+            match case {
+                0 => net.actor.layers[0].w[0] = f32::NAN,
+                1 => net.critic.layers[0].mw[0] = f32::INFINITY,
+                2 => net.actor.layers[0].vb[0] = -1.,
+                3 => t = f32::NAN,
+                4 => net.log_std = f32::INFINITY,
+                5 => net.act_bound[0] = 0.,
+                6 => net.v_log_std = -1.,
+                7 => {
+                    net.actor.layers.remove(0);
+                }
+                _ => {
+                    net.actor.layers[1] = Net::new(&mut rng, &[3, 64]).layers.remove(0);
+                }
+            }
+            save(&net, t, &path).unwrap();
+            assert!(
+                matches!(load(&path), Err(e) if e.kind() == io::ErrorKind::InvalidData),
+                "case {case}"
+            );
+        }
         std::fs::remove_file(path).unwrap();
     }
 

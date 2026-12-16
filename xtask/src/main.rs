@@ -30,7 +30,17 @@ fn usage() {
 }
 
 fn flag_val(args: &[String], name: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+    args.iter().enumerate().find_map(|(i, arg)| {
+        if arg == name {
+            Some(
+                args.get(i + 1)
+                    .unwrap_or_else(|| panic!("missing value for {name}"))
+                    .clone(),
+            )
+        } else {
+            arg.strip_prefix(name)?.strip_prefix('=').map(str::to_owned)
+        }
+    })
 }
 
 fn cmd_out(prog: &str, args: &[&str]) -> String {
@@ -551,7 +561,13 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             let reps: usize = flag_val(&args[1..], "--reps")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(5);
-            let cfg_raw = fs::read_to_string(&cfg_path).unwrap_or_default();
+            let cfg_raw = match fs::read_to_string(&cfg_path) {
+                Ok(raw) => raw,
+                Err(e) => {
+                    eprintln!("cannot read --config {cfg_path}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let cfg = parse_flat_toml(&cfg_raw);
             let cfg_hash = fnv1a_hex(cfg_raw.as_bytes());
             let metric = cfg
@@ -606,7 +622,11 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             );
             fs::write(&mp, body).expect("write manifest");
             println!("run_id={run_id} workload={wl} status={status} cold_ms={cold_ms:.3} median={med:.1} {metric} cv={cv:.2}% peak_rss_kb={peak_rss_kb} manifest={}", mp.display());
-            ExitCode::SUCCESS
+            if status == "OK" {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Some("compare") => {
             let (Some(b), Some(c)) = (

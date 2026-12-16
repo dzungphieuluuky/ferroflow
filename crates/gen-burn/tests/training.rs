@@ -163,3 +163,15 @@ fn gaussian_ppo_matches_clipped_surrogate_and_log_prob_gradient() {
     }
     assert!(adv.grad(&grads).is_none() && old.grad(&grads).is_none());
 }
+
+#[test]
+fn large_means() {
+    let d = &Device::flex();
+    for mask in [Some(Tensor::from_data([[true, true]], d)), None] {
+        let x = Tensor::full([1, 2, 1], 2e38f32, d);
+        assert_eq!(flat(masked_reduce(x, mask.clone())), [2e38]);
+        let pred = Tensor::full([1, 2, 1], 2e38f32.sqrt(), d);
+        let loss = diffusion_loss(pred, Tensor::zeros([1, 2, 1], d), mask, None);
+        assert!((flat(loss)[0] / 2e38 - 1.).abs() < 1e-6);
+    }
+}

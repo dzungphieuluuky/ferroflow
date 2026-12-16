@@ -8,6 +8,23 @@ use crate::mlp::ActorCritic;
 use std::io;
 use std::path::Path;
 
+/// Leave headroom for squared gradients and Adam moments in f32.
+pub const MAX_LOG_RATIO: f32 = 20.;
+
+/// Return the surrogate loss, its log-probability derivative and approximate KL.
+pub(crate) fn ppo_surrogate(log_ratio: f32, adv: f32, clip: f32) -> (f32, f32, f32) {
+    let delta = log_ratio.clamp(f32::NEG_INFINITY, MAX_LOG_RATIO);
+    let ratio = delta.exp();
+    let raw = ratio * adv;
+    let clipped = ratio.clamp(1. - clip, 1. + clip) * adv;
+    let grad = if log_ratio > MAX_LOG_RATIO || raw > clipped {
+        0.
+    } else {
+        -raw
+    };
+    (-raw.min(clipped), grad, (ratio - 1.) - delta)
+}
+
 pub struct PpoBatch<'a> {
     pub batch_size: usize,
     pub obs: &'a [f32],
@@ -227,17 +244,14 @@ impl PolicyBackend for StdBackend {
                 new_logp += -0.5 * z * z - log_std - half_ln_2pi;
             }
             let log_ratio = new_logp - batch.old_logp[k];
-            let ratio = log_ratio.exp();
-            approx_kl_sum += (ratio - 1.0) - log_ratio;
+            let (loss, grad, kl) = ppo_surrogate(log_ratio, batch.adv[k], params.clip);
+            approx_kl_sum += kl;
             let dlogp = if params.a2c {
                 pg_loss_sum -= new_logp * batch.adv[k];
                 -batch.adv[k] / b as f32
             } else {
-                let unclipped = ratio * batch.adv[k];
-                let clipped = ratio.clamp(1.0 - params.clip, 1.0 + params.clip) * batch.adv[k];
-                pg_loss_sum += -unclipped.min(clipped);
-                let active = if unclipped > clipped { 0.0 } else { 1.0 };
-                -active * batch.adv[k] * ratio / b as f32
+                pg_loss_sum += loss;
+                grad / b as f32
             };
             for (d, &m) in means.iter().enumerate() {
                 let idx = k * ad + d;
@@ -338,24 +352,12 @@ impl PolicyBackend for StdBackend {
                 "checkpoint act dim mismatch",
             ));
         }
-        if loaded.critic.layers.last().unwrap().out_dim != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "checkpoint critic dim mismatch",
-            ));
-        }
-        if loaded.act_bound.len() != ad {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "checkpoint act_bound mismatch",
-            ));
-        }
         self.net = loaded;
         #[cfg(feature = "ppo-scratch")]
         {
             self.ppo_scratch = None;
         }
-        self.adam_t = t.max(1.0);
+        self.adam_t = t;
         Ok(())
     }
 }
@@ -452,4 +454,34 @@ mod ppo_scratch_tests {
             assert!(backend.net.parameters_and_optimizer_are_finite());
         }
     }
+}
+
+#[test]
+fn extreme_ppo_ratio() {
+    let mut rng = Rng::new(11);
+    let mut backend = StdBackend::new(&mut rng, 1, 1, vec![1.]);
+    let (act, logp, val) = backend.act_batch(&mut rng, &[0.], 1);
+    let stats = backend.ppo_update(
+        &PpoBatch {
+            batch_size: 1,
+            obs: &[0.],
+            act: &act,
+            old_logp: &[logp[0] - 100.],
+            old_val: &val,
+            adv: &[1.],
+            ret: &val,
+        },
+        &PpoUpdateParams {
+            a2c: false,
+            lr: 1e-4,
+            clip: 0.2,
+            vf_coef: 0.5,
+            ent_coef: 0.,
+            max_grad_norm: 0.5,
+            clip_vloss: false,
+        },
+    );
+    assert_eq!(stats.pg_loss, -1.2);
+    assert!(stats.approx_kl.is_finite());
+    assert!(backend.net.parameters_and_optimizer_are_finite());
 }

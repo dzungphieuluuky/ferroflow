@@ -5,35 +5,38 @@ use std::path::Path;
 use std::time::Instant;
 
 fn arg_val(args: &[String], name: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+    for (i, arg) in args.iter().enumerate() {
+        if arg == name {
+            return Some(
+                args.get(i + 1)
+                    .unwrap_or_else(|| panic!("missing value for {name}"))
+                    .clone(),
+            );
+        }
+        if let Some(value) = arg.strip_prefix(name).and_then(|s| s.strip_prefix('=')) {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+fn number<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
+    arg_val(args, name).map_or(default, |v| {
+        v.parse()
+            .unwrap_or_else(|_| panic!("invalid value for {name}"))
+    })
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let od: usize = arg_val(&args, "--obs-dim")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(64);
-    let cd: usize = arg_val(&args, "--chunk-dim")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(256);
-    let width: usize = arg_val(&args, "--width")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(64);
-    let k: usize = arg_val(&args, "--k-steps")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8);
-    let batch: usize = arg_val(&args, "--batch")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1);
-    let reqs: usize = arg_val(&args, "--requests")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(10_000);
-    let deadline_us: u64 = arg_val(&args, "--deadline-us")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(20_000);
-    let seed: u64 = arg_val(&args, "--seed")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(42);
+    let od = number(&args, "--obs-dim", 64);
+    let cd = number(&args, "--chunk-dim", 256);
+    let width = number(&args, "--width", 64);
+    let k = number(&args, "--k-steps", 8);
+    let batch = number(&args, "--batch", 1);
+    let reqs = number(&args, "--requests", 10_000usize);
+    let deadline_us = number(&args, "--deadline-us", 20_000u64);
+    let seed = number(&args, "--seed", 42);
 
     assert!(
         od > 0 && cd > 0 && width > 0 && batch > 0 && k > 0 && reqs > 0,

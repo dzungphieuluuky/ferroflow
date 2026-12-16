@@ -574,7 +574,7 @@ pub fn run_with_backend<B: FpoBackend>(
     create: impl FnOnce(VelocityNet, Net) -> B,
     observe: impl FnMut(&B, usize, usize, f32),
 ) -> FpoTrainingReport {
-    train_backend(cfg, Envs::Single(env), create, observe, true)
+    train_backend(cfg, Envs::Single(env), create, observe)
 }
 
 /// Vectorized counterpart; observer sees initial and completed-rollout model states.
@@ -585,17 +585,11 @@ pub fn run_vec_with_backend<B: FpoBackend>(
     create: impl FnOnce(VelocityNet, Net) -> B,
     observe: impl FnMut(&B, usize, usize, f32),
 ) -> FpoTrainingReport {
-    train_backend(
-        cfg,
-        Envs::Batch(venv, parallel_steps),
-        create,
-        observe,
-        true,
-    )
+    train_backend(cfg, Envs::Batch(venv, parallel_steps), create, observe)
 }
 
 fn train(cfg: &Config, envs: Envs<'_>) -> f32 {
-    train_backend(cfg, envs, NativeFpoBackend::new, |_, _, _, _| {}, false).average_return
+    train_backend(cfg, envs, NativeFpoBackend::new, |_, _, _, _| {}).average_return
 }
 
 fn train_backend<B: FpoBackend>(
@@ -603,9 +597,14 @@ fn train_backend<B: FpoBackend>(
     envs: Envs<'_>,
     create: impl FnOnce(VelocityNet, Net) -> B,
     mut observe: impl FnMut(&B, usize, usize, f32),
-    exact_budget: bool,
 ) -> FpoTrainingReport {
     let (od, ad, n_envs) = envs.shape();
+    let steps_per_env = cfg.rollout_steps;
+    let batch = steps_per_env
+        .checked_mul(n_envs)
+        .expect("FPO rollout size overflow");
+    let total_iters = crate::collector::complete_batches(cfg.total_steps, batch);
+    assert!(cfg.minibatch > 0 && cfg.epochs > 0);
     let bound = envs.bounds();
     let suffix = if envs.single() { "" } else { "(vec)" };
     let mut rng = Rng::new(cfg.seed);
@@ -617,16 +616,6 @@ fn train_backend<B: FpoBackend>(
     let m = cfg.num_mc;
     assert!(m > 0 && cfg.integration_steps > 0);
 
-    let steps_per_env = cfg.rollout_steps;
-    let batch = steps_per_env * n_envs;
-    if exact_budget {
-        assert!(batch > 0 && cfg.minibatch > 0 && cfg.epochs > 0);
-        assert!(
-            cfg.total_steps > 0 && cfg.total_steps.is_multiple_of(batch),
-            "FPO external backend requires complete rollouts"
-        );
-    }
-    let total_iters = (cfg.total_steps / batch).max(1);
     let (mut rollout, mut obs) = Collector::start(envs, &mut rng);
     let mut storage =
         TrajectoryStorage::new(RolloutShape::new(steps_per_env, n_envs, od, ad).unwrap());
@@ -979,7 +968,19 @@ mod shared_driver_tests {
     }
 
     #[test]
-    #[should_panic(expected = "FPO external backend requires complete rollouts")]
+    fn rejects_partial_rollouts() {
+        for total_steps in [100, 1000] {
+            let cfg = Config {
+                total_steps,
+                rollout_steps: 128,
+                ..Default::default()
+            };
+            assert!(std::panic::catch_unwind(|| run(&cfg, &mut Pendulum::new(100))).is_err());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "total_steps")]
     fn external_driver_rejects_truncated_budget() {
         let cfg = Config {
             total_steps: 129,

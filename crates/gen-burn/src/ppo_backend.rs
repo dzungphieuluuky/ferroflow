@@ -186,7 +186,7 @@ impl PolicyBackend for BurnPpoBackend {
         let logp = (z.square() * (-0.5) - ls.clone().reshape([1, 1]) - 0.918_938_5)
             .sum_dim(1)
             .reshape([b]);
-        let delta = logp.clone() - upload(batch.old_logp, [b], d);
+        let delta = crate::bounded_log_ratio(logp.clone() - upload(batch.old_logp, [b], d));
         let ratio = delta.clone().exp();
         let kl = (ratio.clone() - 1. - delta).mean().into_scalar::<f32>();
         let entropy = (ls.clone() + 1.418_938_5) * a as f32;
@@ -278,7 +278,7 @@ fn a2c_unclipped_update_keeps_gradient_when_ppo_clips() {
     let mut ppo = BurnPpoBackend::new(init(), &Device::flex());
     let obs = [0.2, -0.3, 0.4];
     let (act, mut lp, _) = a2c.act_batch(&mut Rng::new(5), &obs, 1);
-    lp[0] -= 2.;
+    lp[0] -= 100.;
     let batch = PpoBatch {
         batch_size: 1,
         obs: &obs,

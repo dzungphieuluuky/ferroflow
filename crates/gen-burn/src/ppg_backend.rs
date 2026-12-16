@@ -223,7 +223,7 @@ impl BurnPpg {
         let selected = (lp.clone() * upload(&onehot, [n, self.actions], d))
             .sum_dim(1)
             .reshape([n]);
-        let ratio = (selected - upload(&b.old_logp, [n], d)).exp();
+        let ratio = crate::bounded_log_ratio(selected - upload(&b.old_logp, [n], d)).exp();
         let pg = ppo_clip_loss(ratio, upload(&b.advantages, [n], d), self.config.clip);
         let entropy = (p * lp).sum_dim(1).mean().neg();
         let v = self.model.value(x);
@@ -400,7 +400,7 @@ mod tests {
         let old_aux = read(net.model.auxiliary.layers[0].weight.val());
         let obs = vec![0.2, -0.4, -0.1, 0.7, 0.1, 0.3];
         let (logp, old_probs) = net.distribution(&obs);
-        let batch = PpgBatch {
+        let mut batch = PpgBatch {
             observations: obs,
             actions: vec![0, 1, 0],
             old_logp: vec![logp[0], logp[3], logp[4]],
@@ -419,5 +419,7 @@ mod tests {
             .iter()
             .zip(old_aux)
             .any(|(a, b)| (a - b).abs() > 1e-8));
+        batch.old_logp[1] -= 100.;
+        assert!(net.policy_update(&batch).is_finite());
     }
 }

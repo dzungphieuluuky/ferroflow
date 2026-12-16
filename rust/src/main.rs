@@ -8,8 +8,18 @@ fn has_flag(name: &str) -> bool {
 
 fn arg_value(name: &str) -> Option<String> {
     let mut args = std::env::args().skip(1);
-    args.find(|a| a == name)?;
-    args.next()
+    while let Some(arg) = args.next() {
+        if arg == name {
+            return Some(
+                args.next()
+                    .unwrap_or_else(|| panic!("missing value for {name}")),
+            );
+        }
+        if let Some(value) = arg.strip_prefix(name).and_then(|s| s.strip_prefix('=')) {
+            return Some(value.to_owned());
+        }
+    }
+    None
 }
 
 fn option<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -40,7 +50,7 @@ fn train(
 }
 
 fn boxed_env(name: &str) -> Box<dyn Env> {
-    if !matches!(name, "hopper" | "halfcheetah" | "walker2d" | "ant") {
+    if name == "pendulum" {
         return Box::new(Pendulum::new(200));
     }
     #[cfg(not(feature = "mujoco"))]
@@ -79,17 +89,34 @@ fn main() {
     if has_flag("--clip-vloss") {
         cfg.clip_vloss = true;
     }
-    if has_flag("--target-kl") {
-        let value = arg_value("--target-kl")
-            .and_then(|s| s.parse::<f32>().ok())
+    if let Some(s) = arg_value("--target-kl") {
+        let value = s
+            .parse::<f32>()
+            .ok()
             .filter(|v| v.is_finite() && *v > 0.)
             .expect("--target-kl requires a finite positive value");
         cfg.target_kl = Some(value);
     }
     cfg.load_checkpoint = arg_value("--load");
     cfg.save_checkpoint = arg_value("--save");
-    let env_name = arg_value("--env").unwrap_or_else(|| "pendulum".to_string());
     let algo = arg_value("--algo").unwrap_or_else(|| "ppo".to_string());
+    let env_name = arg_value("--env").unwrap_or_else(|| {
+        if algo == "dqn" {
+            "cartpole"
+        } else {
+            "pendulum"
+        }
+        .to_owned()
+    });
+    let valid_env = if algo == "dqn" {
+        env_name == "cartpole"
+    } else {
+        matches!(
+            env_name.as_str(),
+            "pendulum" | "hopper" | "halfcheetah" | "walker2d" | "ant"
+        )
+    };
+    assert!(valid_env, "invalid --env {env_name} for --algo {algo}");
     match algo.as_str() {
         "vrpi" => {
             use ferroflow::{fpo::VelocityNet, vrpi};
@@ -220,7 +247,8 @@ fn main() {
             );
             return;
         }
-        _ => {}
+        "ppo" => {}
+        _ => panic!("unknown --algo {algo}"),
     }
     if has_flag("--bench-suite") {
         let steps: usize = option("--steps", 16_384);
@@ -327,7 +355,9 @@ fn main() {
         ("--vec-bench", "vec-env", ferroflow::vec_env::bench_batch),
     ] {
         if let Some(s) = arg_value(flag) {
-            let steps = s.parse().unwrap_or(10_000);
+            let steps = s
+                .parse()
+                .unwrap_or_else(|_| panic!("invalid value for {flag}"));
             let n = option("--envs", 8);
             let (sps, ms) = bench(environments(&env_name, n), steps, cfg.seed);
             println!("{label} {n} envs: {sps:.0} env-steps/s {ms:.4} ms/batch-step ({steps} batch steps)");
@@ -347,7 +377,9 @@ fn main() {
     }
     let mut env = boxed_env(&env_name);
     if let Some(s) = arg_value("--bench") {
-        let steps: usize = s.parse().unwrap_or(10_000);
+        let steps: usize = s
+            .parse()
+            .unwrap_or_else(|_| panic!("invalid value for --bench"));
         let (sps, ms) = ppo::bench_single_env(&mut *env, steps, cfg.seed);
         println!(
             "single-env loop: {:.0} steps/s {:.4} ms/step ({} steps)",

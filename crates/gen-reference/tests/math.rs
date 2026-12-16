@@ -240,3 +240,8 @@ fn large_masked_loss_preserves_small_terms() -> Result<()> {
     assert!((gradient[n - 1] - 0.2 / n as f32).abs() < 1e-12);
     Ok(())
 }
+
+#[test]
+fn large_masked_mean() {
+    assert_eq!(masked_reduce(&[2e38; 2], &[true; 2]).unwrap(), 2e38);
+}

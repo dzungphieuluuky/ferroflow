@@ -141,12 +141,7 @@ pub fn diffusion_loss(
     mask: Option<Mask>,
     weight: Option<Tensor<1>>,
 ) -> Tensor<1> {
-    let d = pred.dims()[2];
-    let e = errors(pred, target, &mask, weight);
-    match mask {
-        None => e.mean(),
-        Some(m) => e.sum() / (m.float().sum() * d as f32),
-    }
+    valid_mean(errors(pred, target, &mask, weight), mask)
 }
 pub use diffusion_loss as flow_matching_loss;
 pub use diffusion_loss as consistency_loss;
@@ -194,6 +189,11 @@ pub fn compute_flow_surrogate_ratio(new: Tensor<1>, old: Tensor<1>) -> Tensor<1>
     assert_eq!(new.dims(), old.dims());
     (old.detach() - new).exp()
 }
+#[cfg(feature = "rl")]
+fn bounded_log_ratio(delta: Tensor<1>) -> Tensor<1> {
+    delta.clamp_max(ferroflow::backend::MAX_LOG_RATIO)
+}
+
 pub fn ppo_clip_loss(ratio: Tensor<1>, advantage: Tensor<1>, epsilon: f32) -> Tensor<1> {
     assert!((0.0..1.0).contains(&epsilon));
     assert_eq!(ratio.dims(), advantage.dims());
@@ -211,11 +211,15 @@ pub fn predict_x0(x: Tensor<3>, y: Tensor<3>, alpha: Tensor<1>, from: Prediction
 
 /// Average over valid scalar elements. Empty masks yield NaN.
 pub fn masked_reduce(values: Tensor<3>, mask: Option<Mask>) -> Tensor<1> {
-    let d = values.dims()[2];
-    let valid = masked(values, &mask, 0.);
+    valid_mean(masked(values, &mask, 0.), mask)
+}
+
+fn valid_mean(values: Tensor<3>, mask: Option<Mask>) -> Tensor<1> {
+    let [n, h, d] = values.dims();
+    // Scale before summing so a representable mean can survive an f32 sum.
     match mask {
-        Some(m) => valid.sum() / (m.float().sum() * d as f32),
-        None => valid.mean(),
+        Some(m) => (values / (m.float().sum() * d as f32).reshape([1, 1, 1])).sum(),
+        None => (values / (n * h * d) as f32).sum(),
     }
 }
 

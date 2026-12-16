@@ -252,14 +252,14 @@ fn valid(n: usize, mask: &[bool]) -> Result<(usize, usize)> {
 }
 pub fn masked_reduce(values: &[f32], mask: &[bool]) -> Result<f32> {
     let (d, n) = valid(values.len(), mask)?;
-    Ok(values
+    let sum = values
         .chunks_exact(d)
         .zip(mask)
         .filter(|(_, m)| **m)
         .flat_map(|(v, _)| v)
         .map(|&x| x as f64)
-        .sum::<f64>() as f32
-        / n as f32)
+        .sum::<f64>();
+    Ok((sum / n as f64) as f32)
 }
 /// Weighted MSE, writing dLoss/dPrediction. Target and mask detached.
 pub fn diffusion_loss(

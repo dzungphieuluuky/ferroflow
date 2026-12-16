@@ -268,7 +268,7 @@ impl BurnRecurrentPpo {
         let selected = (logp * upload(&mask, [n, self.actions], d))
             .sum_dim(1)
             .reshape([n]);
-        let ratio = (selected - upload(&batch.old_logp, [n], d)).exp();
+        let ratio = crate::bounded_log_ratio(selected - upload(&batch.old_logp, [n], d)).exp();
         let pg = ppo_clip_loss(ratio, upload(&batch.advantages, [n], d), self.config.clip);
         let v = (values - upload(&batch.returns, [n], d)).square().mean() * 0.5;
         let policy_value = pg.clone().into_scalar::<f32>();
@@ -437,7 +437,7 @@ mod tests {
             old_logp.push(lp);
             prior = h;
         }
-        let batch = RecurrentRollout {
+        let mut batch = RecurrentRollout {
             initial_hidden: vec![0.; 7],
             observations: observations.to_vec(),
             reset_before: vec![1., 0., 1., 0.],
@@ -458,5 +458,7 @@ mod tests {
             .iter()
             .zip(old_actor)
             .any(|(a, b)| (a - b).abs() > 1e-8));
+        batch.old_logp[1] -= 100.;
+        assert!(model.update(&batch).policy_loss.is_finite());
     }
 }

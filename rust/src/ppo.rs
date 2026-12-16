@@ -841,6 +841,44 @@ mod trainer_contract {
         }
     }
 
+    #[test]
+    fn complete_vector_budgets_count_transitions() {
+        use crate::{fpo, sac, td3};
+        let steps = Arc::new(AtomicUsize::new(0));
+        let mut env = VecEnv::new(vec![
+            Box::new(OneStep(steps.clone())),
+            Box::new(OneStep(steps.clone())),
+        ]);
+        td3::run_vec(
+            &td3::Config {
+                total_steps: 8,
+                ..Default::default()
+            },
+            &mut env,
+            false,
+        );
+        assert_eq!(steps.swap(0, Ordering::SeqCst), 8);
+        sac::run_vec(
+            &sac::Config {
+                total_steps: 8,
+                ..Default::default()
+            },
+            &mut env,
+            false,
+        );
+        assert_eq!(steps.swap(0, Ordering::SeqCst), 8);
+        fpo::run_vec(
+            &fpo::Config {
+                total_steps: 8,
+                rollout_steps: 2,
+                ..Default::default()
+            },
+            &mut env,
+            false,
+        );
+        assert_eq!(steps.load(Ordering::SeqCst), 8);
+    }
+
     #[derive(Default)]
     struct Recorder(Vec<(PpoUpdateParams, Vec<f32>, Vec<f32>)>);
     impl PolicyBackend for Recorder {
