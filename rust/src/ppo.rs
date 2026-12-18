@@ -48,7 +48,9 @@ pub struct Config {
     pub max_grad_norm: f32,
     pub clip_vloss: bool,
     pub target_kl: Option<f32>,
+    pub norm_obs: bool,
     pub norm_reward: bool,
+    pub ortho_init: bool,
     pub load_checkpoint: Option<String>,
     pub save_checkpoint: Option<String>,
     pub parallel_steps: bool,
@@ -71,7 +73,9 @@ impl Default for Config {
             max_grad_norm: 0.5,
             clip_vloss: false,
             target_kl: Some(0.02),
+            norm_obs: false,
             norm_reward: true,
+            ortho_init: false,
             load_checkpoint: None,
             save_checkpoint: None,
             parallel_steps: false,
@@ -198,7 +202,11 @@ pub fn bench_single_env(env: &mut dyn Env, steps: usize, seed: u64) -> (f64, f64
 
 pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
     let mut rng = Rng::new(cfg.seed);
-    let mut backend = StdBackend::new(&mut rng, env.obs_dim(), env.act_dim(), env.act_bound());
+    let mut backend = if cfg.ortho_init {
+        StdBackend::new_orthogonal(&mut rng, env.obs_dim(), env.act_dim(), env.act_bound())
+    } else {
+        StdBackend::new(&mut rng, env.obs_dim(), env.act_dim(), env.act_bound())
+    };
     run_with_backend(cfg, env, &mut backend, &mut rng)
 }
 
@@ -216,7 +224,11 @@ pub fn run_with_backend<B: PolicyBackend>(
 // cfg.total_steps counts env steps across all envs.
 pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv) -> f32 {
     let mut rng = Rng::new(cfg.seed);
-    let mut backend = StdBackend::new(&mut rng, venv.obs_dim(), venv.act_dim(), venv.act_bound());
+    let mut backend = if cfg.ortho_init {
+        StdBackend::new_orthogonal(&mut rng, venv.obs_dim(), venv.act_dim(), venv.act_bound())
+    } else {
+        StdBackend::new(&mut rng, venv.obs_dim(), venv.act_dim(), venv.act_bound())
+    };
     run_vec_with_backend(cfg, venv, &mut backend, &mut rng)
 }
 
@@ -360,6 +372,12 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
             .expect("load checkpoint");
     }
     let (mut rollout, mut obs) = Collector::start(envs, rng);
+    let mut obs_norm = cfg.norm_obs.then(|| crate::env::ObsNormalizer::new(od));
+    if let Some(norm) = &mut obs_norm {
+        norm.update(&obs);
+        obs = norm.normalize(&obs);
+        backend.sync_obs_norm(norm);
+    }
     let full_batch = cfg.rollout_steps * n_envs;
     if a2c {
         assert!(
@@ -415,7 +433,7 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
             // Evaluate novelty on the pre-step observation, never on the
             // auto-reset observation returned after a terminal transition.
             let bonuses = intrinsic.as_mut().map(|hook| hook(&obs, n_envs));
-            let next = rollout.step(&actions, rng, None);
+            let mut next = rollout.step(&actions, rng, None);
             if CHECK_FINITE {
                 assert!(
                     next.iter().chain(&rollout.rewards).all(|v| v.is_finite()),
@@ -431,7 +449,16 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
                 }
             }
             for (i, last) in &rollout.timeouts {
-                rollout.rewards[*i] += cfg.gamma * backend.value(last);
+                let v = if let Some(norm) = &obs_norm {
+                    backend.value(&norm.normalize(last))
+                } else {
+                    backend.value(last)
+                };
+                rollout.rewards[*i] += cfg.gamma * v;
+            }
+            if let Some(norm) = &mut obs_norm {
+                norm.update(&next);
+                next = norm.normalize(&next);
             }
             storage
                 .write_step(
@@ -505,6 +532,9 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
                     break;
                 }
             }
+        }
+        if let Some(norm) = &obs_norm {
+            backend.sync_obs_norm(norm);
         }
         observe(backend, global, rollout.average());
         if iter % 10 == 9 || iter + 1 == total_iters {
@@ -716,7 +746,10 @@ mod tests {
         assert_eq!(legacy.to_bits(), result.to_bits());
         assert_eq!(ra.next_u64(), rb.next_u64());
         assert_eq!(ba.adam_t.to_bits(), bb.adam_t.to_bits());
-        assert_eq!(ba.net.log_std.to_bits(), bb.net.log_std.to_bits());
+        assert_eq!(ba.net.log_std.len(), bb.net.log_std.len());
+        for (a, b) in ba.net.log_std.iter().zip(&bb.net.log_std) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
         for (la, lb) in ba
             .net
             .actor

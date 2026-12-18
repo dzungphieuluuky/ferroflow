@@ -36,7 +36,12 @@ fn evaluate(policy: &StdBackend, env: &mut dyn Env, seed: u64) -> Episode {
             obs.iter().all(|v| v.is_finite()),
             "invalid evaluation observation"
         );
-        let mut action = policy.net.actor.forward_eval(&obs, 1);
+        let input = if let Some(norm) = &policy.obs_norm {
+            norm.normalize(&obs)
+        } else {
+            obs.clone()
+        };
+        let mut action = policy.net.actor.forward_eval(&input, 1);
         assert_eq!(action.len(), bounds.len());
         assert!(
             action.iter().all(|v| v.is_finite()),
@@ -77,23 +82,39 @@ fn check_policy(policy: &StdBackend) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     assert!(
-        args.len() == 3 || (args.len() == 4 && args[3] == "--smoke"),
-        "usage: w7_ppo SEED XML OUTPUT_DIR [--smoke]"
+        args.len() >= 3,
+        "usage: w7_ppo SEED XML OUTPUT_DIR [--smoke] [--improved]"
     );
     let seed: u64 = args[0].parse().expect("training seed");
     let xml = &args[1];
     let out = Path::new(&args[2]);
     std::fs::create_dir_all(out).expect("create checkpoint directory");
-    let smoke = args.len() == 4;
+    let flags = &args[3..];
+    for flag in flags {
+        assert!(
+            matches!(flag.as_str(), "--smoke" | "--improved"),
+            "unknown flag: {flag}"
+        );
+    }
+    let smoke = flags.iter().any(|f| f == "--smoke");
+    let improved = flags.iter().any(|f| f == "--improved");
     let total_steps = if smoke { 8320 } else { 1000000 };
     let episodes = if smoke { 2 } else { 30 };
-    let n_envs = 64;
+    let (n_envs, rollout_steps, minibatch, epochs, target_kl) = if improved {
+        (8, 256, 64, 10, None)
+    } else {
+        (64, 128, 256, 4, Some(0.02))
+    };
     let cfg = Config {
         seed,
         total_steps,
-        rollout_steps: 128,
-        minibatch: 256,
-        epochs: 4,
+        rollout_steps,
+        minibatch,
+        epochs,
+        target_kl,
+        norm_obs: improved,
+        ortho_init: improved,
+        clip_vloss: improved,
         parallel_steps: true,
         ..Default::default()
     };
@@ -105,12 +126,21 @@ fn main() {
     let mut train_env = VecEnv::new(envs);
     let mut eval_env = HalfCheetah::new(xml).expect("load evaluation environment");
     let mut train_rng = Rng::new(seed);
-    let mut policy = StdBackend::new(
-        &mut train_rng,
-        train_env.obs_dim(),
-        train_env.act_dim(),
-        train_env.act_bound(),
-    );
+    let mut policy = if cfg.ortho_init {
+        StdBackend::new_orthogonal(
+            &mut train_rng,
+            train_env.obs_dim(),
+            train_env.act_dim(),
+            train_env.act_bound(),
+        )
+    } else {
+        StdBackend::new(
+            &mut train_rng,
+            train_env.obs_dim(),
+            train_env.act_dim(),
+            train_env.act_bound(),
+        )
+    };
     #[cfg(feature = "gemm-diagnostics")]
     {
         let mode = std::env::var("FERROFLOW_W7_GEMM_PHASE").unwrap_or_else(|_| "full".into());

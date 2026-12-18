@@ -30,6 +30,7 @@ pub struct TqcConfig {
     pub tau: f32,
     pub learning_rate: f32,
     pub entropy_alpha: f32,
+    pub autotune_alpha: bool,
     pub exploration_stdev: f32,
 }
 impl Default for TqcConfig {
@@ -48,6 +49,7 @@ impl Default for TqcConfig {
             tau: 0.005,
             learning_rate: 3e-4,
             entropy_alpha: 0.2,
+            autotune_alpha: true,
             exploration_stdev: 1.,
         }
     }
@@ -123,6 +125,12 @@ pub struct BurnTqc {
     action: usize,
     bounds: Vec<f32>,
     config: TqcConfig,
+    alpha: f32,
+    log_alpha: f32,
+    m_alpha: f32,
+    v_alpha: f32,
+    alpha_t: f32,
+    target_entropy: f32,
 }
 impl BurnTqc {
     pub fn new(
@@ -165,6 +173,8 @@ impl BurnTqc {
         let critic_optimizers = (0..config.critics)
             .map(|_| AdamConfig::new().init())
             .collect();
+        let alpha = config.entropy_alpha;
+        let log_alpha = if alpha > 0. { alpha.ln() } else { -5. };
         Self {
             actor,
             critics,
@@ -176,6 +186,12 @@ impl BurnTqc {
             action,
             bounds,
             config: config.clone(),
+            alpha,
+            log_alpha,
+            m_alpha: 0.,
+            v_alpha: 0.,
+            alpha_t: 1.,
+            target_entropy: -(action as f32),
         }
     }
     fn sampled_policy(
@@ -214,6 +230,22 @@ impl BurnTqc {
             )
             .0,
         )
+    }
+    /// Deterministic squashed-mean actions for held-out evaluation.
+    pub fn deterministic_actions(&self, observations: &[f32]) -> Vec<f32> {
+        assert!(observations.len().is_multiple_of(self.observation) && !observations.is_empty());
+        let b = observations.len() / self.observation;
+        let output =
+            self.actor
+                .valid()
+                .forward(upload(observations, [b, self.observation], &self.device));
+        let mean = output.slice([0..b, 0..self.action]).tanh();
+        let bound = upload(&self.bounds, [1, self.action], &self.device)
+            * Tensor::ones([b, self.action], &self.device);
+        read(mean * bound)
+    }
+    pub fn alpha(&self) -> f32 {
+        self.alpha
     }
     pub fn update(&mut self, batch: &ReplayBatch, rng: &mut Rng) -> TqcHealth {
         let b = batch.rew.len();
@@ -263,9 +295,7 @@ impl BurnTqc {
             sort_and_trim(&mut pool, retained);
             labels.extend(pool.iter().map(|&z| {
                 batch.rew[i]
-                    + self.config.gamma
-                        * (1. - batch.done[i])
-                        * (z - self.config.entropy_alpha * next_lp[i])
+                    + self.config.gamma * (1. - batch.done[i]) * (z - self.alpha * next_lp[i])
             }));
         }
         let target = upload(&labels, [b, retained], d);
@@ -291,7 +321,8 @@ impl BurnTqc {
             .reduce(|a, b| a + b)
             .expect("nonempty critics")
             / self.config.critics as f32;
-        let actor_loss = (current_lp * self.config.entropy_alpha - q.reshape([b])).mean();
+        let lp_detached = read(current_lp.clone().detach());
+        let actor_loss = (current_lp * self.alpha - q.reshape([b])).mean();
         // Equivalent to E[alpha*logpi - mean Q], but avoids losing the
         // action derivative through the critic (no detach on Q).
         let actor_value = actor_loss.clone().into_scalar::<f32>();
@@ -300,6 +331,22 @@ impl BurnTqc {
         self.actor =
             self.actor_optimizer
                 .step(self.config.learning_rate as f64, self.actor.clone(), grad);
+        if self.config.autotune_alpha && self.config.entropy_alpha > 0. {
+            let g_la: f32 = -lp_detached
+                .iter()
+                .map(|lp| lp + self.target_entropy)
+                .sum::<f32>()
+                / b as f32;
+            self.m_alpha = 0.9 * self.m_alpha + 0.1 * g_la;
+            self.v_alpha = 0.999 * self.v_alpha + 0.001 * g_la * g_la;
+            let bc1 = 1.0 - 0.9f32.powf(self.alpha_t);
+            let bc2 = 1.0 - 0.999f32.powf(self.alpha_t);
+            self.log_alpha -= self.config.learning_rate * (self.m_alpha / bc1)
+                / ((self.v_alpha / bc2).sqrt() + 1e-5);
+            self.log_alpha = self.log_alpha.clamp(-5.0, 2.0);
+            self.alpha = self.log_alpha.exp();
+            self.alpha_t += 1.0;
+        }
         for (target, online) in self.targets.iter_mut().zip(&self.critics) {
             target.polyak_from(online, self.config.tau);
         }
@@ -416,6 +463,41 @@ mod tests {
         assert!(
             after.iter().zip(before).any(|(a, b)| (a - b).abs() > 1e-8),
             "At alpha=0 the actor must still maximize the critic"
+        );
+    }
+    #[test]
+    fn autotune_updates_alpha_and_deterministic_actions_are_repeatable() {
+        let cfg = TqcConfig {
+            hidden: 8,
+            critics: 2,
+            quantiles: 5,
+            drop_per_critic: 1,
+            entropy_alpha: 0.2,
+            autotune_alpha: true,
+            ..Default::default()
+        };
+        let mut rng = Rng::new(71);
+        let mut model = BurnTqc::new(&mut rng, 2, vec![2.], &cfg, &Device::flex());
+        let alpha_before = model.alpha();
+        let obs = [0.2, -0.3, 0.5, 0.1];
+        assert_eq!(
+            model.deterministic_actions(&obs),
+            model.deterministic_actions(&obs)
+        );
+        let batch = ReplayBatch {
+            obs: vec![0.2, 0.3, -0.3, 0.4, 0.5, -0.2],
+            next_obs: vec![0.1, 0.4, 0.4, -0.5, -0.3, 0.6],
+            act: vec![0.2, -0.2, 0.5],
+            rew: vec![1., 0.3, -0.5],
+            done: vec![0., 0., 1.],
+        };
+        for _ in 0..4 {
+            let _ = model.update(&batch, &mut rng);
+        }
+        assert!(
+            (model.alpha() - alpha_before).abs() > 1e-6 && model.alpha().is_finite(),
+            "autotuned alpha should move from {alpha_before}, got {}",
+            model.alpha()
         );
     }
 

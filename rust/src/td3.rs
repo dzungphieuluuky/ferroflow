@@ -21,6 +21,7 @@ pub struct Config {
     pub policy_frequency: usize,
     pub noise_clip: f32,
     pub hidden: usize,
+    pub utd_ratio: usize,
 }
 
 impl Default for Config {
@@ -39,6 +40,7 @@ impl Default for Config {
             policy_frequency: 2,
             noise_clip: 0.5,
             hidden: 64,
+            utd_ratio: 1,
         }
     }
 }
@@ -50,6 +52,7 @@ impl Config {
                 && self.buffer_size > 0
                 && self.batch_size > 0
                 && self.hidden > 0
+                && self.utd_ratio > 0
                 && self.policy_frequency > 0
                 && self.lr.is_finite()
                 && self.lr > 0.0
@@ -205,6 +208,8 @@ fn learn<P: Policy>(
         Default::default()
     };
     let mut a_adam_t = 1.0f32;
+    let mut grad_step = 0usize;
+    let updates_per_iter = n_envs * cfg.utd_ratio;
 
     for step in 0..iters {
         let global = step * n_envs;
@@ -228,39 +233,42 @@ fn learn<P: Policy>(
         obs = rollout.step(&actions, &mut rng, Some((&mut rb, &obs)));
         // Scalar sampling uses replacement even if there are fewer rows than a batch.
         if global >= cfg.learning_starts && (single || rb.len() >= cfg.batch_size) {
-            let tick = profile.now();
-            let batch = rb.sample(cfg.batch_size, &mut rng);
-            let b = cfg.batch_size;
-
-            // Target policy smoothing
-            let next_raw = target_actor.sample(&batch.next_obs, b, &mut rng);
-            let mut next_act = vec![0.0f32; b * ad];
-            for k in 0..b {
-                for (d, &bd) in bound.iter().enumerate() {
-                    let idx = k * ad + d;
-                    let noise = (rng.normal() * cfg.policy_noise * bd)
-                        .clamp(-cfg.noise_clip * bd, cfg.noise_clip * bd);
-                    next_act[idx] = (next_raw[idx] * bd + noise).clamp(-bd, bd);
-                }
-            }
-            critics.update(&batch, &next_act, cfg.gamma, cfg.lr, |_, q| q);
-            profile.critic(tick);
-
-            if step % cfg.policy_frequency == 0 {
+            for _ in 0..updates_per_iter {
                 let tick = profile.now();
-                actor.update(
-                    &batch,
-                    &bound,
-                    &mut critics.online[0],
-                    &mut rng,
-                    cfg.lr,
-                    a_adam_t,
-                );
-                a_adam_t += 1.0;
-                profile.actor(tick);
+                let batch = rb.sample(cfg.batch_size, &mut rng);
+                let b = cfg.batch_size;
 
-                target_actor.polyak_from(&actor, cfg.tau);
-                critics.polyak(cfg.tau);
+                // Target policy smoothing
+                let next_raw = target_actor.sample(&batch.next_obs, b, &mut rng);
+                let mut next_act = vec![0.0f32; b * ad];
+                for k in 0..b {
+                    for (d, &bd) in bound.iter().enumerate() {
+                        let idx = k * ad + d;
+                        let noise = (rng.normal() * cfg.policy_noise * bd)
+                            .clamp(-cfg.noise_clip * bd, cfg.noise_clip * bd);
+                        next_act[idx] = (next_raw[idx] * bd + noise).clamp(-bd, bd);
+                    }
+                }
+                critics.update(&batch, &next_act, cfg.gamma, cfg.lr, |_, q| q);
+                profile.critic(tick);
+
+                if grad_step.is_multiple_of(cfg.policy_frequency) {
+                    let tick = profile.now();
+                    actor.update(
+                        &batch,
+                        &bound,
+                        &mut critics.online[0],
+                        &mut rng,
+                        cfg.lr,
+                        a_adam_t,
+                    );
+                    a_adam_t += 1.0;
+                    profile.actor(tick);
+
+                    target_actor.polyak_from(&actor, cfg.tau);
+                    critics.polyak(cfg.tau);
+                }
+                grad_step += 1;
             }
         }
 

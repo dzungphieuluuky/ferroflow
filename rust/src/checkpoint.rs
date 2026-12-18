@@ -9,7 +9,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 const MAGIC: &[u8] = b"FFCK";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const MAX_DIM: u32 = 100_000;
 const MAX_LAYERS: u32 = 64;
 
@@ -157,11 +157,11 @@ fn write_raw(net: &ActorCritic, adam_t: f32, path: &Path) -> io::Result<()> {
         w.write_all(MAGIC)?;
         w.write_all(&[VERSION])?;
         w_f32(w, adam_t)?;
-        w_f32(w, net.log_std)?;
-        w_f32(w, net.m_log_std)?;
-        w_f32(w, net.v_log_std)?;
         w_u32(w, net.act_bound.len() as u32)?;
         w_vec(w, &net.act_bound)?;
+        w_vec(w, &net.log_std)?;
+        w_vec(w, &net.m_log_std)?;
+        w_vec(w, &net.v_log_std)?;
         save_net(w, &net.actor)?;
         save_net(w, &net.critic)
     })
@@ -179,9 +179,9 @@ pub fn save(net: &ActorCritic, adam_t: f32, path: &Path) -> io::Result<()> {
         || !adam_t.is_finite()
         || adam_t < 1.
         || adam_t.fract() != 0.
-        || net.v_log_std < 0.
+        || net.v_log_std.iter().any(|&v| v < 0.)
         || net.act_bound.iter().any(|&v| v <= 0.)
-        || !net.std_dev().powi(2).is_normal()
+        || net.std_devs().iter().any(|&s| !s.powi(2).is_normal())
     {
         return Err(invalid("invalid policy or optimizer state"));
     }
@@ -194,18 +194,33 @@ pub fn load(path: &Path) -> io::Result<(ActorCritic, f32)> {
     if c.take(4)? != MAGIC {
         return Err(invalid("bad checkpoint magic"));
     }
-    if c.u8()? != VERSION {
-        return Err(invalid("unsupported checkpoint version"));
-    }
+    let version = c.u8()?;
     let adam_t = c.f32()?;
-    let log_std = c.f32()?;
-    let m_log_std = c.f32()?;
-    let v_log_std = c.f32()?;
-    let nb = c.u32()? as usize;
-    if nb == 0 || nb > MAX_DIM as usize {
-        return Err(invalid("bad act_bound len"));
-    }
-    let act_bound = c.vec_f32(nb)?;
+    let (nb, act_bound, log_std, m_log_std, v_log_std) = match version {
+        1 => {
+            let ls = c.f32()?;
+            let m = c.f32()?;
+            let v = c.f32()?;
+            let nb = c.u32()? as usize;
+            if nb == 0 || nb > MAX_DIM as usize {
+                return Err(invalid("bad act_bound len"));
+            }
+            let act_bound = c.vec_f32(nb)?;
+            (nb, act_bound, vec![ls; nb], vec![m; nb], vec![v; nb])
+        }
+        VERSION => {
+            let nb = c.u32()? as usize;
+            if nb == 0 || nb > MAX_DIM as usize {
+                return Err(invalid("bad act_bound len"));
+            }
+            let act_bound = c.vec_f32(nb)?;
+            let log_std = c.vec_f32(nb)?;
+            let m_log_std = c.vec_f32(nb)?;
+            let v_log_std = c.vec_f32(nb)?;
+            (nb, act_bound, log_std, m_log_std, v_log_std)
+        }
+        _ => return Err(invalid("unsupported checkpoint version")),
+    };
     let actor = load_net(&mut c)?;
     let critic = load_net(&mut c)?;
     if c.pos != data.len() {
@@ -222,9 +237,9 @@ pub fn load(path: &Path) -> io::Result<(ActorCritic, f32)> {
         || !adam_t.is_finite()
         || adam_t < 1.
         || adam_t.fract() != 0.
-        || v_log_std < 0.
+        || net.v_log_std.iter().any(|&v| v < 0.)
         || net.act_bound.iter().any(|&v| v <= 0.)
-        || !net.std_dev().powi(2).is_normal()
+        || net.std_devs().iter().any(|&s| !s.powi(2).is_normal())
     {
         return Err(invalid("invalid policy or optimizer state"));
     }
@@ -326,9 +341,9 @@ mod tests {
                 1 => net.critic.layers[0].mw[0] = f32::INFINITY,
                 2 => net.actor.layers[0].vb[0] = -1.,
                 3 => t = f32::NAN,
-                4 => net.log_std = f32::INFINITY,
+                4 => net.log_std[0] = f32::INFINITY,
                 5 => net.act_bound[0] = 0.,
-                6 => net.v_log_std = -1.,
+                6 => net.v_log_std[0] = -1.,
                 7 => {
                     net.actor.layers.remove(0);
                 }
@@ -392,21 +407,21 @@ mod tests {
     #[test]
     fn roundtrip_preserves_weights_and_adam() {
         let mut rng = Rng::new(7);
-        let mut net = ActorCritic::new(&mut rng, 2, 1, vec![2.0]);
+        let mut net = ActorCritic::new(&mut rng, 2, 2, vec![2.0, 1.5]);
         perturb(&mut net.actor);
         perturb(&mut net.critic);
-        net.log_std = -0.37;
-        net.m_log_std = 0.11;
-        net.v_log_std = 0.23;
+        net.log_std = vec![-0.37, 0.19];
+        net.m_log_std = vec![0.11, -0.04];
+        net.v_log_std = vec![0.23, 0.41];
         let (mean_before, val_before) = net.mean_value(&[0.3, -0.7]);
         let path = tmp_path("roundtrip");
         save(&net, 42.0, &path).unwrap();
         let (loaded, t) = load(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(t.to_bits(), 42.0f32.to_bits());
-        assert_eq!(loaded.log_std.to_bits(), net.log_std.to_bits());
-        assert_eq!(loaded.m_log_std.to_bits(), net.m_log_std.to_bits());
-        assert_eq!(loaded.v_log_std.to_bits(), net.v_log_std.to_bits());
+        assert_bits_eq(&loaded.log_std, &net.log_std);
+        assert_bits_eq(&loaded.m_log_std, &net.m_log_std);
+        assert_bits_eq(&loaded.v_log_std, &net.v_log_std);
         assert_bits_eq(&loaded.act_bound, &net.act_bound);
         assert_net_eq(&loaded.actor, &net.actor);
         assert_net_eq(&loaded.critic, &net.critic);

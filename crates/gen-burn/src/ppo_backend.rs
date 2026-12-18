@@ -131,15 +131,18 @@ impl BurnPpoBackend {
                 .map(|l| import_linear(l, &device))
                 .collect(),
         };
-        let model = Gaussian {
-            actor: import(&rollout.net.actor),
-            critic: import(&rollout.net.critic),
-            log_std: Param::from_data(TensorData::new(vec![rollout.net.log_std], [1]), &device),
-        }
-        .train();
         let obs_dim = rollout.obs_dim();
         let act_dim = rollout.act_dim();
         let act_bound = rollout.act_bound().to_vec();
+        let model = Gaussian {
+            actor: import(&rollout.net.actor),
+            critic: import(&rollout.net.critic),
+            log_std: Param::from_data(
+                TensorData::new(rollout.net.log_std.clone(), [act_dim]),
+                &device,
+            ),
+        }
+        .train();
         Self {
             model,
             optimizer: AdamConfig::new().with_epsilon(1e-5).init(),
@@ -171,8 +174,8 @@ impl BurnPpoBackend {
                 assert!(dst.w.iter().chain(&dst.b).all(|v| v.is_finite()));
             }
         }
-        n.log_std = self.model.log_std.val().into_scalar();
-        assert!(n.log_std.is_finite());
+        n.log_std = read(self.model.log_std.val());
+        assert!(n.log_std.iter().all(|v| v.is_finite()));
     }
 }
 impl PolicyBackend for BurnPpoBackend {
@@ -205,6 +208,9 @@ impl PolicyBackend for BurnPpoBackend {
         self.sync_rollout();
         self.rollout.borrow().log_std_mean()
     }
+    fn sync_obs_norm(&mut self, norm: &ferroflow::env::ObsNormalizer) {
+        self.rollout.borrow_mut().sync_obs_norm(norm);
+    }
     fn save_checkpoint(&self, _: &Path) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
@@ -216,14 +222,14 @@ impl PolicyBackend for BurnPpoBackend {
         let x = upload(batch.obs, [b, self.obs_dim()], d);
         let ls = self.model.log_std.val();
         let mean = self.model.actor.forward(x.clone());
-        let z = (upload(batch.act, [b, a], d) - mean) / ls.clone().exp().reshape([1, 1]);
-        let logp = (z.square() * (-0.5) - ls.clone().reshape([1, 1]) - 0.918_938_5)
+        let z = (upload(batch.act, [b, a], d) - mean) / ls.clone().exp().reshape([1, a]);
+        let logp = (z.square() * (-0.5) - ls.clone().reshape([1, a]) - 0.918_938_5)
             .sum_dim(1)
             .reshape([b]);
         let delta = crate::bounded_log_ratio(logp.clone() - upload(batch.old_logp, [b], d));
         let ratio = delta.clone().exp();
         let kl = (ratio.clone() - 1. - delta).mean().into_scalar::<f32>();
-        let entropy = (ls.clone() + 1.418_938_5) * a as f32;
+        let entropy = (ls.clone() + 1.418_938_5).sum();
         let pg = if p.a2c {
             (logp * upload(batch.adv, [b], d).detach()).mean().neg()
         } else {
@@ -252,8 +258,12 @@ impl PolicyBackend for BurnPpoBackend {
         );
         let id = self.model.log_std.id;
         let grad = g.remove::<1>(id).unwrap();
-        report.actor_grad = report.actor_grad.hypot(grad.clone().into_scalar());
-        report.actor_norm = report.actor_norm.hypot(ls.into_scalar());
+        report.actor_grad = report
+            .actor_grad
+            .hypot(grad.clone().square().sum().into_scalar::<f32>().sqrt());
+        report.actor_norm = report
+            .actor_norm
+            .hypot(ls.square().sum().into_scalar::<f32>().sqrt());
         let total = report.actor_grad.hypot(report.critic_grad);
         let entropy = entropy.into_scalar::<f32>();
         assert!(
@@ -388,12 +398,15 @@ fn gaussian_updates_match_native() {
                 (n.vf_loss, b.vf_loss),
                 (n.entropy, b.entropy),
                 (n.approx_kl, b.approx_kl),
-                (native.net.log_std, burn.log_std_mean()),
+                (native.net.log_std_mean(), burn.log_std_mean()),
             ] {
                 assert!((a - b).abs() < 1e-4, "{a} vs {b}");
             }
             burn.sync_rollout();
             let burn_rollout = burn.rollout.borrow();
+            for (a, b) in native.net.log_std.iter().zip(&burn_rollout.net.log_std) {
+                assert!((a - b).abs() < 1e-4, "log_std {a} vs {b}");
+            }
             for (n, b) in [
                 (&native.net.actor, &burn_rollout.net.actor),
                 (&native.net.critic, &burn_rollout.net.critic),

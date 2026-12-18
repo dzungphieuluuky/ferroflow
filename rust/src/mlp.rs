@@ -46,6 +46,60 @@ impl Lin {
             b: vec![0.0; out_dim],
         }
     }
+    /// Semi-orthogonal initialization (modified Gram-Schmidt QR) scaled by `gain`,
+    /// matching PyTorch `nn.init.orthogonal_` on `(out_dim, in_dim)` weight matrices.
+    pub fn new_orthogonal(rng: &mut Rng, in_dim: usize, out_dim: usize, gain: f32) -> Self {
+        let n = in_dim * out_dim;
+        let rows = out_dim;
+        let cols = in_dim;
+        let (k, m, transpose) = if rows <= cols {
+            (rows, cols, false)
+        } else {
+            (cols, rows, true)
+        };
+        let mut basis: Vec<Vec<f64>> = (0..k)
+            .map(|_| (0..m).map(|_| f64::from(rng.normal())).collect())
+            .collect();
+        for i in 0..k {
+            // Two-pass modified Gram-Schmidt for numerical orthogonality.
+            for _ in 0..2 {
+                for j in 0..i {
+                    let dot: f64 = basis[i].iter().zip(&basis[j]).map(|(&a, &b)| a * b).sum();
+                    for c in 0..m {
+                        basis[i][c] -= dot * basis[j][c];
+                    }
+                }
+            }
+            let norm = basis[i].iter().map(|&v| v * v).sum::<f64>().sqrt();
+            if norm > 1e-12 {
+                let inv = 1.0 / norm;
+                for v in &mut basis[i] {
+                    *v *= inv;
+                }
+            } else {
+                basis[i][i % m] = 1.0;
+            }
+        }
+        let mut w = vec![0.0f32; n];
+        for r in 0..rows {
+            for c in 0..cols {
+                let val = if transpose { basis[c][r] } else { basis[r][c] };
+                w[r * cols + c] = (val * f64::from(gain)) as f32;
+            }
+        }
+        Lin {
+            in_dim,
+            out_dim,
+            gw: vec![0.0; n],
+            gb: vec![0.0; out_dim],
+            mw: vec![0.0; n],
+            mb: vec![0.0; out_dim],
+            vw: vec![0.0; n],
+            vb: vec![0.0; out_dim],
+            w,
+            b: vec![0.0; out_dim],
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_state(
         in_dim: usize,
@@ -700,6 +754,21 @@ impl Net {
         }
         Net { layers, act }
     }
+    pub fn new_orthogonal(
+        rng: &mut Rng,
+        dims: &[usize],
+        act: Activation,
+        hidden_gain: f32,
+        last_gain: f32,
+    ) -> Self {
+        let mut layers = Vec::new();
+        let n = dims.len() - 1;
+        for (i, w) in dims.windows(2).enumerate() {
+            let gain = if i + 1 == n { last_gain } else { hidden_gain };
+            layers.push(Lin::new_orthogonal(rng, w[0], w[1], gain));
+        }
+        Net { layers, act }
+    }
     pub fn zero_grad(&mut self) {
         for l in self.layers.iter_mut() {
             l.zero_grad();
@@ -920,11 +989,11 @@ impl Net {
 pub struct ActorCritic {
     pub actor: Net,
     pub critic: Net,
-    pub log_std: f32,
+    pub log_std: Vec<f32>,
     pub act_bound: Vec<f32>,
-    grad_log_std: f32,
-    pub(crate) m_log_std: f32,
-    pub(crate) v_log_std: f32,
+    grad_log_std: Vec<f32>,
+    pub(crate) m_log_std: Vec<f32>,
+    pub(crate) v_log_std: Vec<f32>,
 }
 
 impl ActorCritic {
@@ -932,45 +1001,82 @@ impl ActorCritic {
         ActorCritic {
             actor: Net::new_with_last_scale(rng, &[obs_dim, 64, 64, act_dim], 0.01),
             critic: Net::new(rng, &[obs_dim, 64, 64, 1]),
-            log_std: 0.0,
+            log_std: vec![0.0; act_dim],
             act_bound,
-            grad_log_std: 0.0,
-            m_log_std: 0.0,
-            v_log_std: 0.0,
+            grad_log_std: vec![0.0; act_dim],
+            m_log_std: vec![0.0; act_dim],
+            v_log_std: vec![0.0; act_dim],
+        }
+    }
+    /// Standard PPO orthogonal initialization: hidden gain sqrt(2), actor head 0.01, critic head 1.0.
+    pub fn new_orthogonal(
+        rng: &mut Rng,
+        obs_dim: usize,
+        act_dim: usize,
+        act_bound: Vec<f32>,
+    ) -> Self {
+        let hidden_gain = 2.0f32.sqrt();
+        ActorCritic {
+            actor: Net::new_orthogonal(
+                rng,
+                &[obs_dim, 64, 64, act_dim],
+                Activation::Tanh,
+                hidden_gain,
+                0.01,
+            ),
+            critic: Net::new_orthogonal(
+                rng,
+                &[obs_dim, 64, 64, 1],
+                Activation::Tanh,
+                hidden_gain,
+                1.0,
+            ),
+            log_std: vec![0.0; act_dim],
+            act_bound,
+            grad_log_std: vec![0.0; act_dim],
+            m_log_std: vec![0.0; act_dim],
+            v_log_std: vec![0.0; act_dim],
         }
     }
     pub(crate) fn from_parts(
         actor: Net,
         critic: Net,
-        log_std: f32,
+        log_std: Vec<f32>,
         act_bound: Vec<f32>,
-        m_log_std: f32,
-        v_log_std: f32,
+        m_log_std: Vec<f32>,
+        v_log_std: Vec<f32>,
     ) -> Self {
+        let ad = log_std.len();
         ActorCritic {
             actor,
             critic,
             log_std,
             act_bound,
-            grad_log_std: 0.0,
+            grad_log_std: vec![0.0; ad],
             m_log_std,
             v_log_std,
         }
     }
-    pub fn std_dev(&self) -> f32 {
-        self.log_std.exp()
+    pub fn std_devs(&self) -> Vec<f32> {
+        self.log_std.iter().map(|v| v.exp()).collect()
+    }
+    pub fn log_std_mean(&self) -> f32 {
+        self.log_std.iter().sum::<f32>() / self.log_std.len() as f32
     }
     /// Validate policy parameters and Adam state without exposing optimizer internals.
     pub fn parameters_and_optimizer_are_finite(&self) -> bool {
-        [
-            self.log_std,
-            self.grad_log_std,
-            self.m_log_std,
-            self.v_log_std,
-        ]
-        .iter()
-        .chain(&self.act_bound)
-        .all(|v| v.is_finite())
+        self.log_std.len() == self.act_bound.len()
+            && self.grad_log_std.len() == self.act_bound.len()
+            && self.m_log_std.len() == self.act_bound.len()
+            && self.v_log_std.len() == self.act_bound.len()
+            && self
+                .log_std
+                .iter()
+                .chain(&self.grad_log_std)
+                .chain(&self.m_log_std)
+                .chain(&self.v_log_std)
+                .chain(&self.act_bound)
+                .all(|v| v.is_finite())
             && self
                 .actor
                 .layers
@@ -998,13 +1104,14 @@ impl ActorCritic {
     }
     pub fn act(&self, rng: &mut Rng, obs: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32) {
         let (mean, value) = self.mean_value(obs);
-        let std = self.std_dev();
         let mut action = Vec::with_capacity(mean.len());
         let mut logp = 0.0f32;
-        for m in mean.iter() {
+        for (d, m) in mean.iter().enumerate() {
+            let ls = self.log_std[d];
+            let std = ls.exp();
             let a = m + std * rng.normal();
             let z = (a - m) / std;
-            logp += -0.5 * z * z - self.log_std - 0.918_938_5;
+            logp += -0.5 * z * z - ls - 0.918_938_5;
             action.push(a);
         }
         (action, logp, mean, value)
@@ -1021,7 +1128,7 @@ impl ActorCritic {
         assert_eq!(obs.len(), batch * od, "act_batch obs size mismatch");
         let raw = self.actor.forward_eval(obs, batch);
         let vals = self.critic.forward_eval(obs, batch);
-        let std = self.std_dev();
+        let stds = self.std_devs();
         let mut actions = Vec::with_capacity(batch * ad);
         let mut logps = Vec::with_capacity(batch);
         for k in 0..batch {
@@ -1029,9 +1136,10 @@ impl ActorCritic {
             for d in 0..ad {
                 let idx = k * ad + d;
                 let mean = raw[idx];
+                let std = stds[d];
                 let a = mean + std * rng.normal();
                 let z = (a - mean) / std;
-                logp += -0.5 * z * z - self.log_std - 0.918_938_5;
+                logp += -0.5 * z * z - self.log_std[d] - 0.918_938_5;
                 actions.push(a);
             }
             logps.push(logp);
@@ -1041,35 +1149,38 @@ impl ActorCritic {
     pub fn zero_grad(&mut self) {
         self.actor.zero_grad();
         self.critic.zero_grad();
-        self.grad_log_std = 0.0;
+        self.grad_log_std.fill(0.0);
     }
-    pub fn add_log_std_grad(&mut self, g: f32) {
-        self.grad_log_std += g;
+    pub fn add_log_std_grad(&mut self, dim: usize, g: f32) {
+        self.grad_log_std[dim] += g;
     }
     pub fn clip_grad_norm(&mut self, max_norm: f32) -> f32 {
-        let norm_sq = self.actor.grad_norm_sq()
-            + self.critic.grad_norm_sq()
-            + self.grad_log_std * self.grad_log_std;
+        let log_std_sq: f32 = self.grad_log_std.iter().map(|g| g * g).sum();
+        let norm_sq = self.actor.grad_norm_sq() + self.critic.grad_norm_sq() + log_std_sq;
         let norm = norm_sq.sqrt();
         if norm > max_norm && norm > 0.0 {
             let scale = max_norm / norm;
             self.actor.scale_grad(scale);
             self.critic.scale_grad(scale);
-            self.grad_log_std *= scale;
+            for g in &mut self.grad_log_std {
+                *g *= scale;
+            }
         }
         norm
     }
     pub fn adam_step(&mut self, lr: f32, t: f32) {
         self.actor.adam_step(lr, t);
         self.critic.adam_step(lr, t);
-        let g = self.grad_log_std;
-        self.m_log_std = 0.9 * self.m_log_std + 0.1 * g;
-        self.v_log_std = 0.999 * self.v_log_std + 0.001 * g * g;
         let bc1 = 1.0 - 0.9f32.powf(t);
         let bc2 = 1.0 - 0.999f32.powf(t);
-        let mh = self.m_log_std / bc1;
-        let vh = self.v_log_std / bc2;
-        self.log_std = (self.log_std - lr * mh / (vh.sqrt() + 1e-5)).clamp(-4.0, 1.0);
+        for d in 0..self.log_std.len() {
+            let g = self.grad_log_std[d];
+            self.m_log_std[d] = 0.9 * self.m_log_std[d] + 0.1 * g;
+            self.v_log_std[d] = 0.999 * self.v_log_std[d] + 0.001 * g * g;
+            let mh = self.m_log_std[d] / bc1;
+            let vh = self.v_log_std[d] / bc2;
+            self.log_std[d] = (self.log_std[d] - lr * mh / (vh.sqrt() + 1e-5)).clamp(-4.0, 1.0);
+        }
     }
 }
 
@@ -1322,8 +1433,44 @@ mod pe35_finite_state_tests {
         assert!(!policy.parameters_and_optimizer_are_finite());
         policy.critic.layers[0].b[0] = 0.0;
         assert!(policy.parameters_and_optimizer_are_finite());
-        policy.v_log_std = f32::NAN;
+        policy.v_log_std[0] = f32::NAN;
         assert!(!policy.parameters_and_optimizer_are_finite());
+    }
+
+    #[test]
+    fn orthogonal_init_produces_orthonormal_scaled_rows_or_cols() {
+        let mut rng = Rng::new(7);
+        for (in_d, out_d, gain) in [(17, 64, 2.0f32.sqrt()), (64, 64, 1.0), (64, 6, 0.01)] {
+            let l = Lin::new_orthogonal(&mut rng, in_d, out_d, gain);
+            let target = gain * gain;
+            if out_d <= in_d {
+                for r1 in 0..out_d {
+                    for r2 in 0..out_d {
+                        let dot: f32 = (0..in_d)
+                            .map(|c| l.w[r1 * in_d + c] * l.w[r2 * in_d + c])
+                            .sum();
+                        let expected = if r1 == r2 { target } else { 0.0 };
+                        assert!(
+                            (dot - expected).abs() < 1e-4,
+                            "({in_d},{out_d}) {dot} vs {expected}"
+                        );
+                    }
+                }
+            } else {
+                for c1 in 0..in_d {
+                    for c2 in 0..in_d {
+                        let dot: f32 = (0..out_d)
+                            .map(|r| l.w[r * in_d + c1] * l.w[r * in_d + c2])
+                            .sum();
+                        let expected = if c1 == c2 { target } else { 0.0 };
+                        assert!(
+                            (dot - expected).abs() < 1e-4,
+                            "({in_d},{out_d}) {dot} vs {expected}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 

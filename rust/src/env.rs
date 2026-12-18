@@ -104,6 +104,77 @@ pub trait Env: Send {
     }
 }
 
+/// Online Welford observation normalizer (running mean/variance in f64, clipped in f32).
+/// Update during training collection; freeze (call `normalize` only) during evaluation.
+#[derive(Clone, Debug)]
+pub struct ObsNormalizer {
+    mean: Vec<f64>,
+    m2: Vec<f64>,
+    count: f64,
+    clip: f32,
+}
+
+impl ObsNormalizer {
+    pub fn new(obs_dim: usize) -> Self {
+        assert!(obs_dim > 0, "ObsNormalizer requires positive obs_dim");
+        Self {
+            mean: vec![0.0; obs_dim],
+            m2: vec![1e-4; obs_dim],
+            count: 1e-4,
+            clip: 10.0,
+        }
+    }
+
+    pub fn obs_dim(&self) -> usize {
+        self.mean.len()
+    }
+
+    /// Update running mean and variance from a flat batch of `obs` (multiple of `obs_dim`).
+    pub fn update(&mut self, obs: &[f32]) {
+        let od = self.mean.len();
+        assert!(
+            !obs.is_empty() && obs.len().is_multiple_of(od),
+            "ObsNormalizer::update length mismatch"
+        );
+        for row in obs.chunks_exact(od) {
+            self.count += 1.0;
+            let inv_n = 1.0 / self.count;
+            for d in 0..od {
+                let x = f64::from(row[d]);
+                let delta = x - self.mean[d];
+                self.mean[d] += delta * inv_n;
+                let delta2 = x - self.mean[d];
+                self.m2[d] += delta * delta2;
+            }
+        }
+    }
+
+    /// Normalize a flat batch of raw observations into `out` without mutating statistics.
+    pub fn normalize_into(&self, raw: &[f32], out: &mut [f32]) {
+        let od = self.mean.len();
+        assert_eq!(raw.len(), out.len(), "ObsNormalizer output length mismatch");
+        assert!(
+            raw.len().is_multiple_of(od),
+            "ObsNormalizer input length mismatch"
+        );
+        let inv_n = 1.0 / self.count;
+        for (src, dst) in raw.chunks_exact(od).zip(out.chunks_exact_mut(od)) {
+            for d in 0..od {
+                let var = (self.m2[d] * inv_n).max(1e-8);
+                let z = (f64::from(src[d]) - self.mean[d]) / (var.sqrt() + 1e-8);
+                dst[d] = (z as f32).clamp(-self.clip, self.clip);
+            }
+        }
+    }
+
+    /// Normalize a flat batch of raw observations without mutating statistics.
+    pub fn normalize(&self, raw: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0f32; raw.len()];
+        self.normalize_into(raw, &mut out);
+        out
+    }
+}
+
 impl Env for Pendulum {
     fn obs_dim(&self) -> usize {
         3
@@ -280,4 +351,26 @@ fn gaussian_moments_and_lag_one_are_stable() {
     assert!((sum / 65536.).abs() < 0.02);
     assert!((squares / 65536. - 1.).abs() < 0.03);
     assert!((lag / 65536.).abs() < 0.02);
+}
+
+#[test]
+fn obs_normalizer_tracks_moments_clips_and_freezes_on_normalize() {
+    let mut norm = ObsNormalizer::new(2);
+    let data = [
+        10.0, -5.0, //
+        12.0, -3.0, //
+        14.0, -1.0, //
+        16.0, 1.0,
+    ];
+    norm.update(&data);
+    let before = norm.normalize(&[13.0, -2.0]);
+    assert!(
+        before[0].abs() < 1e-3 && before[1].abs() < 1e-3,
+        "{before:?}"
+    );
+    // Calling normalize must not mutate statistics.
+    let extreme = norm.normalize(&[1e6, -1e6]);
+    assert_eq!(extreme, [10.0, -10.0]);
+    let after = norm.normalize(&[13.0, -2.0]);
+    assert_eq!(before, after);
 }

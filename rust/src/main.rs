@@ -81,6 +81,8 @@ const BOOL_FLAGS: &[&str] = &[
     "--clip-vloss",
     "--eval-only",
     "--keep-decoder",
+    "--norm-obs",
+    "--ortho-init",
     "--par",
     "--probe",
     "--vec-train",
@@ -95,6 +97,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--envs",
     "--epochs",
     "--gamma",
+    "--hidden",
     "--integration-steps",
     "--load",
     "--lr",
@@ -108,6 +111,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--steps",
     "--success-metric",
     "--target-kl",
+    "--utd",
     "--vec-bench",
     "--vec-bench-par",
     "--vrpi-alpha",
@@ -152,6 +156,12 @@ fn main() {
     cfg.ent_coef = option("--ent-coef", cfg.ent_coef);
     if has_flag("--clip-vloss") {
         cfg.clip_vloss = true;
+    }
+    if has_flag("--norm-obs") {
+        cfg.norm_obs = true;
+    }
+    if has_flag("--ortho-init") {
+        cfg.ortho_init = true;
     }
     if let Some(s) = arg_value("--target-kl") {
         let value = s
@@ -239,6 +249,7 @@ fn main() {
             dcfg.total_steps = option("--steps", dcfg.total_steps);
             dcfg.seed = option("--seed", dcfg.seed);
             dcfg.lr = option("--lr", dcfg.lr);
+            dcfg.hidden = option("--hidden", dcfg.hidden);
             let ret = ferroflow::dqn::run_cartpole(&dcfg);
             println!("final avg episodic return: {:.1}", ret);
             return;
@@ -248,6 +259,8 @@ fn main() {
             tcfg.total_steps = option("--steps", tcfg.total_steps);
             tcfg.seed = option("--seed", tcfg.seed);
             tcfg.lr = option("--lr", tcfg.lr);
+            tcfg.hidden = option("--hidden", tcfg.hidden);
+            tcfg.utd_ratio = option("--utd", tcfg.utd_ratio);
             let flow = (algo == "qf3").then(|| {
                 let mut q = ferroflow::qf3::Config {
                     td3: tcfg.clone(),
@@ -291,6 +304,8 @@ fn main() {
             scfg.total_steps = option("--steps", scfg.total_steps);
             scfg.seed = option("--seed", scfg.seed);
             scfg.policy_lr = option("--lr", scfg.policy_lr);
+            scfg.hidden = option("--hidden", scfg.hidden);
+            scfg.utd_ratio = option("--utd", scfg.utd_ratio);
             train(
                 &env_name,
                 |env| ferroflow::sac::run(&scfg, env),

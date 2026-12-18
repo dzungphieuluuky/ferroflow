@@ -29,6 +29,7 @@ pub struct Config {
     pub alpha: f32,
     pub autotune: bool,
     pub hidden: usize,
+    pub utd_ratio: usize,
 }
 
 impl Default for Config {
@@ -48,6 +49,7 @@ impl Default for Config {
             alpha: 0.2,
             autotune: true,
             hidden: 64,
+            utd_ratio: 1,
         }
     }
 }
@@ -59,6 +61,7 @@ impl Config {
                 && self.buffer_size > 0
                 && self.batch_size > 0
                 && self.hidden > 0
+                && self.utd_ratio > 0
                 && self.policy_frequency > 0
                 && self.target_network_frequency > 0
                 && self.gamma.is_finite()
@@ -180,6 +183,8 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
         Default::default()
     };
     let mut a_adam_t = 1.0f32;
+    let mut grad_step = 0usize;
+    let updates_per_iter = n_envs * cfg.utd_ratio;
 
     for step in 0..iters {
         let global = step * n_envs;
@@ -193,85 +198,89 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
         obs = rollout.step(&actions, &mut rng, Some((&mut rb, &obs)));
         // Scalar sampling uses replacement even if there are fewer rows than a batch.
         if global >= cfg.learning_starts && (single || rb.len() >= cfg.batch_size) {
-            let tick = profile.now();
-            let batch = rb.sample(cfg.batch_size, &mut rng);
-            let b = cfg.batch_size;
-
-            // Critic update
-            let next_pi = sample_actor(&actor, &batch.next_obs, b, &bound, &mut rng);
-            critics.update(&batch, &next_pi.action, cfg.gamma, cfg.q_lr, |i, q| {
-                q - alpha * next_pi.log_prob[i]
-            });
-            profile.critic(tick);
-
-            // Delayed policy + alpha update
-            if step % cfg.policy_frequency == 0 {
+            for _ in 0..updates_per_iter {
                 let tick = profile.now();
-                let pi = sample_actor(&actor, &batch.obs, b, &bound, &mut rng);
-                let pi_sa = concat_obs_act(&batch.obs, &pi.action, b, od, ad);
-                let [qf1, qf2] = &mut critics.online;
-                let (q1_pi, q1_c) = qf1.forward(&pi_sa, b);
-                let (q2_pi, q2_c) = qf2.forward(&pi_sa, b);
+                let batch = rb.sample(cfg.batch_size, &mut rng);
+                let b = cfg.batch_size;
 
-                let mut mask1 = vec![0.0f32; b];
-                let mut mask2 = vec![0.0f32; b];
-                for k in 0..b {
-                    if q1_pi[k] <= q2_pi[k] {
-                        mask1[k] = -1.0 / b as f32;
-                    } else {
-                        mask2[k] = -1.0 / b as f32;
+                // Critic update
+                let next_pi = sample_actor(&actor, &batch.next_obs, b, &bound, &mut rng);
+                critics.update(&batch, &next_pi.action, cfg.gamma, cfg.q_lr, |i, q| {
+                    q - alpha * next_pi.log_prob[i]
+                });
+                profile.critic(tick);
+
+                // Delayed policy + alpha update
+                if grad_step.is_multiple_of(cfg.policy_frequency) {
+                    let tick = profile.now();
+                    let pi = sample_actor(&actor, &batch.obs, b, &bound, &mut rng);
+                    let pi_sa = concat_obs_act(&batch.obs, &pi.action, b, od, ad);
+                    let [qf1, qf2] = &mut critics.online;
+                    let (q1_pi, q1_c) = qf1.forward(&pi_sa, b);
+                    let (q2_pi, q2_c) = qf2.forward(&pi_sa, b);
+
+                    let mut mask1 = vec![0.0f32; b];
+                    let mut mask2 = vec![0.0f32; b];
+                    for k in 0..b {
+                        if q1_pi[k] <= q2_pi[k] {
+                            mask1[k] = -1.0 / b as f32;
+                        } else {
+                            mask2[k] = -1.0 / b as f32;
+                        }
                     }
-                }
-                let grad_sa1 = qf1.backward_input(&q1_c, b, &mask1);
-                let grad_sa2 = qf2.backward_input(&q2_c, b, &mask2);
+                    let grad_sa1 = qf1.backward_input(&q1_c, b, &mask1);
+                    let grad_sa2 = qf2.backward_input(&q2_c, b, &mask2);
 
-                let mut grad_out = vec![0.0f32; b * 2 * ad];
-                let ls_scale = 0.5 * (LOG_STD_MAX - LOG_STD_MIN);
-                for k in 0..b {
-                    for d in 0..ad {
-                        let idx = k * ad + d;
-                        let sa_idx = k * (od + ad) + od + d;
-                        let dq_da = grad_sa1[sa_idx] + grad_sa2[sa_idx];
-                        let yt = pi.y_t[idx];
-                        let one_m_y2 = 1.0 - yt * yt;
-                        let sc = bound[d];
-                        // d(alpha * log_prob / B) / d(x_t) via tanh Jacobian term
-                        let djac_dxt = (2.0 * sc * yt * one_m_y2) / (sc * one_m_y2 + 1e-6);
-                        let dl_dxt = dq_da * sc * one_m_y2 + (alpha / b as f32) * djac_dxt;
-                        let dl_dmean = dl_dxt;
-                        let dl_dlog_std = dl_dxt * (pi.std[idx] * pi.eps[idx]) - (alpha / b as f32);
-                        let lt = pi.ls_tanh[idx];
-                        let dl_draw_ls = dl_dlog_std * ls_scale * (1.0 - lt * lt);
+                    let mut grad_out = vec![0.0f32; b * 2 * ad];
+                    let ls_scale = 0.5 * (LOG_STD_MAX - LOG_STD_MIN);
+                    for k in 0..b {
+                        for d in 0..ad {
+                            let idx = k * ad + d;
+                            let sa_idx = k * (od + ad) + od + d;
+                            let dq_da = grad_sa1[sa_idx] + grad_sa2[sa_idx];
+                            let yt = pi.y_t[idx];
+                            let one_m_y2 = 1.0 - yt * yt;
+                            let sc = bound[d];
+                            // d(alpha * log_prob / B) / d(x_t) via tanh Jacobian term
+                            let djac_dxt = (2.0 * sc * yt * one_m_y2) / (sc * one_m_y2 + 1e-6);
+                            let dl_dxt = dq_da * sc * one_m_y2 + (alpha / b as f32) * djac_dxt;
+                            let dl_dmean = dl_dxt;
+                            let dl_dlog_std =
+                                dl_dxt * (pi.std[idx] * pi.eps[idx]) - (alpha / b as f32);
+                            let lt = pi.ls_tanh[idx];
+                            let dl_draw_ls = dl_dlog_std * ls_scale * (1.0 - lt * lt);
 
-                        grad_out[k * 2 * ad + d] = dl_dmean;
-                        grad_out[k * 2 * ad + ad + d] = dl_draw_ls;
+                            grad_out[k * 2 * ad + d] = dl_dmean;
+                            grad_out[k * 2 * ad + ad + d] = dl_draw_ls;
+                        }
                     }
-                }
-                actor.zero_grad();
-                actor.backward_parameters(&pi.cache, b, &grad_out);
-                actor.adam_step(cfg.policy_lr, a_adam_t);
+                    actor.zero_grad();
+                    actor.backward_parameters(&pi.cache, b, &grad_out);
+                    actor.adam_step(cfg.policy_lr, a_adam_t);
 
-                if cfg.autotune {
-                    let g_la: f32 = -pi
-                        .log_prob
-                        .iter()
-                        .map(|lp| lp + target_entropy)
-                        .sum::<f32>()
-                        / b as f32;
-                    m_alpha = 0.9 * m_alpha + 0.1 * g_la;
-                    v_alpha = 0.999 * v_alpha + 0.001 * g_la * g_la;
-                    let bc1 = 1.0 - 0.9f32.powf(a_adam_t);
-                    let bc2 = 1.0 - 0.999f32.powf(a_adam_t);
-                    log_alpha -= cfg.q_lr * (m_alpha / bc1) / ((v_alpha / bc2).sqrt() + 1e-5);
-                    log_alpha = log_alpha.clamp(-5.0, 2.0);
-                    alpha = log_alpha.exp();
+                    if cfg.autotune {
+                        let g_la: f32 = -pi
+                            .log_prob
+                            .iter()
+                            .map(|lp| lp + target_entropy)
+                            .sum::<f32>()
+                            / b as f32;
+                        m_alpha = 0.9 * m_alpha + 0.1 * g_la;
+                        v_alpha = 0.999 * v_alpha + 0.001 * g_la * g_la;
+                        let bc1 = 1.0 - 0.9f32.powf(a_adam_t);
+                        let bc2 = 1.0 - 0.999f32.powf(a_adam_t);
+                        log_alpha -= cfg.q_lr * (m_alpha / bc1) / ((v_alpha / bc2).sqrt() + 1e-5);
+                        log_alpha = log_alpha.clamp(-5.0, 2.0);
+                        alpha = log_alpha.exp();
+                    }
+                    a_adam_t += 1.0;
+                    profile.actor(tick);
                 }
-                a_adam_t += 1.0;
-                profile.actor(tick);
-            }
 
-            if step % cfg.target_network_frequency == 0 {
-                critics.polyak(cfg.tau);
+                if grad_step.is_multiple_of(cfg.target_network_frequency) {
+                    critics.polyak(cfg.tau);
+                }
+                grad_step += 1;
             }
         }
 

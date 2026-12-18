@@ -356,12 +356,21 @@ pub fn run_burn_a2c_observed(
 ) -> f32 {
     let a2c_cfg = a2c_configuration(cfg, venv.num_envs());
     let mut rng = ferroflow::env::Rng::new(a2c_cfg.seed);
-    let rollout = ferroflow::backend::StdBackend::new(
-        &mut rng,
-        venv.obs_dim(),
-        venv.act_dim(),
-        venv.act_bound(),
-    );
+    let rollout = if a2c_cfg.ortho_init {
+        ferroflow::backend::StdBackend::new_orthogonal(
+            &mut rng,
+            venv.obs_dim(),
+            venv.act_dim(),
+            venv.act_bound(),
+        )
+    } else {
+        ferroflow::backend::StdBackend::new(
+            &mut rng,
+            venv.obs_dim(),
+            venv.act_dim(),
+            venv.act_bound(),
+        )
+    };
     let mut backend = BurnPpoBackend::new(rollout, device);
     let mut updates = 0usize;
     let mut last_loss = 0.0f32;

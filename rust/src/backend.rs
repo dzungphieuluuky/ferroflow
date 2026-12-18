@@ -66,6 +66,7 @@ pub trait PolicyBackend {
     fn value_batch(&self, obs: &[f32], batch: usize) -> Vec<f32>;
     fn ppo_update(&mut self, batch: &PpoBatch<'_>, params: &PpoUpdateParams) -> UpdateStats;
     fn log_std_mean(&self) -> f32;
+    fn sync_obs_norm(&mut self, _norm: &crate::env::ObsNormalizer) {}
     fn save_checkpoint(&self, path: &Path) -> io::Result<()>;
     fn load_checkpoint(&mut self, path: &Path) -> io::Result<()>;
 }
@@ -113,6 +114,7 @@ impl PpoScratch {
 pub struct StdBackend {
     pub net: ActorCritic,
     pub adam_t: f32,
+    pub obs_norm: Option<crate::env::ObsNormalizer>,
     #[cfg(feature = "ppo-scratch")]
     ppo_scratch: Option<PpoScratch>,
     #[cfg(feature = "gemm-diagnostics")]
@@ -130,9 +132,25 @@ impl StdBackend {
     }
 
     pub fn new(rng: &mut Rng, obs_dim: usize, act_dim: usize, act_bound: Vec<f32>) -> Self {
+        Self::from_net(ActorCritic::new(rng, obs_dim, act_dim, act_bound))
+    }
+
+    pub fn new_orthogonal(
+        rng: &mut Rng,
+        obs_dim: usize,
+        act_dim: usize,
+        act_bound: Vec<f32>,
+    ) -> Self {
+        Self::from_net(ActorCritic::new_orthogonal(
+            rng, obs_dim, act_dim, act_bound,
+        ))
+    }
+
+    fn from_net(net: ActorCritic) -> Self {
         StdBackend {
-            net: ActorCritic::new(rng, obs_dim, act_dim, act_bound),
+            net,
             adam_t: 1.0,
+            obs_norm: None,
             #[cfg(feature = "ppo-scratch")]
             ppo_scratch: None,
             #[cfg(feature = "gemm-diagnostics")]
@@ -192,8 +210,8 @@ impl PolicyBackend for StdBackend {
         let ad = self.act_dim();
         self.net.zero_grad();
 
-        let std = self.net.std_dev();
-        let log_std = self.net.log_std;
+        let stds = self.net.std_devs();
+        let log_stds = self.net.log_std.clone();
         #[cfg(feature = "ppo-scratch")]
         if !self
             .ppo_scratch
@@ -215,21 +233,20 @@ impl PolicyBackend for StdBackend {
         let (raw, acts) = self.net.actor.forward(batch.obs, b);
         #[cfg(not(feature = "ppo-scratch"))]
         let mut grad_raw = vec![0.0f32; b * ad];
-        let mut grad_log_std = 0.0f32;
+        let mut grad_log_std = vec![0.0f32; ad];
         let mut pg_loss_sum = 0.0f32;
         let mut approx_kl_sum = 0.0f32;
         let half_ln_2pi = 0.918_938_5_f32;
-        let entropy_per_dim =
-            0.5 * (2.0 * std::f32::consts::PI * std::f32::consts::E).ln() + log_std;
-        let entropy = entropy_per_dim * ad as f32;
+        let half_ln_2pie = 0.5 * (2.0 * std::f32::consts::PI * std::f32::consts::E).ln();
+        let entropy: f32 = log_stds.iter().map(|&ls| half_ln_2pie + ls).sum();
 
         for k in 0..b {
             let mut new_logp = 0.0f32;
             let means = &raw[k * ad..(k + 1) * ad];
             for (d, &mean) in means.iter().enumerate() {
                 let idx = k * ad + d;
-                let z = (batch.act[idx] - mean) / std;
-                new_logp += -0.5 * z * z - log_std - half_ln_2pi;
+                let z = (batch.act[idx] - mean) / stds[d];
+                new_logp += -0.5 * z * z - log_stds[d] - half_ln_2pi;
             }
             let log_ratio = new_logp - batch.old_logp[k];
             let (loss, grad, kl) = ppo_surrogate(log_ratio, batch.adv[k], params.clip);
@@ -243,17 +260,17 @@ impl PolicyBackend for StdBackend {
             };
             for (d, &m) in means.iter().enumerate() {
                 let idx = k * ad + d;
+                let std = stds[d];
                 let z = (batch.act[idx] - m) / std;
-                grad_log_std += dlogp * (z * z - 1.0);
+                grad_log_std[d] += dlogp * (z * z - 1.0);
                 let dmean = dlogp * (batch.act[idx] - m) / (std * std);
                 grad_raw[idx] = dmean;
             }
         }
-        // Entropy bonus: minimize -ent_coef * entropy; d(entropy)/d(log_std) = ad.
-        if params.ent_coef != 0.0 {
-            grad_log_std -= params.ent_coef * ad as f32;
+        // Entropy bonus: minimize -ent_coef * entropy; d(entropy)/d(log_std[d]) = 1.
+        for (d, &g) in grad_log_std.iter().enumerate() {
+            self.net.add_log_std_grad(d, g - params.ent_coef);
         }
-        self.net.add_log_std_grad(grad_log_std);
         #[cfg(not(feature = "ppo-scratch"))]
         self.net.actor.backward_parameters(&acts, b, &grad_raw);
         #[cfg(feature = "ppo-scratch")]
@@ -317,7 +334,11 @@ impl PolicyBackend for StdBackend {
     }
 
     fn log_std_mean(&self) -> f32 {
-        self.net.log_std
+        self.net.log_std_mean()
+    }
+
+    fn sync_obs_norm(&mut self, norm: &crate::env::ObsNormalizer) {
+        self.obs_norm = Some(norm.clone());
     }
 
     fn save_checkpoint(&self, path: &Path) -> io::Result<()> {
@@ -472,4 +493,54 @@ fn extreme_ppo_ratio() {
     assert_eq!(stats.pg_loss, -1.2);
     assert!(stats.approx_kl.is_finite());
     assert!(backend.net.parameters_and_optimizer_are_finite());
+}
+
+#[test]
+fn per_dim_log_std_updates_independently() {
+    let mut rng = Rng::new(19);
+    let mut backend = StdBackend::new(&mut rng, 2, 3, vec![1.; 3]);
+    let obs = [0.2, -0.4];
+    let (mean, _) = backend.net.mean_value(&obs);
+    // Dim 0 at mean (z=0 -> z^2-1 = -1), dim 1 far (z=3 -> z^2-1 = +8), dim 2 at z=1 (z^2-1 = 0).
+    let act = [mean[0], mean[1] + 3.0, mean[2] + 1.0];
+    let logp: f32 = act
+        .iter()
+        .zip(&mean)
+        .map(|(a, m)| -0.5 * (a - m).powi(2) - 0.918_938_5)
+        .sum();
+    let _ = backend.ppo_update(
+        &PpoBatch {
+            batch_size: 1,
+            obs: &obs,
+            act: &act,
+            old_logp: &[logp],
+            old_val: &[0.],
+            adv: &[1.],
+            ret: &[0.],
+        },
+        &PpoUpdateParams {
+            a2c: false,
+            lr: 1e-2,
+            clip: 0.2,
+            vf_coef: 0.5,
+            ent_coef: 0.,
+            max_grad_norm: 0.,
+            clip_vloss: false,
+        },
+    );
+    assert!(
+        backend.net.log_std[0] < 0.0,
+        "dim 0 should shrink: {:?}",
+        backend.net.log_std
+    );
+    assert!(
+        backend.net.log_std[1] > 0.0,
+        "dim 1 should grow: {:?}",
+        backend.net.log_std
+    );
+    assert!(
+        backend.net.log_std[2].abs() < 1e-6,
+        "dim 2 unchanged: {:?}",
+        backend.net.log_std
+    );
 }

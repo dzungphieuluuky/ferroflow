@@ -240,3 +240,16 @@ Reproduce with `cargo test --locked -p xtask -p ferroflow-runtime`, `cargo fmt -
 ACCEPT for correctness. Bprev 823d5ee4d90c9efc4714be7037aee200d6b75f09, EXP-054. W0/W7 component checks. Fingerprint only the trainer, journal completed workers and reject invalid sample lengths at the comparator boundary. Failing regressions fell from 3 to 0 (target 0). Pinned and attached training digests match. The attached worker built, 3/3 rows survived worker four failing and 16/16 saved rows matched both output files. Reruns append attempts. No new Kaggle training, speed or learning claim.
 
 On Ryzen 7 PRO 7840U (Linux 7.0.0-48-generic) and Colab CPU Xeon 2.20 GHz (Linux 6.6.159+), 2 notebook tests and 126 workspace tests passed. Reproduce with `python3 benchmarks/test_cpu_notebook.py`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="python3 $PWD/artifacts/runs/pe58/batch_runner.py" cargo test --workspace` after running `batch.py` on the verified pe58 CPU session and downloading `results.json` for the five matching binaries. Logs, runner and digest manifest in `artifacts/runs/pe58/`. Roll back with `git revert <PE-58-commit>`.
+
+### PE-59 Learning stabilization across PPO, off-policy, and Burn baselines (perf/PE-59-ppo-learning-fixes)
+
+ACCEPT for learning and CPU correctness (EXP-055). Bprev `4ce217c2845cc154b91a12176a17787f859a3b5e`. Added `ObsNormalizer` (Welford f64 running mean/var, frozen at eval), per-action-dim `log_std` (`Vec<f32>`, v2 checkpoint with v1 read compatibility) across native and Burn PPO, modified Gram-Schmidt orthogonal initialization (`--ortho-init`), off-policy `utd_ratio` scaling (`--utd`) and `--hidden` CLI support for SAC/TD3/QF3, automatic entropy temperature tuning + deterministic eval in Burn TQC, and running-std intrinsic return normalization in Burn RND-PPO.
+
+Colab Standard CPU (Intel Xeon 2.20 GHz, 2 vCPU, Linux 6.6.159+ x86_64, hash-verified binaries) results:
+- **W7 HalfCheetah PPO (1M steps, 30 held-out eval episodes/seed, 5 seeds)**: mean return rose from **~975** (base: seed 1 `794.85`, seed 2 `838.94`, seed 3 `1039.62`; EXP-026 seeds 4–5 `1181.68`, `1021.58`) to **3,158.67** (`4823.99`, `1929.00`, `1798.64`, `4015.55`, `3226.19`, 5/5 seeds improved, **3.2×** mean).
+- **MuJoCo Hopper PPO (300k steps, 8×256 rollout, 64 minibatch, 10 epochs)**: `1475.6`–`2128.1` rolling return.
+- **MuJoCo HalfCheetah vectorized SAC (50k steps, 4 envs, `utd=1`, `hidden=128`)**: **`3,274.1`** rolling return.
+- **Burn TQC (8,192 steps, Pendulum, seeds 11–13)**: mean held-out return **`-14.72`** (`-14.21`, `-14.30`, `-15.66`; median gain **`+114.51`** vs `+95.12` in EXP-050).
+- **Burn RND-PPO (8,192 steps, Pendulum, seeds 11–13)**: 3/3 positive, median gain **`+5.87`** (vs `+3.14` in EXP-050).
+- **Burn A2C (32,768 steps, Pendulum, seeds 11–13)**: 256 updates (`8×16`) still update-starved (`+1.58`, `-3.12`, `+9.14`); shorter `n_steps` (e.g. `5`) needed for A2C.
+- **Tests**: 67 `ferroflow` + 62 `gen-burn` CPU RL + 26 `gen-reference` passed on Colab CPU, plus `fmt`, strict `clippy`, and local non-training crates. Artifacts under `artifacts/runs/pe59/`, `artifacts/runs/pe59-v2/`, `artifacts/runs/pe59-t23/`. Roll back with `git revert <PE-59-commit>`.

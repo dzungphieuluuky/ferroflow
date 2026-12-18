@@ -132,12 +132,21 @@ pub fn run_burn_rnd_ppo_observed(
     assert!(cfg.intrinsic_weight.is_finite() && cfg.intrinsic_weight >= 0.);
     assert!(cfg.max_intrinsic_reward.is_finite() && cfg.max_intrinsic_reward > 0.);
     let mut rng = Rng::new(cfg.ppo.seed);
-    let rollout = ferroflow::backend::StdBackend::new(
-        &mut rng,
-        venv.obs_dim(),
-        venv.act_dim(),
-        venv.act_bound(),
-    );
+    let rollout = if cfg.ppo.ortho_init {
+        ferroflow::backend::StdBackend::new_orthogonal(
+            &mut rng,
+            venv.obs_dim(),
+            venv.act_dim(),
+            venv.act_bound(),
+        )
+    } else {
+        ferroflow::backend::StdBackend::new(
+            &mut rng,
+            venv.obs_dim(),
+            venv.act_dim(),
+            venv.act_bound(),
+        )
+    };
     let mut backend = crate::BurnPpoBackend::new(rollout, device);
     let mut rnd = BurnRnd::new(
         &mut rng,
@@ -150,6 +159,12 @@ pub fn run_burn_rnd_ppo_observed(
     let predictor_loss = std::cell::Cell::new(0.0f32);
     let mut ppo_updates = 0usize;
     let mut ppo_loss = 0.0f32;
+    // Running discounted intrinsic return std (Burda et al. 2018) so novelty stays on a stable scale.
+    let mut int_ret = vec![0.0f64; venv.num_envs()];
+    let mut int_mean = 0.0f64;
+    let mut int_m2 = 1e-4f64;
+    let mut int_count = 1e-4f64;
+    let gamma_i = f64::from(cfg.ppo.gamma);
     ferroflow::ppo::run_vec_with_backend_and_intrinsic_observed(
         &cfg.ppo,
         venv,
@@ -158,9 +173,18 @@ pub fn run_burn_rnd_ppo_observed(
         |observations, count| {
             let (loss, novelty) = rnd.update_predictor(observations, cfg.predictor_learning_rate);
             assert_eq!(novelty.len(), count);
+            for (i, &n) in novelty.iter().enumerate() {
+                int_ret[i] = int_ret[i] * gamma_i + f64::from(n);
+                int_count += 1.0;
+                let delta = int_ret[i] - int_mean;
+                int_mean += delta / int_count;
+                let delta2 = int_ret[i] - int_mean;
+                int_m2 += delta * delta2;
+            }
+            let std = ((int_m2 / int_count).max(1e-8)).sqrt() as f32 + 1e-8;
             let bonuses = novelty
                 .iter()
-                .map(|x| (x * cfg.intrinsic_weight).clamp(0., cfg.max_intrinsic_reward))
+                .map(|x| ((x / std) * cfg.intrinsic_weight).clamp(0., cfg.max_intrinsic_reward))
                 .collect();
             predictor_loss.set(loss);
             predictor_updates.set(predictor_updates.get() + 1);

@@ -255,9 +255,9 @@ fn health(algo: &str, seed: u64, steps: usize, eval_every: usize, device: &Devic
                 device,
                 eval_every,
                 |m, t, updates, loss| {
-                    let episodes = eval_pendulum(heldout_seed, |obs, rng| m.actions(obs, rng));
-                    let mut probe_rng = Rng::new(0xabc123);
-                    let probe = m.actions(&PENDULUM_PROBES.concat(), &mut probe_rng);
+                    let episodes =
+                        eval_pendulum(heldout_seed, |obs, _| m.deterministic_actions(obs));
+                    let probe = m.deterministic_actions(&PENDULUM_PROBES.concat());
                     record.report(
                         algo,
                         seed,
@@ -434,12 +434,17 @@ fn health(algo: &str, seed: u64, steps: usize, eval_every: usize, device: &Devic
             let cfg = ferroflow::ppo::Config {
                 seed,
                 total_steps: steps,
-                rollout_steps: 128,
-                minibatch: 64,
-                norm_reward: false,
+                lr: 1e-3,
+                rollout_steps: 16,
+                minibatch: 128,
+                norm_reward: true,
+                ortho_init: true,
                 ..Default::default()
             };
-            let mut env = VecEnv::new(vec![Box::new(Pendulum::new(200)) as Box<dyn Env>]);
+            let envs: Vec<Box<dyn Env>> = (0..8)
+                .map(|_| Box::new(Pendulum::new(200)) as Box<dyn Env>)
+                .collect();
+            let mut env = VecEnv::new(envs);
             run_burn_a2c_observed(&cfg, &mut env, device, |m, t, updates, loss| {
                 if t == 0 || t == steps || (eval_every > 0 && t.is_multiple_of(eval_every)) {
                     let episodes = eval_pendulum(heldout_seed, |obs, rng| {
@@ -472,14 +477,19 @@ fn health(algo: &str, seed: u64, steps: usize, eval_every: usize, device: &Devic
                 ppo: ferroflow::ppo::Config {
                     seed,
                     total_steps: steps,
-                    rollout_steps: 128,
+                    rollout_steps: 32,
                     minibatch: 64,
-                    norm_reward: false,
+                    epochs: 4,
+                    norm_reward: true,
+                    ortho_init: true,
                     ..Default::default()
                 },
                 ..Default::default()
             };
-            let mut env = VecEnv::new(vec![Box::new(Pendulum::new(200)) as Box<dyn Env>]);
+            let envs: Vec<Box<dyn Env>> = (0..8)
+                .map(|_| Box::new(Pendulum::new(200)) as Box<dyn Env>)
+                .collect();
+            let mut env = VecEnv::new(envs);
             run_burn_rnd_ppo_observed(&cfg, &mut env, device, |m, t, updates, loss| {
                 if t == 0 || t == steps || (eval_every > 0 && t.is_multiple_of(eval_every)) {
                     let episodes = eval_pendulum(heldout_seed, |obs, rng| {
