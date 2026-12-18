@@ -22,6 +22,7 @@ jobs:
               ids = [json.loads(row)["experiment_id"] for row in rows]
           assert len(ids) == len(set(ids)), "Duplicate experiment ID"
           PY
+      - run: python3 benchmarks/test_cpu_notebook.py
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace

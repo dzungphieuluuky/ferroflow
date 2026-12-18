@@ -126,9 +126,17 @@ fn cv_pct(vals: &[f64]) -> f64 {
 
 /// Paired bootstrap 95% CI on relative effect `(cand - base) / base * 100` (percent).
 fn paired_effect_ci(base: &[f64], cand: &[f64]) -> Result<(f64, f64, f64), String> {
-    assert_eq!(base.len(), cand.len(), "mismatched sample counts");
+    if base.is_empty() || cand.is_empty() {
+        return Err("empty steady_samples in manifest".into());
+    }
+    if base.len() != cand.len() {
+        return Err(format!(
+            "unequal steady_samples count (baseline={}, candidate={})",
+            base.len(),
+            cand.len()
+        ));
+    }
     let n = base.len();
-    assert!(n > 0, "empty sample slice");
     let mut diffs = Vec::with_capacity(n);
     for (&b, &c) in base.iter().zip(cand) {
         if !b.is_finite() || b <= 0. || !c.is_finite() || c < 0. {
@@ -561,16 +569,6 @@ fn compare_manifests(bj: &str, cj: &str) -> Result<(f64, f64, f64, &'static str)
     };
     let bs = samples(&b).ok_or("invalid baseline samples")?;
     let cs = samples(&c).ok_or("invalid candidate samples")?;
-    if bs.is_empty() || cs.is_empty() {
-        return Err("empty steady_samples in manifest".into());
-    }
-    if bs.len() != cs.len() {
-        return Err(format!(
-            "unequal steady_samples count (baseline={}, candidate={})",
-            bs.len(),
-            cs.len()
-        ));
-    }
     let (eff, lo, hi) = paired_effect_ci(&bs, &cs)?;
     Ok((eff, lo, hi, classify_verdict(lo, hi, hib)))
 }
@@ -906,10 +904,11 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "mismatched sample counts")]
-    fn paired_effect_ci_rejects_unequal_lengths() {
-        let _ = paired_effect_ci(&[100.0, 100.0], &[100.0, 100.0, 10.0]);
+    fn paired_effect_ci_rejects_invalid_lengths() {
+        assert!(paired_effect_ci(&[100.0], &[100.0, 10.0]).is_err());
+        assert!(paired_effect_ci(&[], &[]).is_err());
     }
+
     #[test]
     fn comparator_requires_metric_and_direction() {
         let base = sample_manifest(42, "100");
