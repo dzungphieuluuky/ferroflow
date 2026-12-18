@@ -102,6 +102,16 @@ pub trait Env: Send {
         let (obs, rew, done) = self.step(action);
         (obs, rew, done, false)
     }
+    /// Zero-allocation reset writing observation directly into `out`.
+    fn reset_into(&mut self, rng: &mut Rng, out: &mut [f32]) {
+        out.copy_from_slice(&self.reset(rng));
+    }
+    /// Zero-allocation extended step writing observation directly into `out`.
+    fn step_ex_into(&mut self, action: &[f32], out: &mut [f32]) -> (f32, bool, bool) {
+        let (obs, r, term, trunc) = self.step_ex(action);
+        out.copy_from_slice(&obs);
+        (r, term, trunc)
+    }
     /// Dimension of privileged critic observations (defaults to `obs_dim()`).
     fn critic_obs_dim(&self) -> usize {
         self.obs_dim()
@@ -204,6 +214,14 @@ impl Env for Pendulum {
         let (obs, reward, truncated) = Pendulum::step(self, action[0]);
         (obs.to_vec(), reward, false, truncated)
     }
+    fn reset_into(&mut self, rng: &mut Rng, out: &mut [f32]) {
+        out.copy_from_slice(&Pendulum::reset(self, rng));
+    }
+    fn step_ex_into(&mut self, action: &[f32], out: &mut [f32]) -> (f32, bool, bool) {
+        let (obs, reward, truncated) = Pendulum::step(self, action[0]);
+        out.copy_from_slice(&obs);
+        (reward, false, truncated)
+    }
 }
 
 /// Asymmetric-observation Pendulum: actor observes only `[cos(theta), sin(theta)]` (2D),
@@ -247,6 +265,17 @@ impl Env for PrivilegedPendulum {
     fn step_ex(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool, bool) {
         let (full, reward, truncated) = self.inner.step(action[0]);
         (vec![full[0], full[1]], reward, false, truncated)
+    }
+    fn reset_into(&mut self, rng: &mut Rng, out: &mut [f32]) {
+        let full = self.inner.reset(rng);
+        out[0] = full[0];
+        out[1] = full[1];
+    }
+    fn step_ex_into(&mut self, action: &[f32], out: &mut [f32]) -> (f32, bool, bool) {
+        let (full, reward, truncated) = self.inner.step(action[0]);
+        out[0] = full[0];
+        out[1] = full[1];
+        (reward, false, truncated)
     }
 }
 /// Analytic CartPole-v1 environment (discrete 2-action control for DQN).

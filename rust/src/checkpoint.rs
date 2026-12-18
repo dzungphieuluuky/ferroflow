@@ -9,7 +9,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 const MAGIC: &[u8] = b"FFCK";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const MAX_DIM: u32 = 100_000;
 const MAX_LAYERS: u32 = 64;
 
@@ -73,7 +73,27 @@ fn w_vec(w: &mut dyn Write, v: &[f32]) -> io::Result<()> {
     Ok(())
 }
 
+fn act_to_u8(act: crate::mlp::Activation) -> u8 {
+    match act {
+        crate::mlp::Activation::Tanh => 0,
+        crate::mlp::Activation::ReLU => 1,
+        crate::mlp::Activation::SiLU => 2,
+        crate::mlp::Activation::ELU => 3,
+    }
+}
+
+fn act_from_u8(v: u8) -> io::Result<crate::mlp::Activation> {
+    match v {
+        0 => Ok(crate::mlp::Activation::Tanh),
+        1 => Ok(crate::mlp::Activation::ReLU),
+        2 => Ok(crate::mlp::Activation::SiLU),
+        3 => Ok(crate::mlp::Activation::ELU),
+        _ => Err(invalid("unknown activation id")),
+    }
+}
+
 fn save_net(w: &mut dyn Write, net: &Net) -> io::Result<()> {
+    w.write_all(&[act_to_u8(net.act)])?;
     w_u32(w, net.layers.len() as u32)?;
     for l in net.layers.iter() {
         w_u32(w, l.in_dim as u32)?;
@@ -88,7 +108,12 @@ fn save_net(w: &mut dyn Write, net: &Net) -> io::Result<()> {
     Ok(())
 }
 
-fn load_net(c: &mut Cur) -> io::Result<Net> {
+fn load_net(c: &mut Cur, has_act: bool) -> io::Result<Net> {
+    let act = if has_act {
+        act_from_u8(c.u8()?)?
+    } else {
+        crate::mlp::Activation::Tanh
+    };
     let n = c.u32()?;
     if n == 0 || n > MAX_LAYERS {
         return Err(invalid("bad layer count"));
@@ -119,10 +144,7 @@ fn load_net(c: &mut Cur) -> io::Result<Net> {
         }
         layers.push(Lin::from_state(nin, nout, w, b, mw, mb, vw, vb));
     }
-    Ok(Net {
-        layers,
-        act: crate::mlp::Activation::Tanh,
-    })
+    Ok(Net { layers, act })
 }
 
 fn write_atomic(
@@ -208,7 +230,7 @@ pub fn load(path: &Path) -> io::Result<(ActorCritic, f32)> {
             let act_bound = c.vec_f32(nb)?;
             (nb, act_bound, vec![ls; nb], vec![m; nb], vec![v; nb])
         }
-        VERSION => {
+        2 | VERSION => {
             let nb = c.u32()? as usize;
             if nb == 0 || nb > MAX_DIM as usize {
                 return Err(invalid("bad act_bound len"));
@@ -221,8 +243,9 @@ pub fn load(path: &Path) -> io::Result<(ActorCritic, f32)> {
         }
         _ => return Err(invalid("unsupported checkpoint version")),
     };
-    let actor = load_net(&mut c)?;
-    let critic = load_net(&mut c)?;
+    let has_act = version >= 3;
+    let actor = load_net(&mut c, has_act)?;
+    let critic = load_net(&mut c, has_act)?;
     if c.pos != data.len() {
         return Err(invalid("trailing bytes in checkpoint"));
     }
@@ -447,5 +470,40 @@ mod tests {
         let r = load(&path);
         let _ = std::fs::remove_file(&path);
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn rslrl_elu_multilayer_roundtrip() {
+        use crate::mlp::Activation;
+        let mut rng = Rng::new(99);
+        let net = ActorCritic::new_with_arch(
+            &mut rng,
+            5,
+            8,
+            3,
+            vec![1.0; 3],
+            &[32, 16, 8],
+            &[32, 16, 8],
+            Activation::ELU,
+            true,
+        );
+        let obs = [0.4, -0.8, 0.2, -0.1, 0.9];
+        let cobs = [0.4, -0.8, 0.2, -0.1, 0.9, -0.5, 0.3, 0.1];
+        let mean_before = net.actor.forward(&obs, 1).0;
+        let val_before = net.critic.forward(&cobs, 1).0[0];
+        let path = tmp_path("rslrl-elu");
+        save(&net, 12.0, &path).unwrap();
+        let (loaded, step) = load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(step, 12.0);
+        assert_eq!(loaded.actor.act, Activation::ELU);
+        assert_eq!(loaded.critic.act, Activation::ELU);
+        assert_eq!(loaded.actor.layers.len(), 4);
+        assert_eq!(loaded.critic.layers.len(), 4);
+        assert_bits_eq(&loaded.actor.forward(&obs, 1).0, &mean_before);
+        assert_eq!(
+            loaded.critic.forward(&cobs, 1).0[0].to_bits(),
+            val_before.to_bits()
+        );
     }
 }

@@ -1,6 +1,7 @@
 //! MuJoCo locomotion environments. All four tasks use a 1000-step time limit.
 use crate::env::{Env, Rng};
 use mujoco_rs::prelude::*;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 enum Task {
@@ -11,26 +12,33 @@ enum Task {
 }
 
 struct Simulation {
-    data: MjData<Box<MjModel>>,
+    data: MjData<Arc<MjModel>>,
     task: Task,
     t: u32,
 }
 
 impl Simulation {
-    fn observe(&self) -> Vec<f32> {
+    fn observe_into(&self, out: &mut [f32]) {
         let skip = if matches!(self.task, Task::Ant) { 2 } else { 1 };
         let clip = matches!(self.task, Task::Hopper | Task::Walker2d);
-        self.data.qpos()[skip..]
-            .iter()
-            .chain(self.data.qvel())
-            .map(|&v| {
-                if clip {
-                    (v as f32).clamp(-10., 10.)
-                } else {
-                    v as f32
-                }
-            })
-            .collect()
+        let qpos = &self.data.qpos()[skip..];
+        let qvel = self.data.qvel();
+        let n_pos = qpos.len();
+        if clip {
+            for (dst, &v) in out[..n_pos].iter_mut().zip(qpos) {
+                *dst = (v as f32).clamp(-10., 10.);
+            }
+            for (dst, &v) in out[n_pos..].iter_mut().zip(qvel) {
+                *dst = (v as f32).clamp(-10., 10.);
+            }
+        } else {
+            for (dst, &v) in out[..n_pos].iter_mut().zip(qpos) {
+                *dst = v as f32;
+            }
+            for (dst, &v) in out[n_pos..].iter_mut().zip(qvel) {
+                *dst = v as f32;
+            }
+        }
     }
     fn healthy(&self) -> bool {
         let q = self.data.qpos();
@@ -43,7 +51,7 @@ impl Simulation {
             }
         }
     }
-    fn reset(&mut self, rng: &mut Rng) -> Vec<f32> {
+    fn reset_into(&mut self, rng: &mut Rng, out: &mut [f32]) {
         self.data.reset();
         let gaussian = matches!(self.task, Task::HalfCheetah | Task::Ant);
         let radius = if gaussian { 0.1 } else { 0.005 };
@@ -58,9 +66,9 @@ impl Simulation {
             } as f64;
         }
         self.t = 0;
-        self.observe()
+        self.observe_into(out);
     }
-    fn advance(&mut self, actions: &[f32]) -> (Vec<f32>, f32, bool, bool) {
+    fn advance_into(&mut self, actions: &[f32], out: &mut [f32]) -> (f32, bool, bool) {
         let (frames, penalty) = match self.task {
             Task::Hopper | Task::Walker2d => (4, 0.001),
             Task::HalfCheetah => (5, 0.1),
@@ -84,13 +92,16 @@ impl Simulation {
             Task::HalfCheetah => speed - cost,
             _ => speed + if healthy { 1. } else { 0. } - cost,
         };
-        (
-            self.observe(),
-            reward as f32,
-            !healthy,
-            healthy && self.t >= 1000,
-        )
+        self.observe_into(out);
+        (reward as f32, !healthy, healthy && self.t >= 1000)
     }
+}
+
+/// Load a MuJoCo XML once into a shared read-only `Arc<MjModel>` for vectorized rollouts.
+pub fn load_shared_model(xml_path: &str) -> Result<Arc<MjModel>, String> {
+    MjModel::from_xml(xml_path)
+        .map(Arc::new)
+        .map_err(|e| format!("load {xml_path}: {e}"))
 }
 
 // Keep distinct public environment types and constructors for existing callers.
@@ -101,15 +112,17 @@ macro_rules! environment {
         }
         impl $name {
             pub fn new(xml_path: &str) -> Result<Self, String> {
-                let model =
-                    MjModel::from_xml(xml_path).map_err(|e| format!("load {}: {}", xml_path, e))?;
-                Ok(Self {
+                Ok(Self::from_shared(load_shared_model(xml_path)?))
+            }
+            /// Construct an environment sharing a read-only `Arc<MjModel>` (one model in L2/L3 cache).
+            pub fn from_shared(model: Arc<MjModel>) -> Self {
+                Self {
                     sim: Simulation {
-                        data: MjData::new(Box::new(model)),
+                        data: MjData::new(model),
                         task: Task::$name,
                         t: 0,
                     },
-                })
+                }
             }
         }
         impl Env for $name {
@@ -123,14 +136,24 @@ macro_rules! environment {
                 vec![1.; $act]
             }
             fn reset(&mut self, rng: &mut Rng) -> Vec<f32> {
-                self.sim.reset(rng)
+                let mut out = vec![0.0f32; $obs];
+                self.sim.reset_into(rng, &mut out);
+                out
+            }
+            fn reset_into(&mut self, rng: &mut Rng, out: &mut [f32]) {
+                self.sim.reset_into(rng, out);
             }
             fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool) {
-                let (obs, r, term, trunc) = self.sim.advance(action);
+                let (obs, r, term, trunc) = self.step_ex(action);
                 (obs, r, term || trunc)
             }
             fn step_ex(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool, bool) {
-                self.sim.advance(action)
+                let mut out = vec![0.0f32; $obs];
+                let (r, term, trunc) = self.sim.advance_into(action, &mut out);
+                (out, r, term, trunc)
+            }
+            fn step_ex_into(&mut self, action: &[f32], out: &mut [f32]) -> (f32, bool, bool) {
+                self.sim.advance_into(action, out)
             }
         }
     };

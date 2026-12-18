@@ -59,6 +59,9 @@ pub struct Config {
     pub norm_obs: bool,
     pub norm_reward: bool,
     pub ortho_init: bool,
+    pub actor_hidden: Vec<usize>,
+    pub critic_hidden: Vec<usize>,
+    pub activation: crate::mlp::Activation,
     pub load_checkpoint: Option<String>,
     pub save_checkpoint: Option<String>,
     pub parallel_steps: bool,
@@ -85,6 +88,9 @@ impl Default for Config {
             norm_obs: false,
             norm_reward: true,
             ortho_init: false,
+            actor_hidden: vec![64, 64],
+            critic_hidden: vec![64, 64],
+            activation: crate::mlp::Activation::Tanh,
             load_checkpoint: None,
             save_checkpoint: None,
             parallel_steps: false,
@@ -212,20 +218,17 @@ pub fn bench_single_env(env: &mut dyn Env, steps: usize, seed: u64) -> (f64, f64
 
 pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
     let mut rng = Rng::new(cfg.seed);
-    let mut backend = if env.critic_obs_dim() != env.obs_dim() {
-        StdBackend::new_asymmetric(
-            &mut rng,
-            env.obs_dim(),
-            env.critic_obs_dim(),
-            env.act_dim(),
-            env.act_bound(),
-            cfg.ortho_init,
-        )
-    } else if cfg.ortho_init {
-        StdBackend::new_orthogonal(&mut rng, env.obs_dim(), env.act_dim(), env.act_bound())
-    } else {
-        StdBackend::new(&mut rng, env.obs_dim(), env.act_dim(), env.act_bound())
-    };
+    let mut backend = StdBackend::new_with_arch(
+        &mut rng,
+        env.obs_dim(),
+        env.critic_obs_dim(),
+        env.act_dim(),
+        env.act_bound(),
+        &cfg.actor_hidden,
+        &cfg.critic_hidden,
+        cfg.activation,
+        cfg.ortho_init,
+    );
     run_with_backend(cfg, env, &mut backend, &mut rng)
 }
 
@@ -243,20 +246,17 @@ pub fn run_with_backend<B: PolicyBackend>(
 // cfg.total_steps counts env steps across all envs.
 pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv) -> f32 {
     let mut rng = Rng::new(cfg.seed);
-    let mut backend = if venv.critic_obs_dim() != venv.obs_dim() {
-        StdBackend::new_asymmetric(
-            &mut rng,
-            venv.obs_dim(),
-            venv.critic_obs_dim(),
-            venv.act_dim(),
-            venv.act_bound(),
-            cfg.ortho_init,
-        )
-    } else if cfg.ortho_init {
-        StdBackend::new_orthogonal(&mut rng, venv.obs_dim(), venv.act_dim(), venv.act_bound())
-    } else {
-        StdBackend::new(&mut rng, venv.obs_dim(), venv.act_dim(), venv.act_bound())
-    };
+    let mut backend = StdBackend::new_with_arch(
+        &mut rng,
+        venv.obs_dim(),
+        venv.critic_obs_dim(),
+        venv.act_dim(),
+        venv.act_bound(),
+        &cfg.actor_hidden,
+        &cfg.critic_hidden,
+        cfg.activation,
+        cfg.ortho_init,
+    );
     run_vec_with_backend(cfg, venv, &mut backend, &mut rng)
 }
 

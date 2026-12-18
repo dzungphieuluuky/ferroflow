@@ -7,34 +7,169 @@
 //! auto-reset next episode.
 
 use crate::env::{Env, Rng};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
 pub type StepBatchEx = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<(usize, Vec<f32>)>);
 pub type StepBatchCritic = (StepBatchEx, Option<Vec<f32>>, Vec<(usize, Vec<f32>)>);
+type TruncList = Vec<(usize, Vec<f32>)>;
+type EnvChunks = Vec<Option<Vec<Box<dyn Env>>>>;
 
-enum WorkerCmd {
-    Reset { seed: u64 },
-    Step { actions: Vec<f32>, seed: u64 },
-    Shutdown,
+const CMD_RESET: u8 = 1;
+const CMD_STEP: u8 = 2;
+const CMD_SHUTDOWN: u8 = 3;
+
+/// Fixed-length buffer backed by `Vec<UnsafeCell<T>>` so disjoint worker slices
+/// can be mutably borrowed concurrently without creating aliasing `&mut Vec<T>`.
+struct SyncBuf<T>(Vec<UnsafeCell<T>>);
+
+impl<T: Copy> SyncBuf<T> {
+    fn new(val: T, len: usize) -> Self {
+        Self((0..len).map(|_| UnsafeCell::new(val)).collect())
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// SAFETY: caller must ensure no concurrent mutable access to `range`.
+    #[inline]
+    unsafe fn as_slice(&self) -> &[T] {
+        // `UnsafeCell<T>` is `#[repr(transparent)]` with identical layout to `T`.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr() as *const T, self.0.len()) }
+    }
+
+    /// SAFETY: caller must ensure exclusive access to `[start..end)`.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn range_mut(&self, start: usize, end: usize) -> &mut [T] {
+        debug_assert!(start <= end && end <= self.0.len());
+        unsafe {
+            std::slice::from_raw_parts_mut((self.0.as_ptr() as *mut T).add(start), end - start)
+        }
+    }
+
+    /// SAFETY: caller must ensure exclusive access to the whole buffer.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn all_mut(&self) -> &mut [T] {
+        unsafe { self.range_mut(0, self.0.len()) }
+    }
 }
 
-enum WorkerResp {
-    Reset(Vec<f32>, Option<Vec<f32>>),
-    Step(StepBatchCritic),
-    Envs(Vec<Box<dyn Env>>),
+/// Lock-free shared buffers for persistent worker threads.
+/// Disjoint per-worker index ranges guarantee zero data races without per-step allocations.
+struct SharedBuffers {
+    n_workers: usize,
+    od: usize,
+    cod: usize,
+    ad: usize,
+    actions: SyncBuf<f32>,
+    next_obs: SyncBuf<f32>,
+    rewards: SyncBuf<f32>,
+    dones: SyncBuf<f32>,
+    next_crit: SyncBuf<f32>,
+    seeds: SyncBuf<u64>,
+    trunc_obs: Vec<UnsafeCell<TruncList>>,
+    trunc_crit: Vec<UnsafeCell<TruncList>>,
+    has_crit: AtomicBool,
+    cmd: AtomicU8,
+    epoch: AtomicU64,
+    done_count: AtomicUsize,
+    returned_envs: Mutex<EnvChunks>,
 }
 
-struct WorkerHandle {
-    tx: Sender<WorkerCmd>,
-    rx: Receiver<WorkerResp>,
-    join: Option<JoinHandle<()>>,
-    chunk_len: usize,
-}
+// SAFETY: The coordinator and workers follow a strict epoch barrier protocol:
+// 1. Coordinator mutates `actions`, `seeds`, `cmd`, `done_count` only when all workers are quiescent.
+// 2. Coordinator publishes work via `epoch.store(next, Release)`.
+// 3. Each worker `w` waits for `epoch.load(Acquire) == next`, then writes ONLY to its disjoint
+//    `[start..end)` slice of `next_obs`, `rewards`, `dones`, `next_crit` and its private
+//    `trunc_obs[w]`/`trunc_crit[w]`, then signals completion with `done_count.fetch_add(1, Release)`.
+// 4. Coordinator waits for `done_count.load(Acquire) == n_workers` before reading any output.
+unsafe impl Sync for SharedBuffers {}
 
 struct VecEnvPool {
-    workers: Vec<WorkerHandle>,
+    shared: Arc<SharedBuffers>,
+    /// Chunk 0 runs inline on the coordinator thread so no thread is wasted spinning.
+    local_envs: Vec<Box<dyn Env>>,
+    joins: Vec<JoinHandle<()>>,
+    epoch: u64,
+}
+
+/// Execute `CMD_RESET` or `CMD_STEP` for worker `w`'s disjoint `[start_env..start_env + envs.len())` slice.
+///
+/// SAFETY: Caller must guarantee `epoch` Acquire (or coordinator quiescence) and exclusive access
+/// to `[start_env..start_env + envs.len())` and `trunc_obs[w]`/`trunc_crit[w]`.
+unsafe fn run_chunk(
+    sh: &SharedBuffers,
+    w: usize,
+    start_env: usize,
+    envs: &mut [Box<dyn Env>],
+    cmd: u8,
+) {
+    let end_env = start_env + envs.len();
+    unsafe {
+        let seed = sh.seeds.as_slice()[w];
+        let mut crng = Rng::new(seed);
+        let obs_chunk = sh.next_obs.range_mut(start_env * sh.od, end_env * sh.od);
+        let crit_chunk = if !sh.next_crit.is_empty() {
+            sh.next_crit.range_mut(start_env * sh.cod, end_env * sh.cod)
+        } else {
+            &mut []
+        };
+        let mut any_crit = false;
+        if cmd == CMD_RESET {
+            for (i, e) in envs.iter_mut().enumerate() {
+                e.reset_into(&mut crng, &mut obs_chunk[i * sh.od..(i + 1) * sh.od]);
+                if let Some(co) = e.critic_obs() {
+                    any_crit = true;
+                    if !crit_chunk.is_empty() {
+                        crit_chunk[i * sh.cod..(i + 1) * sh.cod].copy_from_slice(&co);
+                    }
+                }
+            }
+        } else if cmd == CMD_STEP {
+            let act_all = sh.actions.as_slice();
+            let rew_chunk = sh.rewards.range_mut(start_env, end_env);
+            let done_chunk = sh.dones.range_mut(start_env, end_env);
+            let t_obs = &mut *sh.trunc_obs[w].get();
+            let t_crit = &mut *sh.trunc_crit[w].get();
+            t_obs.clear();
+            t_crit.clear();
+            for (i, e) in envs.iter_mut().enumerate() {
+                let g = start_env + i;
+                let a = &act_all[g * sh.ad..(g + 1) * sh.ad];
+                let slot = &mut obs_chunk[i * sh.od..(i + 1) * sh.od];
+                let (rew, term, trunc) = e.step_ex_into(a, slot);
+                let done = term || trunc;
+                rew_chunk[i] = rew;
+                done_chunk[i] = if done { 1.0 } else { 0.0 };
+                if done {
+                    if trunc && !term {
+                        if let Some(co) = e.critic_obs() {
+                            any_crit = true;
+                            t_crit.push((g, co));
+                        }
+                        t_obs.push((g, slot.to_vec()));
+                    }
+                    e.reset_into(&mut crng, slot);
+                }
+                if let Some(co) = e.critic_obs() {
+                    any_crit = true;
+                    if !crit_chunk.is_empty() {
+                        crit_chunk[i * sh.cod..(i + 1) * sh.cod].copy_from_slice(&co);
+                    }
+                }
+            }
+        }
+        if any_crit {
+            sh.has_crit.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl VecEnvPool {
@@ -47,155 +182,183 @@ impl VecEnvPool {
     ) -> Self {
         let n = envs.len();
         let chunk = n.div_ceil(n_threads);
-        let mut workers = Vec::new();
+        let mut chunks: Vec<(usize, Vec<Box<dyn Env>>)> = Vec::new();
+        let mut base = 0usize;
         while !envs.is_empty() {
             let take = chunk.min(envs.len());
-            let mut my_envs: Vec<Box<dyn Env>> = envs.drain(..take).collect();
-            let chunk_len = my_envs.len();
-            let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
-            let (resp_tx, resp_rx) = mpsc::channel::<WorkerResp>();
+            let my_envs: Vec<Box<dyn Env>> = envs.drain(..take).collect();
+            let len = my_envs.len();
+            chunks.push((base, my_envs));
+            base += len;
+        }
+        let n_workers = chunks.len();
+        let n_bg = n_workers.saturating_sub(1);
+        let shared = Arc::new(SharedBuffers {
+            n_workers,
+            od,
+            cod,
+            ad,
+            actions: SyncBuf::new(0.0, n * ad),
+            next_obs: SyncBuf::new(0.0, n * od),
+            rewards: SyncBuf::new(0.0, n),
+            dones: SyncBuf::new(0.0, n),
+            next_crit: SyncBuf::new(0.0, if cod != od { n * cod } else { 0 }),
+            seeds: SyncBuf::new(0, n_workers),
+            trunc_obs: (0..n_workers)
+                .map(|_| UnsafeCell::new(Vec::new()))
+                .collect(),
+            trunc_crit: (0..n_workers)
+                .map(|_| UnsafeCell::new(Vec::new()))
+                .collect(),
+            has_crit: AtomicBool::new(false),
+            cmd: AtomicU8::new(0),
+            epoch: AtomicU64::new(0),
+            done_count: AtomicUsize::new(0),
+            returned_envs: Mutex::new((0..n_workers).map(|_| None).collect()),
+        });
+
+        let mut chunk_iter = chunks.into_iter().enumerate();
+        let (_, (_, local_envs)) = chunk_iter.next().expect("VecEnvPool requires >= 1 chunk");
+        let mut joins = Vec::with_capacity(n_bg);
+        for (w, (start_env, mut my_envs)) in chunk_iter {
+            let sh = Arc::clone(&shared);
             let join = std::thread::spawn(move || {
-                while let Ok(cmd) = cmd_rx.recv() {
-                    match cmd {
-                        WorkerCmd::Reset { seed } => {
-                            let mut crng = Rng::new(seed);
-                            let mut out = Vec::with_capacity(my_envs.len() * od);
-                            let mut crit: Option<Vec<f32>> = None;
-                            for e in my_envs.iter_mut() {
-                                out.extend_from_slice(&e.reset(&mut crng));
-                                if let Some(co) = e.critic_obs() {
-                                    crit.get_or_insert_with(|| Vec::with_capacity(chunk_len * cod))
-                                        .extend_from_slice(&co);
-                                }
-                            }
-                            if resp_tx.send(WorkerResp::Reset(out, crit)).is_err() {
-                                break;
-                            }
-                        }
-                        WorkerCmd::Step { actions, seed } => {
-                            let mut crng = Rng::new(seed);
-                            let res = step_envs_with_critic(
-                                &mut my_envs,
-                                &actions,
-                                &mut crng,
-                                od,
-                                cod,
-                                ad,
-                            );
-                            if resp_tx.send(WorkerResp::Step(res)).is_err() {
-                                break;
-                            }
-                        }
-                        WorkerCmd::Shutdown => {
-                            let _ = resp_tx.send(WorkerResp::Envs(my_envs));
-                            break;
+                let mut local_epoch = 0u64;
+                loop {
+                    let mut spins = 0u32;
+                    let target = local_epoch + 1;
+                    while sh.epoch.load(Ordering::Acquire) < target {
+                        if spins < 2000 {
+                            std::hint::spin_loop();
+                            spins += 1;
+                        } else {
+                            std::thread::yield_now();
                         }
                     }
+                    local_epoch = target;
+                    let cmd = sh.cmd.load(Ordering::Relaxed);
+                    if cmd == CMD_SHUTDOWN {
+                        sh.returned_envs.lock().unwrap()[w] = Some(my_envs);
+                        sh.done_count.fetch_add(1, Ordering::Release);
+                        break;
+                    }
+                    // SAFETY: epoch Acquire establishes happens-before from coordinator writes;
+                    // worker `w` accesses only its disjoint `[start_env..start_env+len)` slice.
+                    unsafe {
+                        run_chunk(&sh, w, start_env, &mut my_envs, cmd);
+                    }
+                    sh.done_count.fetch_add(1, Ordering::Release);
                 }
             });
-            workers.push(WorkerHandle {
-                tx: cmd_tx,
-                rx: resp_rx,
-                join: Some(join),
-                chunk_len,
-            });
+            joins.push(join);
         }
-        VecEnvPool { workers }
+        VecEnvPool {
+            shared,
+            local_envs,
+            joins,
+            epoch: 0,
+        }
     }
 
-    fn reset_all(
-        &mut self,
-        rng: &mut Rng,
-        n: usize,
-        od: usize,
-        cod: usize,
-    ) -> (Vec<f32>, Option<Vec<f32>>) {
-        for w in self.workers.iter() {
-            let seed = rng.next_u64();
-            w.tx.send(WorkerCmd::Reset { seed })
-                .expect("vec env worker dead");
-        }
-        let mut out = Vec::with_capacity(n * od);
-        let mut crit: Option<Vec<f32>> = None;
-        for w in self.workers.iter() {
-            match w.rx.recv().expect("vec env worker panicked") {
-                WorkerResp::Reset(obs, co) => {
-                    out.extend_from_slice(&obs);
-                    if let Some(c) = co {
-                        crit.get_or_insert_with(|| Vec::with_capacity(n * cod))
-                            .extend_from_slice(&c);
-                    }
+    #[inline]
+    fn dispatch(&mut self, cmd: u8, rng: Option<&mut Rng>) {
+        if let Some(r) = rng {
+            // SAFETY: all workers are quiescent before epoch increment.
+            unsafe {
+                for s in self.shared.seeds.all_mut() {
+                    *s = r.next_u64();
                 }
-                _ => panic!("unexpected worker response to Reset"),
             }
         }
-        (out, crit)
+        let n_bg = self.joins.len();
+        self.shared.has_crit.store(false, Ordering::Relaxed);
+        self.shared.cmd.store(cmd, Ordering::Relaxed);
+        self.shared.done_count.store(0, Ordering::Relaxed);
+        if n_bg > 0 {
+            self.epoch += 1;
+            self.shared.epoch.store(self.epoch, Ordering::Release);
+        }
+        if cmd != CMD_SHUTDOWN {
+            // Run chunk 0 inline on the coordinator thread while background workers run chunks 1..
+            // SAFETY: chunk 0 is disjoint from chunks 1.. and seeds/actions were written above.
+            unsafe {
+                run_chunk(&self.shared, 0, 0, &mut self.local_envs, cmd);
+            }
+        }
+        while self.shared.done_count.load(Ordering::Acquire) < n_bg {
+            std::hint::spin_loop();
+        }
     }
 
-    fn step_batch(
+    fn reset_all(&mut self, rng: &mut Rng) -> (Vec<f32>, Option<Vec<f32>>) {
+        self.dispatch(CMD_RESET, Some(rng));
+        // SAFETY: all workers completed and released their writes.
+        unsafe {
+            let obs = self.shared.next_obs.as_slice().to_vec();
+            let crit = if self.shared.has_crit.load(Ordering::Relaxed) {
+                Some(self.shared.next_crit.as_slice().to_vec())
+            } else {
+                None
+            };
+            (obs, crit)
+        }
+    }
+
+    fn step_batch_into(
         &mut self,
         actions: &[f32],
         rng: &mut Rng,
-        n: usize,
-        od: usize,
-        cod: usize,
-        ad: usize,
-    ) -> StepBatchCritic {
-        let mut offset = 0usize;
-        for w in self.workers.iter() {
-            let seed = rng.next_u64();
-            let end = offset + w.chunk_len * ad;
-            let chunk_act = actions[offset..end].to_vec();
-            offset = end;
-            w.tx.send(WorkerCmd::Step {
-                actions: chunk_act,
-                seed,
-            })
-            .expect("vec env worker dead");
+        out_obs: &mut [f32],
+        out_rew: &mut [f32],
+        out_done: &mut [f32],
+    ) {
+        // SAFETY: all workers are quiescent before dispatch and after dispatch returns.
+        unsafe {
+            self.shared.actions.all_mut().copy_from_slice(actions);
         }
-        let mut next_obs = Vec::with_capacity(n * od);
-        let mut rewards = Vec::with_capacity(n);
-        let mut dones = Vec::with_capacity(n);
-        let mut trunc_obs: Vec<(usize, Vec<f32>)> = Vec::new();
-        let mut next_crit: Option<Vec<f32>> = None;
-        let mut trunc_crit: Vec<(usize, Vec<f32>)> = Vec::new();
-        let mut base_env = 0usize;
-        for w in self.workers.iter() {
-            match w.rx.recv().expect("vec env worker panicked") {
-                WorkerResp::Step(((o, r, d, t), co, ct)) => {
-                    next_obs.extend_from_slice(&o);
-                    rewards.extend_from_slice(&r);
-                    dones.extend_from_slice(&d);
-                    for (local_i, fobs) in t {
-                        trunc_obs.push((base_env + local_i, fobs));
-                    }
-                    if let Some(c) = co {
-                        next_crit
-                            .get_or_insert_with(|| Vec::with_capacity(n * cod))
-                            .extend_from_slice(&c);
-                    }
-                    for (local_i, fc) in ct {
-                        trunc_crit.push((base_env + local_i, fc));
-                    }
-                    base_env += w.chunk_len;
-                }
-                _ => panic!("unexpected worker response to Step"),
+        self.dispatch(CMD_STEP, Some(rng));
+        unsafe {
+            out_obs.copy_from_slice(self.shared.next_obs.as_slice());
+            out_rew.copy_from_slice(self.shared.rewards.as_slice());
+            out_done.copy_from_slice(self.shared.dones.as_slice());
+        }
+    }
+
+    fn step_batch(&mut self, actions: &[f32], rng: &mut Rng) -> StepBatchCritic {
+        // SAFETY: all workers are quiescent before dispatch and after dispatch returns.
+        unsafe {
+            self.shared.actions.all_mut().copy_from_slice(actions);
+        }
+        self.dispatch(CMD_STEP, Some(rng));
+        unsafe {
+            let next_obs = self.shared.next_obs.as_slice().to_vec();
+            let rewards = self.shared.rewards.as_slice().to_vec();
+            let dones = self.shared.dones.as_slice().to_vec();
+            let mut trunc_obs = Vec::new();
+            let mut trunc_crit = Vec::new();
+            for w in 0..self.shared.n_workers {
+                trunc_obs.extend_from_slice(&*self.shared.trunc_obs[w].get());
+                trunc_crit.extend_from_slice(&*self.shared.trunc_crit[w].get());
             }
+            let next_crit = if self.shared.has_crit.load(Ordering::Relaxed) {
+                Some(self.shared.next_crit.as_slice().to_vec())
+            } else {
+                None
+            };
+            ((next_obs, rewards, dones, trunc_obs), next_crit, trunc_crit)
         }
-        ((next_obs, rewards, dones, trunc_obs), next_crit, trunc_crit)
     }
 
     fn into_envs(mut self) -> Vec<Box<dyn Env>> {
-        for w in self.workers.iter() {
-            let _ = w.tx.send(WorkerCmd::Shutdown);
+        self.dispatch(CMD_SHUTDOWN, None);
+        for j in self.joins.drain(..) {
+            let _ = j.join();
         }
-        let mut envs = Vec::new();
-        for w in self.workers.iter_mut() {
-            if let Ok(WorkerResp::Envs(mut chunk)) = w.rx.recv() {
+        let mut envs = std::mem::take(&mut self.local_envs);
+        let mut guard = self.shared.returned_envs.lock().unwrap();
+        for slot in guard.iter_mut() {
+            if let Some(mut chunk) = slot.take() {
                 envs.append(&mut chunk);
-            }
-            if let Some(j) = w.join.take() {
-                let _ = j.join();
             }
         }
         envs
@@ -204,11 +367,9 @@ impl VecEnvPool {
 
 impl Drop for VecEnvPool {
     fn drop(&mut self) {
-        for w in self.workers.iter() {
-            let _ = w.tx.send(WorkerCmd::Shutdown);
-        }
-        for w in self.workers.iter_mut() {
-            if let Some(j) = w.join.take() {
+        if !self.joins.is_empty() {
+            self.dispatch(CMD_SHUTDOWN, None);
+            for j in self.joins.drain(..) {
                 let _ = j.join();
             }
         }
@@ -284,9 +445,18 @@ impl VecEnv {
 
     fn ensure_pooled(&mut self) {
         if matches!(self.storage, EnvStorage::Inline(_)) {
-            let threads = std::thread::available_parallelism()
-                .map(|v| v.get())
-                .unwrap_or(1)
+            let threads = std::env::var("FERROFLOW_SIM_THREADS")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or_else(|| {
+                    // Default to physical-core count (~half of SMT threads) to avoid spin-barrier
+                    // oversubscription and FP/cache contention during parallel MuJoCo stepping.
+                    let logical = std::thread::available_parallelism()
+                        .map(|v| v.get())
+                        .unwrap_or(1);
+                    (logical / 2).max(1)
+                })
                 .min(self.n_envs);
             if threads > 1 {
                 let old = std::mem::replace(&mut self.storage, EnvStorage::Inline(Vec::new()));
@@ -311,10 +481,10 @@ impl VecEnv {
     pub fn reset_all_with_critic(&mut self, rng: &mut Rng) -> (Vec<f32>, Option<Vec<f32>>) {
         match &mut self.storage {
             EnvStorage::Inline(envs) => {
-                let mut out = Vec::with_capacity(self.n_envs * self.obs_dim);
+                let mut out = vec![0.0f32; self.n_envs * self.obs_dim];
                 let mut crit: Option<Vec<f32>> = None;
-                for e in envs.iter_mut() {
-                    out.extend_from_slice(&e.reset(rng));
+                for (i, e) in envs.iter_mut().enumerate() {
+                    e.reset_into(rng, &mut out[i * self.obs_dim..(i + 1) * self.obs_dim]);
                     if let Some(co) = e.critic_obs() {
                         crit.get_or_insert_with(|| {
                             Vec::with_capacity(self.n_envs * self.critic_obs_dim)
@@ -324,9 +494,7 @@ impl VecEnv {
                 }
                 (out, crit)
             }
-            EnvStorage::Pooled(pool) => {
-                pool.reset_all(rng, self.n_envs, self.obs_dim, self.critic_obs_dim)
-            }
+            EnvStorage::Pooled(pool) => pool.reset_all(rng),
         }
     }
 
@@ -373,10 +541,48 @@ impl VecEnv {
         if parallel {
             self.ensure_pooled();
             if let EnvStorage::Pooled(pool) = &mut self.storage {
-                return pool.step_batch(actions, rng, n, od, cod, ad);
+                return pool.step_batch(actions, rng);
             }
         }
         step_envs_with_critic(self.ensure_inline(), actions, rng, od, cod, ad)
+    }
+
+    /// Zero-allocation batched step writing directly into caller-owned buffers.
+    pub fn step_batch_into(
+        &mut self,
+        actions: &[f32],
+        rng: &mut Rng,
+        parallel: bool,
+        out_obs: &mut [f32],
+        out_rew: &mut [f32],
+        out_done: &mut [f32],
+    ) {
+        let n = self.n_envs;
+        let od = self.obs_dim;
+        let ad = self.act_dim;
+        assert_eq!(actions.len(), n * ad, "VecEnv action batch size mismatch");
+        assert_eq!(out_obs.len(), n * od);
+        assert_eq!(out_rew.len(), n);
+        assert_eq!(out_done.len(), n);
+        if parallel {
+            self.ensure_pooled();
+            if let EnvStorage::Pooled(pool) = &mut self.storage {
+                pool.step_batch_into(actions, rng, out_obs, out_rew, out_done);
+                return;
+            }
+        }
+        let envs = self.ensure_inline();
+        for (i, e) in envs.iter_mut().enumerate() {
+            let a = &actions[i * ad..(i + 1) * ad];
+            let slot = &mut out_obs[i * od..(i + 1) * od];
+            let (rew, term, trunc) = e.step_ex_into(a, slot);
+            let done = term || trunc;
+            out_rew[i] = rew;
+            out_done[i] = if done { 1.0 } else { 0.0 };
+            if done {
+                e.reset_into(rng, slot);
+            }
+        }
     }
 }
 
@@ -405,7 +611,8 @@ fn step_envs_with_critic(
     let mut trunc_crit: Vec<(usize, Vec<f32>)> = Vec::new();
     for i in 0..n {
         let a = &actions[i * ad..(i + 1) * ad];
-        let (mut obs, rew, term, trunc) = envs[i].step_ex(a);
+        let slot = &mut next_obs[i * od..(i + 1) * od];
+        let (rew, term, trunc) = envs[i].step_ex_into(a, slot);
         let done = term || trunc;
         rewards[i] = rew;
         dones[i] = if done { 1.0 } else { 0.0 };
@@ -414,11 +621,10 @@ fn step_envs_with_critic(
                 if let Some(co) = envs[i].critic_obs() {
                     trunc_crit.push((i, co));
                 }
-                trunc_obs.push((i, obs));
+                trunc_obs.push((i, slot.to_vec()));
             }
-            obs = envs[i].reset(rng);
+            envs[i].reset_into(rng, slot);
         }
-        next_obs[i * od..(i + 1) * od].copy_from_slice(&obs);
         if let Some(co) = envs[i].critic_obs() {
             let buf = next_crit.get_or_insert_with(|| vec![0.0f32; n * cod]);
             buf[i * cod..(i + 1) * cod].copy_from_slice(&co);
@@ -430,25 +636,24 @@ fn step_envs_with_critic(
 fn bench(envs: Vec<Box<dyn Env>>, batch_steps: usize, seed: u64, parallel: bool) -> (f64, f64) {
     let mut ve = VecEnv::new(envs);
     let mut rng = Rng::new(seed);
-    let mut _obs = ve.reset_all(&mut rng);
-    let zero = vec![0.0f32; ve.num_envs() * ve.act_dim()];
+    let mut obs = ve.reset_all(&mut rng);
+    let n = ve.num_envs();
+    let zero = vec![0.0f32; n * ve.act_dim()];
+    let mut rew = vec![0.0f32; n];
+    let mut done = vec![0.0f32; n];
     // Warm up the persistent pool before timing.
-    let step = if parallel {
-        let _ = ve.step_batch_par(&zero, &mut rng);
-        VecEnv::step_batch_par
-    } else {
-        VecEnv::step_batch
-    };
+    if parallel {
+        ve.step_batch_into(&zero, &mut rng, true, &mut obs, &mut rew, &mut done);
+    }
     let t0 = Instant::now();
     let mut sink = 0.0f32;
     for _ in 0..batch_steps {
-        let (next, _, _) = step(&mut ve, &zero, &mut rng);
-        _obs = next;
-        sink += _obs[0];
+        ve.step_batch_into(&zero, &mut rng, parallel, &mut obs, &mut rew, &mut done);
+        sink += obs[0];
     }
     let _ = std::hint::black_box(sink);
     let elapsed = t0.elapsed().as_secs_f64();
-    let env_steps = (batch_steps * ve.num_envs()) as f64;
+    let env_steps = (batch_steps * n) as f64;
     (env_steps / elapsed, elapsed / batch_steps as f64 * 1000.0)
 }
 

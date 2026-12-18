@@ -187,6 +187,31 @@ impl StdBackend {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_arch(
+        rng: &mut Rng,
+        obs_dim: usize,
+        critic_obs_dim: usize,
+        act_dim: usize,
+        act_bound: Vec<f32>,
+        actor_hidden: &[usize],
+        critic_hidden: &[usize],
+        act: crate::mlp::Activation,
+        ortho_init: bool,
+    ) -> Self {
+        Self::from_net(ActorCritic::new_with_arch(
+            rng,
+            obs_dim,
+            critic_obs_dim,
+            act_dim,
+            act_bound,
+            actor_hidden,
+            critic_hidden,
+            act,
+            ortho_init,
+        ))
+    }
+
     fn from_net(net: ActorCritic) -> Self {
         StdBackend {
             net,

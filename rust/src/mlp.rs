@@ -8,6 +8,7 @@ pub enum Activation {
     Tanh,
     ReLU,
     SiLU,
+    ELU,
 }
 
 #[derive(Clone)]
@@ -433,6 +434,11 @@ fn apply_act(act: Activation, pre: &[f32], post: &mut [f32]) {
                 *p = z * sig;
             }
         }
+        Activation::ELU => {
+            for (p, &z) in post.iter_mut().zip(pre.iter()) {
+                *p = if z > 0.0 { z } else { z.exp() - 1.0 };
+            }
+        }
     }
 }
 
@@ -453,6 +459,13 @@ fn apply_act_inplace(act: Activation, buf: &mut [f32]) {
             for z in buf.iter_mut() {
                 let sig = 1.0 / (1.0 + (-*z).exp());
                 *z *= sig;
+            }
+        }
+        Activation::ELU => {
+            for z in buf.iter_mut() {
+                if *z <= 0.0 {
+                    *z = z.exp() - 1.0;
+                }
             }
         }
     }
@@ -719,6 +732,13 @@ impl Activation {
                 for (gi, &z) in grad_in.iter_mut().zip(pre.iter()) {
                     let sig = 1.0 / (1.0 + (-z).exp());
                     *gi *= sig * (1.0 + z * (1.0 - sig));
+                }
+            }
+            Activation::ELU => {
+                for ((gi, &z), &o) in grad_in.iter_mut().zip(pre.iter()).zip(post.iter()) {
+                    if z <= 0.0 {
+                        *gi *= o + 1.0;
+                    }
                 }
             }
         }
@@ -1026,28 +1046,49 @@ impl ActorCritic {
         act_bound: Vec<f32>,
         ortho_init: bool,
     ) -> Self {
+        Self::new_with_arch(
+            rng,
+            obs_dim,
+            critic_obs_dim,
+            act_dim,
+            act_bound,
+            &[64, 64],
+            &[64, 64],
+            Activation::Tanh,
+            ortho_init,
+        )
+    }
+    /// Configurable actor-critic architecture (supports RSL-RL `[512, 256, 128]` ELU and asymmetric critics).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_arch(
+        rng: &mut Rng,
+        obs_dim: usize,
+        critic_obs_dim: usize,
+        act_dim: usize,
+        act_bound: Vec<f32>,
+        actor_hidden: &[usize],
+        critic_hidden: &[usize],
+        act: Activation,
+        ortho_init: bool,
+    ) -> Self {
+        let mut a_dims = Vec::with_capacity(actor_hidden.len() + 2);
+        a_dims.push(obs_dim);
+        a_dims.extend_from_slice(actor_hidden);
+        a_dims.push(act_dim);
+        let mut c_dims = Vec::with_capacity(critic_hidden.len() + 2);
+        c_dims.push(critic_obs_dim);
+        c_dims.extend_from_slice(critic_hidden);
+        c_dims.push(1);
         let (actor, critic) = if ortho_init {
             let hidden_gain = 2.0f32.sqrt();
             (
-                Net::new_orthogonal(
-                    rng,
-                    &[obs_dim, 64, 64, act_dim],
-                    Activation::Tanh,
-                    hidden_gain,
-                    0.01,
-                ),
-                Net::new_orthogonal(
-                    rng,
-                    &[critic_obs_dim, 64, 64, 1],
-                    Activation::Tanh,
-                    hidden_gain,
-                    1.0,
-                ),
+                Net::new_orthogonal(rng, &a_dims, act, hidden_gain, 0.01),
+                Net::new_orthogonal(rng, &c_dims, act, hidden_gain, 1.0),
             )
         } else {
             (
-                Net::new_with_last_scale(rng, &[obs_dim, 64, 64, act_dim], 0.01),
-                Net::new(rng, &[critic_obs_dim, 64, 64, 1]),
+                Net::new_with_act_and_last_scale(rng, &a_dims, act, 0.01),
+                Net::new_with_act(rng, &c_dims, act),
             )
         };
         ActorCritic {
@@ -1284,7 +1325,12 @@ mod grad_tests {
 
     #[test]
     fn backward_matches_finite_differences() {
-        for act in [Activation::Tanh, Activation::ReLU, Activation::SiLU] {
+        for act in [
+            Activation::Tanh,
+            Activation::ReLU,
+            Activation::SiLU,
+            Activation::ELU,
+        ] {
             let mut rng = Rng::new(3);
             let mut net = Net::new_with_act(&mut rng, &[2, 8, 8, 1], act);
             let x = vec![0.3, -0.7, 1.2, 0.1, -0.4, 0.9];
@@ -1563,7 +1609,12 @@ mod ppo_scratch_parity_tests {
 
     #[test]
     fn reused_scratch_matches_allocating_forward_backward_and_adam_bits() {
-        for act in [Activation::Tanh, Activation::ReLU, Activation::SiLU] {
+        for act in [
+            Activation::Tanh,
+            Activation::ReLU,
+            Activation::SiLU,
+            Activation::ELU,
+        ] {
             for dims in [[17, 64, 64, 6], [17, 64, 64, 1], [9, 33, 17, 5]] {
                 let mut rng = Rng::new(71);
                 let mut reference = Net::new_with_act(&mut rng, &dims, act);

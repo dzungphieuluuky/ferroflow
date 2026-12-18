@@ -270,3 +270,18 @@ ACCEPT for correctness and local learning verification (EXP-057). Bprev `44ffe2e
 - **KL-adaptive LR (`desired_kl: Option<f32>`, CLI `--desired-kl`)**: per-minibatch adaptive LR (`kl > 2 * desired_kl => lr /= 1.5` clamped `>= 1e-5`, `0 < kl < 0.5 * desired_kl => lr *= 1.5` clamped `<= 1e-2`), overriding linear LR decay when enabled.
 - **Asymmetric privileged critic observations**: added `Env::critic_obs_dim` / `Env::critic_obs`, `PrivilegedPendulum` (2D actor obs, 3D privileged critic obs, CLI `--env privileged_pendulum`), `ActorCritic::new_asymmetric`, `StdBackend` + `BurnPpoBackend` + `VecEnv` + `Collector` asymmetric paths, separate `critic_obs_norm`, and asymmetric checkpoint roundtrip.
 - **Local verification** (AMD Ryzen 7 PRO 7840U, ~60% CPU cap): HalfCheetah-v4 with `--desired-kl 0.01` at 500k steps reached `1609.2` / `2877.8` / `756.0` (17s/seed); `privileged_pendulum` ran cleanly with `v_mse 0.0`. `cargo fmt --check`, strict `clippy`, `--workspace`, `gen-burn --features cpu,rl`, and `ferroflow --features mujoco` (73/73) all passed. Roll back with `git revert <PE-61-commit>`.
+
+### PE-62 RSL-RL architecture & fast rollout simulation engine (perf/PE-62-rslrl-fast-sim)
+
+ACCEPT for W1 simulation throughput and RSL-RL architecture correctness (EXP-058). Bprev `3cc9138faa866155fa9e061e796f0c4a84af8fec`.
+- **Fast simulation engine**:
+  - Added zero-alloc `Env::reset_into` / `Env::step_ex_into` (implemented on `Pendulum`, `PrivilegedPendulum`, and all 4 MuJoCo locomotion envs).
+  - Shared one read-only `Arc<MjModel>` (`MjData<Arc<MjModel>>`, `load_shared_model` / `from_shared`) across all `N` vectorized MuJoCo envs in `hopper.rs` and `main.rs` (1× XML parse instead of `N`×, improved L2/L3 cache locality).
+  - Replaced `mpsc`-channel `VecEnvPool` in `vec_env.rs` with a lock-free atomic-epoch spin-barrier `SharedBuffers` (`SyncBuf<T>` over `Vec<UnsafeCell<T>>`), zero per-step worker allocations, coordinator stepping chunk 0 inline (no idle spinning thread), and default physical-core thread count (`available_parallelism / 2`, overridable via `FERROFLOW_SIM_THREADS`).
+- **RSL-RL architecture**:
+  - Added `Activation::ELU` (forward/backward + finite-difference gradient test), configurable multi-layer `ActorCritic::new_with_arch` & `StdBackend::new_with_arch`, checkpoint `VERSION = 3` (persisting per-net `Activation` with v1/v2 read compatibility + roundtrip test), `ppo::Config` (`actor_hidden`, `critic_hidden`, `activation`), and CLI flags `--rslrl` (`[512, 256, 128]`, `ELU`, `desired_kl=0.01`, `norm_obs=true`, `ortho_init=true`, `clip_vloss=true`), `--hidden-dims`, and `--activation`.
+- **W1 simulation throughput** (AMD Ryzen 7 PRO 7840U 8C/16T, Linux x86_64, release `--features mujoco,gemm`, `--vec-bench-par 2000 --seed 42`, default 8 threads vs Bprev):
+  - `pendulum`: `N=16` `610k → 18.96M` env-steps/s (**31.1×**), `N=64` `2.37M → 61.60M` (**25.9×**), `N=256` `10.33M → 124.15M` (**12.0×**).
+  - `hopper`: `N=16` `76.4k → 100.0k` (**+31.0%**), `N=64` `85.1k → 102.1k` (**+19.9%**), `N=256` `86.7k → 89.8k` (**+3.5%**).
+  - `halfcheetah`: `N=16` `125.1k → 223.7k` (**+78.8%**), `N=64` `230.1k` (>1.15M MuJoCo substeps/s), `N=256` `161.3k → 207.9k` (**+28.9%**).
+- **RSL-RL end-to-end learning verification** (HalfCheetah-v4, `--envs 16 --par --rslrl --rollout 128 --minibatch 256 --epochs 5 --seed 1`): `[256, 128, 64]` ELU reached `2,220.0` in 500k steps (48.7s, ~10.3k env-steps/s); `[512, 256, 128]` ELU reached `660.2` in 200k steps (54.1s). Roll back with `git revert <PE-62-commit>`.

@@ -32,6 +32,28 @@ fn option<T: std::str::FromStr>(name: &str, default: T) -> T {
 }
 
 fn environments(name: &str, count: usize) -> Vec<Box<dyn Env>> {
+    #[cfg(feature = "mujoco")]
+    if matches!(name, "hopper" | "halfcheetah" | "walker2d" | "ant") {
+        use ferroflow::hopper::{load_shared_model, Ant, HalfCheetah, Hopper, Walker2d};
+        let xml = arg_value("--xml").unwrap_or_else(|| {
+            let asset = if name == "halfcheetah" {
+                "half_cheetah"
+            } else {
+                name
+            };
+            format!("{}/assets/{asset}.xml", env!("CARGO_MANIFEST_DIR"))
+        });
+        let model = load_shared_model(&xml).expect("load shared mujoco xml");
+        return (0..count)
+            .map(|_| match name {
+                "hopper" => Box::new(Hopper::from_shared(model.clone())) as Box<dyn Env>,
+                "halfcheetah" => Box::new(HalfCheetah::from_shared(model.clone())) as Box<dyn Env>,
+                "walker2d" => Box::new(Walker2d::from_shared(model.clone())) as Box<dyn Env>,
+                "ant" => Box::new(Ant::from_shared(model.clone())) as Box<dyn Env>,
+                _ => unreachable!(),
+            })
+            .collect();
+    }
     (0..count).map(|_| boxed_env(name)).collect()
 }
 
@@ -88,10 +110,12 @@ const BOOL_FLAGS: &[&str] = &[
     "--ortho-init",
     "--par",
     "--probe",
+    "--rslrl",
     "--vec-train",
 ];
 
 const VALUE_FLAGS: &[&str] = &[
+    "--activation",
     "--algo",
     "--bench",
     "--cfm-weight",
@@ -102,6 +126,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--epochs",
     "--gamma",
     "--hidden",
+    "--hidden-dims",
     "--integration-steps",
     "--load",
     "--lr",
@@ -158,6 +183,35 @@ fn main() {
     cfg.epochs = option("--epochs", cfg.epochs);
     cfg.minibatch = option("--minibatch", cfg.minibatch);
     cfg.ent_coef = option("--ent-coef", cfg.ent_coef);
+    if has_flag("--rslrl") {
+        cfg.actor_hidden = vec![512, 256, 128];
+        cfg.critic_hidden = vec![512, 256, 128];
+        cfg.activation = ferroflow::mlp::Activation::ELU;
+        cfg.desired_kl = Some(0.01);
+        cfg.target_kl = None;
+        cfg.norm_obs = true;
+        cfg.norm_reward = false;
+        cfg.ortho_init = true;
+        cfg.clip_vloss = true;
+    }
+    if let Some(s) = arg_value("--hidden-dims") {
+        let dims: Vec<usize> = s
+            .split(',')
+            .map(|p| p.trim().parse::<usize>().expect("invalid --hidden-dims"))
+            .collect();
+        assert!(!dims.is_empty() && dims.iter().all(|&d| d > 0));
+        cfg.actor_hidden = dims.clone();
+        cfg.critic_hidden = dims;
+    }
+    if let Some(s) = arg_value("--activation") {
+        cfg.activation = match s.as_str() {
+            "tanh" => ferroflow::mlp::Activation::Tanh,
+            "relu" => ferroflow::mlp::Activation::ReLU,
+            "silu" => ferroflow::mlp::Activation::SiLU,
+            "elu" => ferroflow::mlp::Activation::ELU,
+            _ => panic!("unknown --activation {s}"),
+        };
+    }
     if has_flag("--clip-vloss") {
         cfg.clip_vloss = true;
     }
