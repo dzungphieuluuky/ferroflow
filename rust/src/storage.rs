@@ -62,18 +62,6 @@ impl TrajectoryStorage {
         }
     }
 
-    pub fn bytes_allocated(&self) -> usize {
-        (self.obs.len()
-            + self.act.len()
-            + self.logp.len()
-            + self.rew.len()
-            + self.done.len()
-            + self.val.len()
-            + self.adv.len()
-            + self.ret.len())
-            * std::mem::size_of::<f32>()
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn write_step(
         &mut self,

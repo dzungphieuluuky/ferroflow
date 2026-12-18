@@ -614,7 +614,27 @@ fn train_backend<B: FpoBackend>(
     let mut backend = create(vel, critic);
 
     let m = cfg.num_mc;
-    assert!(m > 0 && cfg.integration_steps > 0);
+    assert!(
+        m > 0
+            && cfg.integration_steps > 0
+            && cfg.epochs > 0
+            && cfg.minibatch > 0
+            && cfg.hidden_dim > 0
+            && cfg.group_size > 0
+            && (!cfg.fpo_pp || m.is_multiple_of(cfg.group_size))
+            && cfg.lr.is_finite()
+            && cfg.lr > 0.0
+            && cfg.clip.is_finite()
+            && cfg.clip > 0.0
+            && cfg.t_beta.is_finite()
+            && cfg.t_beta > 0.0
+            && cfg.min_t.is_finite()
+            && cfg.max_t.is_finite()
+            && cfg.min_t >= 0.0
+            && cfg.max_t <= 1.0
+            && cfg.min_t < cfg.max_t,
+        "invalid FPO configuration"
+    );
 
     let (mut rollout, mut obs) = Collector::start(envs, &mut rng);
     let mut storage =

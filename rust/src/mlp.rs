@@ -866,14 +866,8 @@ impl Net {
         (cache.last().unwrap().clone(), cache)
     }
     // grad_out is d loss / d final pre-activation. Returns d loss / d input.
-    pub fn backward(
-        &mut self,
-        cache: &[Vec<f32>],
-        batch: usize,
-        grad_out: &[f32],
-        last_tanh: bool,
-    ) -> Vec<f32> {
-        self.backprop::<true, true>(cache, batch, grad_out, last_tanh)
+    pub fn backward(&mut self, cache: &[Vec<f32>], batch: usize, grad_out: &[f32]) -> Vec<f32> {
+        self.backprop::<true, true>(cache, batch, grad_out)
     }
 
     pub(crate) fn backward_parameters(
@@ -882,7 +876,7 @@ impl Net {
         batch: usize,
         grad_out: &[f32],
     ) {
-        self.backprop::<true, false>(cache, batch, grad_out, false);
+        self.backprop::<true, false>(cache, batch, grad_out);
     }
 
     /// Differentiate through a frozen critic without changing its gradients.
@@ -892,7 +886,7 @@ impl Net {
         batch: usize,
         grad_out: &[f32],
     ) -> Vec<f32> {
-        self.backprop::<false, true>(cache, batch, grad_out, false)
+        self.backprop::<false, true>(cache, batch, grad_out)
     }
 
     fn backprop<const PARAMETERS: bool, const INPUT: bool>(
@@ -900,17 +894,9 @@ impl Net {
         cache: &[Vec<f32>],
         batch: usize,
         grad_out: &[f32],
-        last_tanh: bool,
     ) -> Vec<f32> {
         let n_layers = self.layers.len();
         let mut delta: Vec<f32> = grad_out.to_vec();
-        if last_tanh {
-            let out = cache.last().unwrap();
-            for i in 0..delta.len() {
-                let o = out[i];
-                delta[i] *= 1.0 - o * o;
-            }
-        }
         for li in (0..n_layers).rev() {
             let layer = &mut self.layers[li];
             let inp = &cache[2 * li];
@@ -1146,7 +1132,7 @@ mod grad_tests {
             let (out, cache) = net.forward(&x, 3);
             let grad_out: Vec<f32> = out.iter().map(|o| 2.0 * o / 3.0).collect();
             let mut params = net.clone();
-            let dx = net.backward(&cache, 3, &grad_out, false);
+            let dx = net.backward(&cache, 3, &grad_out);
             params.backward_parameters(&cache, 3, &grad_out);
             assert_eq!(params.backward_input(&cache, 3, &grad_out), dx);
             for (a, b) in params.layers.iter().zip(&net.layers) {
@@ -1395,7 +1381,7 @@ mod ppo_scratch_parity_tests {
                     let (out, cache) = reference.forward(&x, batch);
                     same(&out, candidate.forward_with_scratch(&x, batch, &mut sc));
                     for _ in 0..2 {
-                        reference.backward(&cache, batch, &g, false);
+                        reference.backward(&cache, batch, &g);
                         candidate.backward_with_scratch(&x, batch, &g, &mut sc);
                     }
                     for (a, b) in reference.layers.iter().zip(&candidate.layers) {

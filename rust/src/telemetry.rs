@@ -27,50 +27,15 @@ fn parse_kb(s: &str) -> u64 {
         .unwrap_or(0)
 }
 
-#[derive(Default)]
-pub struct PhaseRecorder {
-    pub enabled: bool,
-    pub spans: Vec<(&'static str, f64)>,
-}
-
-impl PhaseRecorder {
-    pub fn new(enabled: bool) -> Self {
-        Self {
-            enabled,
-            spans: Vec::new(),
-        }
-    }
-
-    #[inline]
-    pub fn record<R>(&mut self, name: &'static str, f: impl FnOnce() -> R) -> R {
-        if !self.enabled {
-            return f();
-        }
-        let t0 = Instant::now();
-        let out = f();
-        self.spans.push((name, t0.elapsed().as_secs_f64() * 1000.0));
-        out
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn rss_and_phase_recorder_work() {
+    fn rss_works() {
         let (rss, hwm) = proc_rss_kb();
         #[cfg(target_os = "linux")]
         assert!(rss > 0 && hwm >= rss);
-
-        let mut off = PhaseRecorder::new(false);
-        assert_eq!(off.record("noop", || 42), 42);
-        assert!(off.spans.is_empty());
-
-        let mut on = PhaseRecorder::new(true);
-        assert_eq!(on.record("work", || 7), 7);
-        assert_eq!(on.spans.len(), 1);
-        assert_eq!(on.spans[0].0, "work");
     }
 }
 

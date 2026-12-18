@@ -204,6 +204,7 @@ impl BurnRecurrentPpo {
         for p in &mut probs {
             *p /= z;
         }
+        let log_z = z.ln();
         let mut draw = rng.next_f32();
         let mut chosen = self.actions - 1;
         for (a, &p) in probs.iter().enumerate() {
@@ -213,7 +214,7 @@ impl BurnRecurrentPpo {
                 break;
             }
         }
-        (chosen, probs[chosen].ln(), value, h)
+        (chosen, logits[chosen] - m - log_z, value, h)
     }
     fn step_valid(
         &self,
@@ -315,7 +316,8 @@ pub fn run_burn_recurrent_ppo_cartpole_observed(
     let mut hidden = learner.zero_hidden();
     let mut reset = true;
     let mut episode_return = 0.;
-    let mut completed = Vec::new();
+    let mut completed_sum = 0.0_f64;
+    let mut completed_count = 0usize;
     let mut global = 0usize;
     while global < cfg.total_steps {
         let steps = cfg.rollout_steps.min(cfg.total_steps - global);
@@ -351,7 +353,8 @@ pub fn run_burn_recurrent_ppo_cartpole_observed(
             episode_return += reward;
             reset = terminated || truncated;
             if reset {
-                completed.push(episode_return);
+                completed_sum += f64::from(episode_return);
+                completed_count += 1;
                 episode_return = 0.;
                 obs = env.reset(&mut rng);
             } else {
@@ -384,15 +387,18 @@ pub fn run_burn_recurrent_ppo_cartpole_observed(
             last_loss = health.policy_loss + health.value_loss;
             update_count += 1;
         }
+        let prev_global = global;
         global += steps;
-        if global == cfg.total_steps || (eval_every > 0 && global.is_multiple_of(eval_every)) {
+        if global == cfg.total_steps
+            || (eval_every > 0 && prev_global / eval_every < global / eval_every)
+        {
             observe(&learner, global, update_count, last_loss);
         }
     }
-    if completed.is_empty() {
+    if completed_count == 0 {
         0.
     } else {
-        completed.iter().sum::<f32>() / completed.len() as f32
+        (completed_sum / completed_count as f64) as f32
     }
 }
 
@@ -460,5 +466,22 @@ mod tests {
             .any(|(a, b)| (a - b).abs() > 1e-8));
         batch.old_logp[1] -= 100.;
         assert!(model.update(&batch).policy_loss.is_finite());
+    }
+
+    #[test]
+    fn recurrent_ppo_observes_nondivisible_eval_every() {
+        let cfg = RecurrentPpoConfig {
+            hidden: 8,
+            rollout_steps: 16,
+            total_steps: 48,
+            epochs: 1,
+            ..Default::default()
+        };
+        let mut seen = Vec::new();
+        let _ =
+            run_burn_recurrent_ppo_cartpole_observed(&cfg, &Device::flex(), 20, |_, s, _, _| {
+                seen.push(s);
+            });
+        assert_eq!(seen, vec![0, 32, 48]);
     }
 }

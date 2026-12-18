@@ -125,20 +125,67 @@ fn load_net(c: &mut Cur) -> io::Result<Net> {
     })
 }
 
+fn write_atomic(
+    path: &Path,
+    write_fn: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("checkpoint"));
+    tmp_name.push(format!(".tmp.{}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    let result = (|| -> io::Result<()> {
+        let f = File::create(&tmp)?;
+        let mut w = BufWriter::new(f);
+        write_fn(&mut w)?;
+        w.flush()?;
+        w.get_ref().sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+fn write_raw(net: &ActorCritic, adam_t: f32, path: &Path) -> io::Result<()> {
+    write_atomic(path, |w| {
+        w.write_all(MAGIC)?;
+        w.write_all(&[VERSION])?;
+        w_f32(w, adam_t)?;
+        w_f32(w, net.log_std)?;
+        w_f32(w, net.m_log_std)?;
+        w_f32(w, net.v_log_std)?;
+        w_u32(w, net.act_bound.len() as u32)?;
+        w_vec(w, &net.act_bound)?;
+        save_net(w, &net.actor)?;
+        save_net(w, &net.critic)
+    })
+}
+
 pub fn save(net: &ActorCritic, adam_t: f32, path: &Path) -> io::Result<()> {
-    let f = File::create(path)?;
-    let mut w = BufWriter::new(f);
-    w.write_all(MAGIC)?;
-    w.write_all(&[VERSION])?;
-    w_f32(&mut w, adam_t)?;
-    w_f32(&mut w, net.log_std)?;
-    w_f32(&mut w, net.m_log_std)?;
-    w_f32(&mut w, net.v_log_std)?;
-    w_u32(&mut w, net.act_bound.len() as u32)?;
-    w_vec(&mut w, &net.act_bound)?;
-    save_net(&mut w, &net.actor)?;
-    save_net(&mut w, &net.critic)?;
-    w.flush()
+    let has_neg_v = net
+        .actor
+        .layers
+        .iter()
+        .chain(&net.critic.layers)
+        .any(|l| l.vw.iter().chain(&l.vb).any(|&v| v < 0.));
+    if !net.parameters_and_optimizer_are_finite()
+        || has_neg_v
+        || !adam_t.is_finite()
+        || adam_t < 1.
+        || adam_t.fract() != 0.
+        || net.v_log_std < 0.
+        || net.act_bound.iter().any(|&v| v <= 0.)
+        || !net.std_dev().powi(2).is_normal()
+    {
+        return Err(invalid("invalid policy or optimizer state"));
+    }
+    write_raw(net, adam_t, path)
 }
 
 pub fn load(path: &Path) -> io::Result<(ActorCritic, f32)> {
@@ -195,18 +242,19 @@ impl crate::fpo::VelocityNet {
         {
             return Err(invalid("invalid flow weights or decoder"));
         }
-        let mut w = BufWriter::new(File::create(path)?);
-        w.write_all(b"FFVW\x02")?;
-        w_f32(&mut w, noise_scale)?;
-        for dim in [self.obs_dim, self.act_dim, self.net.layers[0].out_dim] {
-            w_u32(&mut w, dim as u32)?;
-        }
-        for l in &self.net.layers {
-            for x in l.w.iter().chain(&l.b) {
-                w_f32(&mut w, *x)?;
+        write_atomic(path, |w| {
+            w.write_all(b"FFVW\x02")?;
+            w_f32(w, noise_scale)?;
+            for dim in [self.obs_dim, self.act_dim, self.net.layers[0].out_dim] {
+                w_u32(w, dim as u32)?;
             }
-        }
-        w.flush()
+            for l in &self.net.layers {
+                for x in l.w.iter().chain(&l.b) {
+                    w_f32(w, *x)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn load_flow(path: &Path, od: usize, ad: usize) -> io::Result<(Self, f32)> {
@@ -288,7 +336,13 @@ mod tests {
                     net.actor.layers[1] = Net::new(&mut rng, &[3, 64]).layers.remove(0);
                 }
             }
-            save(&net, t, &path).unwrap();
+            if case <= 6 {
+                assert!(
+                    matches!(save(&net, t, &path), Err(e) if e.kind() == io::ErrorKind::InvalidData),
+                    "save should reject case {case}"
+                );
+            }
+            write_raw(&net, t, &path).unwrap();
             assert!(
                 matches!(load(&path), Err(e) if e.kind() == io::ErrorKind::InvalidData),
                 "case {case}"

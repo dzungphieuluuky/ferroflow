@@ -22,4 +22,12 @@ fn invalid_training_options_fail() {
             );
         }
     }
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ferroflow"))
+        .args(["--alg", "td3", "--bench", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--alg"),
+        "unknown flag should fail"
+    );
 }

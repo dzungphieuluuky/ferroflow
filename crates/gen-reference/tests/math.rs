@@ -245,3 +245,29 @@ fn large_masked_loss_preserves_small_terms() -> Result<()> {
 fn large_masked_mean() {
     assert_eq!(masked_reduce(&[2e38; 2], &[true; 2]).unwrap(), 2e38);
 }
+
+#[test]
+fn distribution_matching_tiny_sigma_is_finite() {
+    let mut grad = [0.0f32; 1];
+    let loss =
+        gen_distill::distribution_matching_loss(&[0.0], &[1.0], 1, 1e-200, &mut grad).unwrap();
+    assert!((loss - 2.0).abs() < 1e-12);
+    assert!(grad[0].is_finite());
+}
+
+#[test]
+fn diffusion_loss_avoids_f32_square_overflow() {
+    let mut grad = [0.0f32; 1];
+    let loss = diffusion_loss(&[1e20], &[0.0], &[true], 1e-10, &mut grad).unwrap();
+    assert!(loss.is_finite() && (loss - 1e30).abs() / 1e30 < 1e-5);
+    assert!(grad[0].is_finite() && (grad[0] - 2e10).abs() / 2e10 < 1e-5);
+}
+
+#[test]
+fn bootstrap_ci_is_ordered_for_tiny_confidence() {
+    let mut rng = gen_core::Rng::new(7);
+    let (lo, hi) =
+        gen_eval::bootstrap_confidence_interval(&[0.0, 1.0, 2.0, 3.0], 1e-17, 100, &mut rng)
+            .unwrap();
+    assert!(lo <= hi);
+}

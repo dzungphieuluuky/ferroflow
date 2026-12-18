@@ -46,17 +46,18 @@ pub fn distribution_matching_loss(
             && !y.is_empty()
             && y.len().is_multiple_of(d)
             && sigma > 0.
-            && sigma.is_finite(),
+            && sigma.is_finite()
+            && x.iter().all(|v| v.is_finite())
+            && y.iter().all(|v| v.is_finite()),
     )?;
     let n = (x.len() / d) as f64;
     let m = (y.len() / d) as f64;
-    let inv = 1. / sigma.powi(2);
+    let inv = 1. / (sigma * sigma);
     let kernel = |a: &[f32], b: &[f32]| {
         (-0.5
-            * inv
             * a.iter()
                 .zip(b)
-                .map(|(&u, &v)| (u as f64 - v as f64).powi(2))
+                .map(|(&u, &v)| ((u as f64 - v as f64) / sigma).powi(2))
                 .sum::<f64>())
         .exp()
     };
@@ -67,8 +68,19 @@ pub fn distribution_matching_loss(
             for b in set.chunks_exact(d) {
                 let k = weight * kernel(a, b);
                 loss += scale * k;
+                if k == 0. {
+                    continue;
+                }
                 for j in 0..d {
-                    g[j] += (2. * inv * k * (b[j] as f64 - a[j] as f64)) as f32
+                    let delta = (b[j] as f64 - a[j] as f64) / sigma;
+                    let step = if inv.is_finite() {
+                        2. * inv * k * (b[j] as f64 - a[j] as f64)
+                    } else if delta == 0. {
+                        0.
+                    } else {
+                        2. * (k / sigma) * delta
+                    };
+                    g[j] += step as f32;
                 }
             }
         }
@@ -78,6 +90,7 @@ pub fn distribution_matching_loss(
             loss += kernel(a, b) / (m * m)
         }
     }
+    check(loss.is_finite() && grad.iter().all(|v| v.is_finite()))?;
     Ok(loss)
 }
 /// Richardson error estimate for the finer of two nested grids.

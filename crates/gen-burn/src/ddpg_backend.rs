@@ -220,7 +220,8 @@ pub fn run_burn_ddpg_observed(
     let mut last_loss = 0.0f32;
     observe(&policy, 0, update_count, last_loss);
     let mut episode_return = 0.0;
-    let mut completed = Vec::<f32>::new();
+    let mut completed_sum = 0.0_f64;
+    let mut completed_count = 0usize;
     for step in 0..cfg.total_steps {
         let mut actions = if step < cfg.learning_starts {
             bound
@@ -239,7 +240,8 @@ pub fn run_burn_ddpg_observed(
         replay.push(&obs, &actions, reward, &next, terminated);
         episode_return += reward;
         if terminated || truncated {
-            completed.push(episode_return);
+            completed_sum += f64::from(episode_return);
+            completed_count += 1;
             episode_return = 0.;
             obs = env.reset(&mut rng);
         } else {
@@ -260,11 +262,10 @@ pub fn run_burn_ddpg_observed(
         update_count > 0,
         "replay training completed without an update"
     );
-    let n = completed.len();
-    if n == 0 {
+    if completed_count == 0 {
         0.
     } else {
-        completed.iter().sum::<f32>() / n as f32
+        (completed_sum / completed_count as f64) as f32
     }
 }
 

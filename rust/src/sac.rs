@@ -52,6 +52,31 @@ impl Default for Config {
     }
 }
 
+impl Config {
+    pub fn validate(&self) {
+        assert!(
+            self.total_steps > 0
+                && self.buffer_size > 0
+                && self.batch_size > 0
+                && self.hidden > 0
+                && self.policy_frequency > 0
+                && self.target_network_frequency > 0
+                && self.gamma.is_finite()
+                && (0.0..=1.0).contains(&self.gamma)
+                && self.tau.is_finite()
+                && self.tau > 0.0
+                && self.tau <= 1.0
+                && self.policy_lr.is_finite()
+                && self.policy_lr > 0.0
+                && self.q_lr.is_finite()
+                && self.q_lr > 0.0
+                && self.alpha.is_finite()
+                && self.alpha > 0.0,
+            "invalid SAC configuration"
+        );
+    }
+}
+
 use crate::critics::{concat_obs_act, TwinQ};
 
 struct SampledBatch {
@@ -142,8 +167,10 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
     observe(&actor, 0);
     let mut critics = TwinQ::new(&mut rng, od + ad, cfg.hidden);
     let target_entropy = -(ad as f32);
-    let (mut log_alpha, mut m_alpha, mut v_alpha, mut alpha) =
-        (cfg.alpha.ln(), 0.0f32, 0.0f32, cfg.alpha);
+    let (mut log_alpha, mut m_alpha, mut v_alpha, mut alpha) = {
+        cfg.validate();
+        (cfg.alpha.ln(), 0.0f32, 0.0f32, cfg.alpha)
+    };
     let mut rb = ReplayBuffer::new(cfg.buffer_size, od, ad);
     let (mut rollout, mut obs) = Collector::start(envs, &mut rng);
     let start = Instant::now();

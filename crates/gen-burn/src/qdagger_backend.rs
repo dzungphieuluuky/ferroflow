@@ -230,7 +230,8 @@ pub fn run_burn_qdagger_cartpole_observed(
     let mut last_loss = 0.0f32;
     observe(&student, 0, update_count, last_loss);
     let mut ep_return = 0.;
-    let mut recent = Vec::new();
+    let mut completed_sum = 0.0_f64;
+    let mut completed_count = 0usize;
     for t in 0..cfg.total_steps {
         let fraction = t as f32 / cfg.total_steps as f32;
         let expert_fraction = cfg.initial_teacher_fraction * (1. - fraction);
@@ -253,7 +254,8 @@ pub fn run_burn_qdagger_cartpole_observed(
         replay.push(&obs, &[action as f32], reward, &next, terminated);
         ep_return += reward;
         if terminated || truncated {
-            recent.push(ep_return);
+            completed_sum += f64::from(ep_return);
+            completed_count += 1;
             ep_return = 0.;
             obs = env.reset(&mut rng);
         } else {
@@ -280,10 +282,10 @@ pub fn run_burn_qdagger_cartpole_observed(
         update_count > 0,
         "replay training completed without an update"
     );
-    if recent.is_empty() {
+    if completed_count == 0 {
         0.
     } else {
-        recent.iter().sum::<f32>() / recent.len() as f32
+        (completed_sum / completed_count as f64) as f32
     }
 }
 

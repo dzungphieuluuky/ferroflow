@@ -305,7 +305,8 @@ pub fn run_burn_ppg_cartpole_observed(
     let mut last_loss = 0.0f32;
     observe(&learner, 0, update_count, last_loss);
     let mut ep_return = 0.;
-    let mut completed = Vec::new();
+    let mut completed_sum = 0.0_f64;
+    let mut completed_count = 0usize;
     let mut history = Vec::<PpgBatch>::new();
     let mut global = 0usize;
     while global < cfg.total_steps {
@@ -334,7 +335,8 @@ pub fn run_burn_ppg_cartpole_observed(
             rewards.push(adjusted);
             boundaries.push(terminated || truncated);
             if terminated || truncated {
-                completed.push(ep_return);
+                completed_sum += f64::from(ep_return);
+                completed_count += 1;
                 ep_return = 0.;
                 obs = env.reset(&mut rng);
             } else {
@@ -365,6 +367,7 @@ pub fn run_burn_ppg_cartpole_observed(
             update_count += 1;
         }
         history.push(rollout);
+        let prev_global = global;
         global += n;
         if history.len() == cfg.aux_every || global == cfg.total_steps {
             last_loss = learner.auxiliary_phase(&history);
@@ -372,14 +375,16 @@ pub fn run_burn_ppg_cartpole_observed(
             update_count += cfg.aux_epochs;
             history.clear();
         }
-        if global == cfg.total_steps || (eval_every > 0 && global.is_multiple_of(eval_every)) {
+        if global == cfg.total_steps
+            || (eval_every > 0 && prev_global / eval_every < global / eval_every)
+        {
             observe(&learner, global, update_count, last_loss);
         }
     }
-    if completed.is_empty() {
+    if completed_count == 0 {
         0.
     } else {
-        completed.iter().sum::<f32>() / completed.len() as f32
+        (completed_sum / completed_count as f64) as f32
     }
 }
 
@@ -421,5 +426,23 @@ mod tests {
             .any(|(a, b)| (a - b).abs() > 1e-8));
         batch.old_logp[1] -= 100.;
         assert!(net.policy_update(&batch).is_finite());
+    }
+
+    #[test]
+    fn ppg_observes_nondivisible_eval_every() {
+        let cfg = PpgConfig {
+            hidden: 8,
+            rollout_steps: 16,
+            total_steps: 48,
+            policy_epochs: 1,
+            aux_epochs: 1,
+            aux_every: 2,
+            ..Default::default()
+        };
+        let mut seen = Vec::new();
+        let _ = run_burn_ppg_cartpole_observed(&cfg, &Device::flex(), 20, |_, s, _, _| {
+            seen.push(s);
+        });
+        assert_eq!(seen, vec![0, 32, 48]);
     }
 }

@@ -278,7 +278,7 @@ impl DifferentiablePolicy for Flow<'_> {
         for i in (0..cfg.steps).rev() {
             fill(p, obs, tr.state(i)?, tr.times[i], &mut input);
             let (_, cache) = net.forward(&input, shape.0);
-            let dx = net.backward(&cache, shape.0, grad, false);
+            let dx = net.backward(&cache, shape.0, grad);
             for (g, row) in grad.chunks_exact_mut(p.chunk_dim).zip(dx.chunks_exact(d)) {
                 for (v, &a) in g.iter_mut().zip(row) {
                     *v += h * a

@@ -225,19 +225,7 @@ impl PolicyBackend for StdBackend {
 
         for k in 0..b {
             let mut new_logp = 0.0f32;
-            #[cfg(not(feature = "ppo-scratch"))]
-            let mut means = vec![0.0f32; ad];
-            #[cfg(not(feature = "ppo-scratch"))]
-            for (d, m) in means.iter_mut().enumerate() {
-                let idx = k * ad + d;
-                let mean = raw[idx];
-                *m = mean;
-                let z = (batch.act[idx] - mean) / std;
-                new_logp += -0.5 * z * z - log_std - half_ln_2pi;
-            }
-            #[cfg(feature = "ppo-scratch")]
             let means = &raw[k * ad..(k + 1) * ad];
-            #[cfg(feature = "ppo-scratch")]
             for (d, &mean) in means.iter().enumerate() {
                 let idx = k * ad + d;
                 let z = (batch.act[idx] - mean) / std;

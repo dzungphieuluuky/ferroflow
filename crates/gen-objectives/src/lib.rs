@@ -282,17 +282,20 @@ pub fn diffusion_loss(
             continue;
         }
         for (offset, block) in g.chunks_mut(64).enumerate() {
-            let mut partial = 0.0_f32;
+            let mut partial = 0.0_f64;
             let start = i * d + offset * 64;
             for (j, v) in block.iter_mut().enumerate() {
                 let e = pred[start + j] - target[start + j];
                 *v = 2. * scale * e;
-                partial += e * e;
+                let e64 = f64::from(e);
+                partial += e64 * e64;
             }
-            sum += f64::from(partial);
+            sum += partial;
         }
     }
-    Ok((sum * f64::from(weight) / n as f64) as f32)
+    let loss = (sum * f64::from(weight) / n as f64) as f32;
+    check(loss.is_finite() && grad.iter().all(|v| v.is_finite()))?;
+    Ok(loss)
 }
 pub use diffusion_loss as flow_matching_loss;
 pub use diffusion_loss as consistency_loss;

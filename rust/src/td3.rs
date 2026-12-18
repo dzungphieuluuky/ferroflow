@@ -43,6 +43,32 @@ impl Default for Config {
     }
 }
 
+impl Config {
+    pub fn validate(&self) {
+        assert!(
+            self.total_steps > 0
+                && self.buffer_size > 0
+                && self.batch_size > 0
+                && self.hidden > 0
+                && self.policy_frequency > 0
+                && self.lr.is_finite()
+                && self.lr > 0.0
+                && self.gamma.is_finite()
+                && (0.0..=1.0).contains(&self.gamma)
+                && self.tau.is_finite()
+                && self.tau > 0.0
+                && self.tau <= 1.0
+                && self.policy_noise.is_finite()
+                && self.policy_noise >= 0.0
+                && self.exploration_noise.is_finite()
+                && self.exploration_noise >= 0.0
+                && self.noise_clip.is_finite()
+                && self.noise_clip >= 0.0,
+            "invalid TD3 configuration"
+        );
+    }
+}
+
 use crate::critics::{concat_obs_act, TwinQ};
 pub(crate) trait Policy: Clone {
     const NAME: &'static str;
@@ -167,6 +193,7 @@ fn learn<P: Policy>(
     let mut actor = make(&mut rng, od, ad);
     let mut observe = observe;
     observe(&actor, 0);
+    cfg.validate();
     let mut critics = TwinQ::new(&mut rng, od + ad, cfg.hidden);
     let mut target_actor = actor.clone();
     let mut rb = ReplayBuffer::new(cfg.buffer_size, od, ad);

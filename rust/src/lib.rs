@@ -24,7 +24,6 @@ pub mod sac;
 pub mod storage;
 pub mod td3;
 pub mod telemetry;
-pub mod transport;
 pub mod vec_env;
 pub mod vrpi;
 

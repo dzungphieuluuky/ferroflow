@@ -1,5 +1,4 @@
 //! Gate B generative robotics policies (`PE-10`–`PE-13`):
-//! - `ChunkDataset`: normalized action-chunk BC dataset with train/val split.
 //! - `DiffusionPolicy`: DDPM $\varepsilon$-prediction BC + reverse sampler (`PE-11`).
 //! - `FlowPolicy`: rectified-flow CFM BC + Euler ODE sampler (`PE-12`).
 //! - `dppo_chain_step`: denoising-chain Gaussian log-prob PPO update (`PE-13`).
@@ -10,77 +9,6 @@ use crate::env::Rng;
 use crate::mlp::{Activation, Net, NetScratch};
 
 pub(crate) const TIME_DIM: usize = 8;
-
-/// Normalized state -> H-step action-chunk dataset (`PE-10`).
-pub struct ChunkDataset {
-    pub obs_dim: usize,
-    pub chunk_dim: usize, // horizon * act_dim
-    pub n_train: usize,
-    pub n_val: usize,
-    pub obs: Vec<f32>,
-    pub chunks: Vec<f32>,
-    pub obs_mean: Vec<f32>,
-    pub obs_std: Vec<f32>,
-}
-
-impl ChunkDataset {
-    pub fn from_raw(
-        obs_dim: usize,
-        chunk_dim: usize,
-        obs: Vec<f32>,
-        chunks: Vec<f32>,
-        val_frac: f32,
-    ) -> Self {
-        let n = obs.len() / obs_dim;
-        assert_eq!(obs.len(), n * obs_dim);
-        assert_eq!(chunks.len(), n * chunk_dim);
-        let n_val = ((n as f32 * val_frac) as usize).min(n.saturating_sub(1));
-        let n_train = n - n_val;
-        let mut obs_mean = vec![0.0f32; obs_dim];
-        let mut obs_std = vec![0.0f32; obs_dim];
-        for i in 0..n_train {
-            for d in 0..obs_dim {
-                obs_mean[d] += obs[i * obs_dim + d] / n_train as f32;
-            }
-        }
-        for i in 0..n_train {
-            for d in 0..obs_dim {
-                let df = obs[i * obs_dim + d] - obs_mean[d];
-                obs_std[d] += df * df / n_train as f32;
-            }
-        }
-        for s in obs_std.iter_mut() {
-            *s = s.sqrt().max(1e-6);
-        }
-        let mut norm_obs = obs;
-        for i in 0..n {
-            for d in 0..obs_dim {
-                norm_obs[i * obs_dim + d] = (norm_obs[i * obs_dim + d] - obs_mean[d]) / obs_std[d];
-            }
-        }
-        Self {
-            obs_dim,
-            chunk_dim,
-            n_train,
-            n_val,
-            obs: norm_obs,
-            chunks,
-            obs_mean,
-            obs_std,
-        }
-    }
-
-    pub fn hash_hex(&self) -> String {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &v in self.obs.iter().chain(self.chunks.iter()) {
-            for b in v.to_le_bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-        }
-        format!("{h:016x}")
-    }
-}
 
 pub fn time_embed(t: f32) -> [f32; TIME_DIM] {
     static FREQUENCIES: std::sync::LazyLock<[f32; TIME_DIM / 2]> = std::sync::LazyLock::new(|| {
@@ -466,17 +394,6 @@ impl FlowPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dataset_normalization_and_hash_deterministic() {
-        let obs = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-        let chk = vec![0.5, -0.5, 0.25, -0.25, 0.1, -0.1];
-        let ds1 = ChunkDataset::from_raw(2, 2, obs.clone(), chk.clone(), 0.34);
-        let ds2 = ChunkDataset::from_raw(2, 2, obs, chk, 0.34);
-        assert_eq!(ds1.n_train, 2);
-        assert_eq!(ds1.n_val, 1);
-        assert_eq!(ds1.hash_hex(), ds2.hash_hex());
-    }
 
     #[test]
     fn diffusion_bc_tiny_overfit_and_dppo_ratio_one() {

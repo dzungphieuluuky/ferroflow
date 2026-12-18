@@ -44,6 +44,31 @@ impl Default for Config {
     }
 }
 
+impl Config {
+    pub fn validate(&self) {
+        assert!(
+            self.total_steps > 0
+                && self.buffer_size > 0
+                && self.batch_size > 0
+                && self.hidden > 0
+                && self.train_frequency > 0
+                && self.target_network_frequency > 0
+                && self.lr.is_finite()
+                && self.lr > 0.0
+                && self.gamma.is_finite()
+                && (0.0..=1.0).contains(&self.gamma)
+                && self.tau.is_finite()
+                && self.tau > 0.0
+                && self.tau <= 1.0
+                && self.start_e.is_finite()
+                && self.end_e.is_finite()
+                && self.exploration_fraction.is_finite()
+                && self.exploration_fraction >= 0.0,
+            "invalid DQN configuration"
+        );
+    }
+}
+
 fn linear_schedule(start_e: f32, end_e: f32, duration: usize, t: usize) -> f32 {
     if duration == 0 {
         return end_e;
@@ -70,6 +95,7 @@ pub fn run_cartpole(cfg: &Config) -> f32 {
 
 /// Inspect initial and final Q networks and the completed optimizer step count.
 pub fn run_cartpole_observed(cfg: &Config, mut observe: impl FnMut(&Net, usize)) -> f32 {
+    cfg.validate();
     let mut rng = Rng::new(cfg.seed);
     let mut env = CartPole::new(500);
     let od = 4usize;

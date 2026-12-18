@@ -76,7 +76,71 @@ fn boxed_env(name: &str) -> Box<dyn Env> {
     }
 }
 
+const BOOL_FLAGS: &[&str] = &[
+    "--bench-suite",
+    "--clip-vloss",
+    "--eval-only",
+    "--keep-decoder",
+    "--par",
+    "--probe",
+    "--vec-train",
+];
+
+const VALUE_FLAGS: &[&str] = &[
+    "--algo",
+    "--bench",
+    "--cfm-weight",
+    "--ent-coef",
+    "--env",
+    "--envs",
+    "--epochs",
+    "--gamma",
+    "--integration-steps",
+    "--load",
+    "--lr",
+    "--minibatch",
+    "--qf3-alpha",
+    "--reward-scale",
+    "--rollout",
+    "--save",
+    "--seed",
+    "--seeds",
+    "--steps",
+    "--success-metric",
+    "--target-kl",
+    "--vec-bench",
+    "--vec-bench-par",
+    "--vrpi-alpha",
+    "--xml",
+];
+
+fn validate_cli_args() {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if BOOL_FLAGS.contains(&arg.as_str()) {
+            continue;
+        }
+        if VALUE_FLAGS.contains(&arg.as_str()) {
+            let value = args
+                .next()
+                .unwrap_or_else(|| panic!("missing value for {arg}"));
+            assert!(
+                !value.starts_with("--"),
+                "missing value for {arg} (got flag {value})"
+            );
+            continue;
+        }
+        if let Some((flag, _)) = arg.split_once('=') {
+            if VALUE_FLAGS.contains(&flag) {
+                continue;
+            }
+        }
+        panic!("unknown CLI flag: {arg}");
+    }
+}
+
 fn main() {
+    validate_cli_args();
     let mut cfg = Config::default();
     cfg.total_steps = option("--steps", cfg.total_steps);
     cfg.seed = option("--seed", cfg.seed);

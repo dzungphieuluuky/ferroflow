@@ -103,9 +103,13 @@ impl ModelRunner for CpuRunner<'_> {
     }
     fn evaluate(&mut self, rows: usize, input: &[f32], out: &mut [f32]) -> Result<(), EngineError> {
         check_buffers(self.layout, rows, input, out)?;
-        self.scratch.cond_inp[..input.len()].copy_from_slice(input);
-        self.policy.forward_into(rows, &mut self.scratch);
-        out.copy_from_slice(&self.scratch.buf_a[..out.len()]);
+        self.policy.forward_layers(
+            rows,
+            input,
+            out,
+            &mut self.scratch.buf_a,
+            &mut self.scratch.buf_b,
+        );
         Ok(())
     }
 }

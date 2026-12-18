@@ -20,21 +20,6 @@ pub trait VelocityField {
     fn velocity(&self, x: Tensor<3>, t: Tensor<1>, condition: &Self::Condition) -> Tensor<3>;
 }
 
-pub struct GaussianTransition {
-    pub mean: Tensor<3>,
-    pub std: Tensor<3>,
-}
-
-pub trait StochasticTransition {
-    type Condition;
-    fn transition_stats(
-        &self,
-        x: Tensor<3>,
-        t: Tensor<1>,
-        condition: &Self::Condition,
-    ) -> GaussianTransition;
-}
-
 /// Differentiable Euler integration. Clock tensors and state stay on device.
 pub fn solve_euler<F: VelocityField + ?Sized>(
     field: &F,
@@ -106,11 +91,17 @@ impl FlowMlp {
             .map(|l| {
                 let w = l.weight.val();
                 let [in_dim, out_dim] = w.dims();
+                let w_vals = values(w.transpose());
+                let b_vals = values(l.bias.as_ref().unwrap().val());
+                assert!(
+                    w_vals.iter().chain(&b_vals).all(|v| v.is_finite()),
+                    "nonfinite FlowMlp weights cannot be exported to FFIF"
+                );
                 InferenceLayer {
                     in_dim,
                     out_dim,
-                    w: values(w.transpose()),
-                    b: values(l.bias.as_ref().unwrap().val()),
+                    w: w_vals,
+                    b: b_vals,
                 }
             })
             .collect();

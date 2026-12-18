@@ -203,7 +203,8 @@ pub fn run_burn_her_ddpg_observed<E: GoalEnv>(
     let mut last_loss = 0.0f32;
     observe(&learner, 0, update_count, last_loss);
     let mut episode = Vec::new();
-    let mut completed = Vec::<f32>::new();
+    let mut completed_sum = 0.0_f64;
+    let mut completed_count = 0usize;
     let mut total_return = 0.;
     for step in 0..cfg.ddpg.total_steps {
         let packed = condition(&state.observation, &state.desired_goal);
@@ -246,7 +247,8 @@ pub fn run_burn_her_ddpg_observed<E: GoalEnv>(
                 .expect("HER episode relabeling");
             episode.clear();
             if transition.terminated || transition.truncated {
-                completed.push(total_return);
+                completed_sum += f64::from(total_return);
+                completed_count += 1;
                 total_return = 0.;
                 state = env.reset_goal(&mut rng);
             } else {
@@ -274,10 +276,10 @@ pub fn run_burn_her_ddpg_observed<E: GoalEnv>(
         update_count > 0,
         "replay training completed without an update"
     );
-    if completed.is_empty() {
+    if completed_count == 0 {
         0.
     } else {
-        completed.iter().sum::<f32>() / completed.len() as f32
+        (completed_sum / completed_count as f64) as f32
     }
 }
 

@@ -586,8 +586,12 @@ fn cmd_bench(args: &[String]) -> ExitCode {
                     ("OK", c, s)
                 }
                 "W1" => {
-                    let (c, s) = bench_w1(&cfg, seed, reps);
-                    ("OK", c, s)
+                    if cfg.get("env").map(String::as_str).unwrap_or("pendulum") != "pendulum" {
+                        ("BLOCKED", 0.0, vec![])
+                    } else {
+                        let (c, s) = bench_w1(&cfg, seed, reps);
+                        ("OK", c, s)
+                    }
                 }
                 "W2" => {
                     let (c, s) = bench_w2(&cfg, seed, reps);
@@ -654,8 +658,18 @@ fn cmd_bench(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+            if json_str_field(&bj, "status").as_deref() != Some("OK")
+                || json_str_field(&cj, "status").as_deref() != Some("OK")
+            {
+                eprintln!("ERROR: cannot compare non-OK/BLOCKED manifests ({b}, {c})");
+                return ExitCode::FAILURE;
+            }
             let bs = json_f64_array(&bj, "steady_samples").unwrap_or_default();
             let cs = json_f64_array(&cj, "steady_samples").unwrap_or_default();
+            if bs.is_empty() || cs.is_empty() {
+                eprintln!("ERROR: empty steady_samples in manifest ({b}, {c})");
+                return ExitCode::FAILURE;
+            }
             let hib = json_bool_field(&bj, "higher_is_better").unwrap_or(true);
             let (eff, lo, hi) = paired_effect_ci(&bs, &cs);
             let verdict = classify_verdict(lo, hi, hib);
@@ -700,7 +714,7 @@ fn cmd_soak(args: &[String]) -> ExitCode {
     let mut decisions = 0u64;
     while t0.elapsed().as_secs() < secs {
         pol.sample_batch_in_place(&obs, &noise, 1, 8, &mut out, &mut sc);
-        if !out[0].is_finite() {
+        if !out.iter().all(|v| v.is_finite()) {
             eprintln!("SOAK FAIL: NaN/Inf detected at decision {decisions}");
             return ExitCode::FAILURE;
         }
@@ -713,8 +727,9 @@ fn cmd_soak(args: &[String]) -> ExitCode {
     } else {
         0.0
     };
+    let label = if growth_pct > 5.0 { "FAIL" } else { "PASS" };
     println!(
-        "soak PASS: duration={secs}s decisions={decisions} rate={:.0}/s rss_start={rss_start}KB rss_end={rss_end}KB peak={peak_rss}KB growth={growth_pct:.2}%",
+        "soak {label}: duration={secs}s decisions={decisions} rate={:.0}/s rss_start={rss_start}KB rss_end={rss_end}KB peak={peak_rss}KB growth={growth_pct:.2}%",
         decisions as f64 / t0.elapsed().as_secs_f64()
     );
     if growth_pct > 5.0 {

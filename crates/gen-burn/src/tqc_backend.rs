@@ -204,7 +204,8 @@ impl BurnTqc {
     pub fn actions(&self, observations: &[f32], rng: &mut Rng) -> Vec<f32> {
         assert!(observations.len().is_multiple_of(self.observation) && !observations.is_empty());
         let b = observations.len() / self.observation;
-        let noise: Vec<f32> = (0..b * self.action).map(|_| rng.normal()).collect();
+        let stdev = self.config.exploration_stdev;
+        let noise: Vec<f32> = (0..b * self.action).map(|_| rng.normal() * stdev).collect();
         read(
             self.sampled_policy(
                 &self.actor.valid(),
@@ -224,14 +225,24 @@ impl BurnTqc {
                 && batch.done.len() == b
         );
         assert!(batch.done.iter().all(|v| *v == 0. || *v == 1.));
+        assert!(
+            batch
+                .obs
+                .iter()
+                .chain(&batch.next_obs)
+                .chain(&batch.act)
+                .chain(&batch.rew)
+                .all(|v| v.is_finite()),
+            "nonfinite TQC replay batch"
+        );
         let d = &self.device;
         let x = upload(&batch.obs, [b, self.observation], d);
         let next = upload(&batch.next_obs, [b, self.observation], d);
         let actions = upload(&batch.act, [b, self.action], d);
-        let noise: Vec<f32> = (0..b * self.action).map(|_| rng.normal()).collect();
-        let eps = upload(&noise, [b, self.action], d);
+        let target_noise: Vec<f32> = (0..b * self.action).map(|_| rng.normal()).collect();
+        let target_eps = upload(&target_noise, [b, self.action], d);
         let (next_action, next_logp) =
-            self.sampled_policy(&self.actor.valid(), next.clone(), eps.clone());
+            self.sampled_policy(&self.actor.valid(), next.clone(), target_eps);
         let next_sa = Tensor::cat(vec![next, next_action], 1);
         let target_dist = self
             .targets
@@ -263,11 +274,15 @@ impl BurnTqc {
         for (network, opt) in self.critics.iter_mut().zip(&mut self.critic_optimizers) {
             let current = network.forward(sa.clone());
             let loss = tqc_quantile_loss(current, target.clone(), 1.);
-            critic_sum += loss.clone().into_scalar::<f32>();
+            let loss_value = loss.clone().into_scalar::<f32>();
+            assert!(loss_value.is_finite(), "nonfinite TQC critic loss");
+            critic_sum += loss_value;
             let grad = GradientsParams::from_grads(loss.backward(), network);
             *network = opt.step(self.config.learning_rate as f64, network.clone(), grad);
         }
-        let (current_actions, current_lp) = self.sampled_policy(&self.actor, x.clone(), eps);
+        let actor_noise: Vec<f32> = (0..b * self.action).map(|_| rng.normal()).collect();
+        let actor_eps = upload(&actor_noise, [b, self.action], d);
+        let (current_actions, current_lp) = self.sampled_policy(&self.actor, x.clone(), actor_eps);
         let policy_sa = Tensor::cat(vec![x, current_actions], 1);
         let q = self
             .critics
@@ -280,6 +295,7 @@ impl BurnTqc {
         // Equivalent to E[alpha*logpi - mean Q], but avoids losing the
         // action derivative through the critic (no detach on Q).
         let actor_value = actor_loss.clone().into_scalar::<f32>();
+        assert!(actor_value.is_finite(), "nonfinite TQC actor loss");
         let grad = GradientsParams::from_grads(actor_loss.backward(), &self.actor);
         self.actor =
             self.actor_optimizer
@@ -318,7 +334,8 @@ pub fn run_burn_tqc_observed(
     let mut last_loss = 0.0f32;
     observe(&learner, 0, update_count, last_loss);
     let mut current = 0.;
-    let mut completed = Vec::new();
+    let mut completed_sum = 0.0_f64;
+    let mut completed_count = 0usize;
     for step in 0..cfg.total_steps {
         let actions = if step < cfg.learning_starts {
             bounds
@@ -332,7 +349,8 @@ pub fn run_burn_tqc_observed(
         replay.push(&obs, &actions, reward, &next, terminated);
         current += reward;
         if terminated || truncated {
-            completed.push(current);
+            completed_sum += f64::from(current);
+            completed_count += 1;
             current = 0.;
             obs = env.reset(&mut rng);
         } else {
@@ -353,10 +371,10 @@ pub fn run_burn_tqc_observed(
         update_count > 0,
         "replay training completed without an update"
     );
-    if completed.is_empty() {
+    if completed_count == 0 {
         0.
     } else {
-        completed.iter().sum::<f32>() / completed.len() as f32
+        (completed_sum / completed_count as f64) as f32
     }
 }
 
@@ -434,5 +452,53 @@ mod tests {
             .iter()
             .zip(q_before)
             .any(|(a, b)| (a - b).abs() > 1e-8));
+    }
+
+    #[test]
+    fn tqc_exploration_stdev_scales_sampled_actions() {
+        let low = TqcConfig {
+            hidden: 8,
+            critics: 2,
+            quantiles: 3,
+            drop_per_critic: 1,
+            exploration_stdev: 0.05,
+            ..Default::default()
+        };
+        let high = TqcConfig {
+            exploration_stdev: 2.0,
+            ..low
+        };
+        let mut r1 = Rng::new(7);
+        let t1 = BurnTqc::new(&mut r1, 2, vec![2.], &low, &Device::flex());
+        let mut r2 = Rng::new(7);
+        let t2 = BurnTqc::new(&mut r2, 2, vec![2.], &high, &Device::flex());
+        let obs = vec![0.3, -0.2];
+        let mut s1 = Rng::new(99);
+        let mut s2 = Rng::new(99);
+        let a1 = t1.actions(&obs, &mut s1);
+        let a2 = t2.actions(&obs, &mut s2);
+        assert!((a1[0] - a2[0]).abs() > 1e-3);
+    }
+
+    #[test]
+    #[should_panic(expected = "nonfinite TQC replay batch")]
+    fn tqc_update_rejects_nonfinite_batch() {
+        let cfg = TqcConfig {
+            hidden: 8,
+            critics: 2,
+            quantiles: 3,
+            drop_per_critic: 1,
+            ..Default::default()
+        };
+        let mut rng = Rng::new(11);
+        let mut tqc = BurnTqc::new(&mut rng, 2, vec![2.], &cfg, &Device::flex());
+        let bad = ReplayBatch {
+            obs: vec![f32::NAN, 0.0],
+            next_obs: vec![0.0, 0.0],
+            act: vec![0.0],
+            rew: vec![0.0],
+            done: vec![0.0],
+        };
+        let _ = tqc.update(&bad, &mut rng);
     }
 }

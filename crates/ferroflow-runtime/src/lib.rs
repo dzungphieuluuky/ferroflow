@@ -57,6 +57,7 @@ pub struct SamplerScratch {
     buf_a: Vec<f32>,
     buf_b: Vec<f32>,
     cond_inp: Vec<f32>,
+    vel: Vec<f32>,
     freqs: [f32; TIME_DIM / 2],
 }
 
@@ -75,6 +76,7 @@ impl SamplerScratch {
             buf_a: vec![0.0; max_batch * max_dim],
             buf_b: vec![0.0; max_batch * max_dim],
             cond_inp: vec![0.0; max_batch * in_dim],
+            vel: vec![0.0; max_batch * policy.chunk_dim],
             freqs: time_frequencies(),
         }
     }
@@ -139,29 +141,52 @@ impl FlowInferencePolicy {
     }
 
     #[inline]
-    fn forward_into(&self, batch: usize, sc: &mut SamplerScratch) {
-        let in_dim = self.chunk_dim + TIME_DIM + self.obs_dim;
-        sc.buf_a[..batch * in_dim].copy_from_slice(&sc.cond_inp[..batch * in_dim]);
+    fn forward_layers(
+        &self,
+        batch: usize,
+        input: &[f32],
+        out: &mut [f32],
+        buf_a: &mut [f32],
+        buf_b: &mut [f32],
+    ) {
+        assert!(
+            !self.layers.is_empty(),
+            "policy must have at least one layer"
+        );
         let last = self.layers.len() - 1;
+        if last == 0 {
+            let layer = &self.layers[0];
+            ferroflow_kernels::linear_into(input, &layer.w, &layer.b, out, false);
+            return;
+        }
         let mut a_is_src = true;
         for (li, layer) in self.layers.iter().enumerate() {
-            let (src, dst) = if a_is_src {
-                (
-                    &sc.buf_a[..batch * layer.in_dim],
-                    &mut sc.buf_b[..batch * layer.out_dim],
-                )
+            if li == 0 {
+                let dst = &mut buf_a[..batch * layer.out_dim];
+                ferroflow_kernels::linear_into(input, &layer.w, &layer.b, dst, true);
+                a_is_src = true;
+            } else if li == last {
+                let src = if a_is_src {
+                    &buf_a[..batch * layer.in_dim]
+                } else {
+                    &buf_b[..batch * layer.in_dim]
+                };
+                ferroflow_kernels::linear_into(src, &layer.w, &layer.b, out, false);
             } else {
-                (
-                    &sc.buf_b[..batch * layer.in_dim],
-                    &mut sc.buf_a[..batch * layer.out_dim],
-                )
-            };
-            ferroflow_kernels::linear_into(src, &layer.w, &layer.b, dst, li != last);
-            a_is_src = !a_is_src;
-        }
-        if !a_is_src {
-            let n = batch * self.chunk_dim;
-            sc.buf_a[..n].copy_from_slice(&sc.buf_b[..n]);
+                let (src, dst) = if a_is_src {
+                    (
+                        &buf_a[..batch * layer.in_dim],
+                        &mut buf_b[..batch * layer.out_dim],
+                    )
+                } else {
+                    (
+                        &buf_b[..batch * layer.in_dim],
+                        &mut buf_a[..batch * layer.out_dim],
+                    )
+                };
+                ferroflow_kernels::linear_into(src, &layer.w, &layer.b, dst, true);
+                a_is_src = !a_is_src;
+            }
         }
     }
 
@@ -180,11 +205,27 @@ impl FlowInferencePolicy {
             batch > 0 && k_steps > 0,
             "batch and sampling steps must be positive"
         );
+        assert!(
+            !self.layers.is_empty(),
+            "policy must have at least one layer"
+        );
         let cd = self.chunk_dim;
         let od = self.obs_dim;
         let in_dim = cd + TIME_DIM + od;
-        debug_assert!(sc.buf_a.len() >= batch * sc.max_dim);
-        debug_assert_eq!(out.len(), batch * cd);
+        assert!(
+            sc.buf_a.len() >= batch * sc.max_dim
+                && sc.buf_b.len() >= batch * sc.max_dim
+                && sc.cond_inp.len() >= batch * in_dim
+                && sc.vel.len() >= batch * cd,
+            "SamplerScratch too small for batch"
+        );
+        assert_eq!(obs.len(), batch * od, "obs slice length mismatch");
+        assert_eq!(
+            init_noise.len(),
+            batch * cd,
+            "init_noise slice length mismatch"
+        );
+        assert_eq!(out.len(), batch * cd, "out slice length mismatch");
         out.copy_from_slice(init_noise);
         let dt = 1.0 / k_steps as f32;
 
@@ -198,8 +239,14 @@ impl FlowInferencePolicy {
                 sc.cond_inp[base + cd + TIME_DIM..base + in_dim]
                     .copy_from_slice(&obs[k * od..(k + 1) * od]);
             }
-            self.forward_into(batch, sc);
-            for (o, &v) in out.iter_mut().zip(sc.buf_a[..batch * cd].iter()) {
+            self.forward_layers(
+                batch,
+                &sc.cond_inp[..batch * in_dim],
+                &mut sc.vel[..batch * cd],
+                &mut sc.buf_a,
+                &mut sc.buf_b,
+            );
+            for (o, &v) in out.iter_mut().zip(&sc.vel[..batch * cd]) {
                 *o += v * dt;
             }
         }
@@ -215,6 +262,17 @@ impl FlowInferencePolicy {
         sc: &mut SamplerScratch,
     ) -> Result<InferenceDecision, EngineError> {
         cfg.validate()?;
+        validate_model(self, 1)?;
+        let in_dim = self.chunk_dim + TIME_DIM + self.obs_dim;
+        if obs.len() != self.obs_dim
+            || init_noise.len() != self.chunk_dim
+            || out.len() != self.chunk_dim
+            || sc.buf_a.len() < sc.max_dim
+            || sc.buf_b.len() < sc.max_dim
+            || sc.cond_inp.len() < in_dim
+        {
+            return Err(EngineError::Layout);
+        }
         let t0 = Instant::now();
         let affordable = (cfg.budget_us / cfg.step_estimate_us).min(usize::MAX as u64) as usize;
         let chosen_k = affordable.clamp(cfg.min_k, cfg.max_k);
@@ -257,11 +315,17 @@ impl FlowInferencePolicy {
     }
 
     pub fn load_checkpoint(path: &Path) -> io::Result<Self> {
-        let data = std::fs::read(path)?;
+        use std::io::Read;
         let inv = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m);
-        if data.len() < 17 || &data[0..4] != MAGIC || data[4] != FORMAT_VER {
+        let mut file = std::fs::File::open(path)?;
+        let mut header = [0u8; 17];
+        file.read_exact(&mut header)
+            .map_err(|_| inv("invalid FFIF checkpoint header"))?;
+        if &header[0..4] != MAGIC || header[4] != FORMAT_VER {
             return Err(inv("invalid FFIF checkpoint header"));
         }
+        let mut data = Vec::from(header);
+        file.read_to_end(&mut data)?;
         let mut pos = 5usize;
         let read_u32 = |pos: &mut usize| -> io::Result<usize> {
             if *pos + 4 > data.len() {

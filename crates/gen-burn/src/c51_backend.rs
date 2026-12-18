@@ -230,7 +230,8 @@ pub fn run_burn_c51_cartpole_observed(
     let mut last_loss = 0.0f32;
     observe(&model, 0, update_count, last_loss);
     let mut episode_return = 0.;
-    let mut completed = Vec::new();
+    let mut completed_sum = 0.0_f64;
+    let mut completed_count = 0usize;
     for step in 0..cfg.total_steps {
         let fraction = step as f32 / cfg.total_steps as f32;
         let epsilon = cfg.start_epsilon + (cfg.end_epsilon - cfg.start_epsilon) * fraction.min(1.);
@@ -248,7 +249,8 @@ pub fn run_burn_c51_cartpole_observed(
         replay.push(&obs, &[action as f32], rew, &next, terminated);
         episode_return += rew;
         if terminated || truncated {
-            completed.push(episode_return);
+            completed_sum += f64::from(episode_return);
+            completed_count += 1;
             episode_return = 0.;
             obs = env.reset(&mut rng);
         } else {
@@ -271,10 +273,10 @@ pub fn run_burn_c51_cartpole_observed(
         update_count > 0,
         "replay training completed without an update"
     );
-    if completed.is_empty() {
+    if completed_count == 0 {
         0.
     } else {
-        completed.iter().sum::<f32>() / completed.len() as f32
+        (completed_sum / completed_count as f64) as f32
     }
 }
 

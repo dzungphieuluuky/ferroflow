@@ -185,7 +185,7 @@ pub fn bootstrap_confidence_interval(
         .map(|_| (0..x.len()).map(|_| x[r.index(x.len())]).sum::<f64>() / x.len() as f64)
         .collect();
     means.sort_unstable_by(f64::total_cmp);
-    let lo = ((1. - confidence) * 0.5 * replicates as f64) as usize;
+    let lo = (((1. - confidence) * 0.5 * replicates as f64) as usize).min((replicates - 1) / 2);
     Ok((means[lo], means[replicates - 1 - lo]))
 }
 /// Trapezoidal return AUC divided by interaction span.

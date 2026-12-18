@@ -28,9 +28,6 @@ pub struct UpdateHealth {
     pub entropy: Option<f32>,
     pub kl: Option<f32>,
 }
-fn norm<const D: usize>(x: Tensor<D>) -> f32 {
-    x.square().sum().into_scalar()
-}
 impl UpdateHealth {
     pub(crate) fn measure(
         actor: &[Linear],
@@ -42,13 +39,30 @@ impl UpdateHealth {
         clip: f32,
     ) -> Self {
         let norms = |layers: &[Linear]| {
-            let (mut params, mut grads) = (0., 0.);
+            let mut params: Option<Tensor<1>> = None;
+            let mut grads: Option<Tensor<1>> = None;
+            let add = |acc: &mut Option<Tensor<1>>, v: Tensor<1>| {
+                *acc = Some(match acc.take() {
+                    Some(cur) => cur + v,
+                    None => v,
+                });
+            };
             for l in layers {
                 let b = l.bias.as_ref().unwrap();
-                params += norm(l.weight.val().detach()) + norm(b.val().detach());
-                grads += norm(g.get::<2>(l.weight.id).unwrap()) + norm(g.get::<1>(b.id).unwrap());
+                add(
+                    &mut params,
+                    l.weight.val().detach().square().sum() + b.val().detach().square().sum(),
+                );
+                add(
+                    &mut grads,
+                    g.get::<2>(l.weight.id).unwrap().square().sum()
+                        + g.get::<1>(b.id).unwrap().square().sum(),
+                );
             }
-            (params.sqrt(), grads.sqrt())
+            (
+                params.map_or(0., |t| t.into_scalar::<f32>().sqrt()),
+                grads.map_or(0., |t| t.into_scalar::<f32>().sqrt()),
+            )
         };
         let (actor_norm, actor_grad) = norms(actor);
         let (critic_norm, critic_grad) = norms(critic);
@@ -100,7 +114,11 @@ pub struct BurnPpoBackend {
     model: Gaussian,
     optimizer: ModuleOptimizer,
     device: Device,
-    rollout: StdBackend,
+    obs_dim: usize,
+    act_dim: usize,
+    act_bound: Vec<f32>,
+    rollout: RefCell<StdBackend>,
+    dirty: std::cell::Cell<bool>,
     health: RefCell<Vec<UpdateHealth>>,
 }
 impl BurnPpoBackend {
@@ -119,19 +137,30 @@ impl BurnPpoBackend {
             log_std: Param::from_data(TensorData::new(vec![rollout.net.log_std], [1]), &device),
         }
         .train();
+        let obs_dim = rollout.obs_dim();
+        let act_dim = rollout.act_dim();
+        let act_bound = rollout.act_bound().to_vec();
         Self {
             model,
             optimizer: AdamConfig::new().with_epsilon(1e-5).init(),
             device,
-            rollout,
+            obs_dim,
+            act_dim,
+            act_bound,
+            rollout: RefCell::new(rollout),
+            dirty: std::cell::Cell::new(false),
             health: Default::default(),
         }
     }
     pub fn take_health(&self) -> Vec<UpdateHealth> {
         self.health.take()
     }
-    fn refresh(&mut self) {
-        let n = &mut self.rollout.net;
+    fn sync_rollout(&self) {
+        if !self.dirty.replace(false) {
+            return;
+        }
+        let mut rollout = self.rollout.borrow_mut();
+        let n = &mut rollout.net;
         for (net, m) in [
             (&mut n.actor, &self.model.actor),
             (&mut n.critic, &self.model.critic),
@@ -148,28 +177,33 @@ impl BurnPpoBackend {
 }
 impl PolicyBackend for BurnPpoBackend {
     fn obs_dim(&self) -> usize {
-        self.rollout.obs_dim()
+        self.obs_dim
     }
     fn act_dim(&self) -> usize {
-        self.rollout.act_dim()
+        self.act_dim
     }
     fn act_bound(&self) -> &[f32] {
-        self.rollout.act_bound()
+        &self.act_bound
     }
     fn act(&self, r: &mut Rng, x: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32) {
-        self.rollout.act(r, x)
+        self.sync_rollout();
+        self.rollout.borrow().act(r, x)
     }
     fn act_batch(&self, r: &mut Rng, x: &[f32], b: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        self.rollout.act_batch(r, x, b)
+        self.sync_rollout();
+        self.rollout.borrow().act_batch(r, x, b)
     }
     fn value(&self, x: &[f32]) -> f32 {
-        self.rollout.value(x)
+        self.sync_rollout();
+        self.rollout.borrow().value(x)
     }
     fn value_batch(&self, x: &[f32], b: usize) -> Vec<f32> {
-        self.rollout.value_batch(x, b)
+        self.sync_rollout();
+        self.rollout.borrow().value_batch(x, b)
     }
     fn log_std_mean(&self) -> f32 {
-        self.rollout.log_std_mean()
+        self.sync_rollout();
+        self.rollout.borrow().log_std_mean()
     }
     fn save_checkpoint(&self, _: &Path) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
@@ -260,7 +294,7 @@ impl PolicyBackend for BurnPpoBackend {
             .log_std
             .clone()
             .map(|x| x.clamp(-4., 1.).detach().require_grad());
-        self.refresh();
+        self.dirty.set(true);
         UpdateStats {
             pg_loss: report.actor,
             vf_loss: vf.into_scalar(),
@@ -306,10 +340,12 @@ fn a2c_unclipped_update_keeps_gradient_when_ppo_clips() {
     );
     let b = ppo.ppo_update(&batch, &params);
     assert!(a.pg_loss.is_finite() && b.pg_loss.is_finite());
-    let distance = a2c.rollout.net.actor.layers[0]
+    a2c.sync_rollout();
+    ppo.sync_rollout();
+    let distance = a2c.rollout.borrow().net.actor.layers[0]
         .w
         .iter()
-        .zip(&ppo.rollout.net.actor.layers[0].w)
+        .zip(&ppo.rollout.borrow().net.actor.layers[0].w)
         .map(|(x, y)| (x - y).abs())
         .sum::<f32>();
     assert!(distance > 1e-8, "A2C should update when PPO is clipped");
@@ -356,9 +392,11 @@ fn gaussian_updates_match_native() {
             ] {
                 assert!((a - b).abs() < 1e-4, "{a} vs {b}");
             }
+            burn.sync_rollout();
+            let burn_rollout = burn.rollout.borrow();
             for (n, b) in [
-                (&native.net.actor, &burn.rollout.net.actor),
-                (&native.net.critic, &burn.rollout.net.critic),
+                (&native.net.actor, &burn_rollout.net.actor),
+                (&native.net.critic, &burn_rollout.net.critic),
             ] {
                 for (l, r) in n.layers.iter().zip(&b.layers) {
                     for (a, b) in l.w.iter().chain(&l.b).zip(r.w.iter().chain(&r.b)) {
