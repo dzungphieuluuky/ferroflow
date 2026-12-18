@@ -213,6 +213,12 @@ PE-53 review follow-up on perf/PE-53-health-speed. Bprev 7fe236c with EXP-050 wo
 
 PE-53 review passed on Colab CPU, Intel Xeon 2.20 GHz, Linux 6.6.159+ x86_64. Workspace 101, Burn CPU RL 56 plus two health example tests and native exact-cpu,ppo-scratch 63 passed. Formatting and strict Clippy passed. The VRPI test detected skipped hidden-row compaction. The RND test detected the former post-step mean. Public novelty_mean now uses pre-step observations and predictor weights. The FPO clock matched the direct formula. Replaying `python3 scripts/pe53_health.py artifacts/runs/pe53 /tmp` rejected the stale EXP-047 status and reproduced both archived CSVs after correction. No new speed measurement. Test manifests and rollback snapshot are under artifacts/runs/pe53-review.
 
+### PE-54 Algorithm correctness audit (perf/PE-54-algorithm-audit)
+
+Claimed at Bprev f86cd995d04032b24a9158b20166c22a70adf4ef, prior EXP-050. Hypothesis — native, Burn CPU and reference algorithms satisfy their numerical and rollout contracts. W0–W7 component checks, primary metric zero failed assertions including independent checks. Run workspace and optional CPU suites on hash-verified Colab CPU, inspect updates and report missing evidence separately.
+
+EXP-051 **FAIL**. [CPU audit and reproduction](docs/pe54-audit.md) records five findings despite green standard suites. Workspace 101 (79 Colab, 22 local AMD Ryzen 7), Burn CPU 56 plus two example tests, native optional configurations 63 and 64 passed. No algorithm changes. GPU and MuJoCo remain unverified.
+
 ### PE-55 Audit fixes (perf/PE-55-audit-fixes)
 
 EXP-052 **ACCEPT** for W2/W3/W5/W6/W7 CPU component correctness. Bprev f86cd995d04032b24a9158b20166c22a70adf4ef, PE-54 audit EXP-051. Hypothesis — bounding PPO log ratios at 20, matching DPPO sampling to its scored variance and checking reductions, checkpoints, budgets and CLI inputs eliminate audit failures. Target zero. All 13 CPU stress tests and three CLI tests failed before and passed after. Both missing Burn workflow paths matched locally. DPPO now adds noise at the final step. Partial vector steps and partial FPO rollouts fail before collection.
