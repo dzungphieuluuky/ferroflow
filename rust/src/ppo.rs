@@ -12,6 +12,7 @@ use std::time::Instant;
 /// Preallocated reusable minibatch gather buffers (0 allocations per minibatch update).
 struct MinibatchScratch {
     obs: Vec<f32>,
+    critic_obs: Vec<f32>,
     act: Vec<f32>,
     logp: Vec<f32>,
     val: Vec<f32>,
@@ -20,9 +21,14 @@ struct MinibatchScratch {
 }
 
 impl MinibatchScratch {
-    fn new(cap: usize, od: usize, ad: usize) -> Self {
+    fn new(cap: usize, od: usize, cod: usize, ad: usize, asymmetric: bool) -> Self {
         Self {
             obs: vec![0.0; cap * od],
+            critic_obs: if asymmetric {
+                vec![0.0; cap * cod]
+            } else {
+                Vec::new()
+            },
             act: vec![0.0; cap * ad],
             logp: vec![0.0; cap],
             val: vec![0.0; cap],
@@ -48,6 +54,8 @@ pub struct Config {
     pub max_grad_norm: f32,
     pub clip_vloss: bool,
     pub target_kl: Option<f32>,
+    /// RSL-RL KL-adaptive learning rate target; overrides linear LR decay when set.
+    pub desired_kl: Option<f32>,
     pub norm_obs: bool,
     pub norm_reward: bool,
     pub ortho_init: bool,
@@ -73,6 +81,7 @@ impl Default for Config {
             max_grad_norm: 0.5,
             clip_vloss: false,
             target_kl: Some(0.02),
+            desired_kl: None,
             norm_obs: false,
             norm_reward: true,
             ortho_init: false,
@@ -114,6 +123,7 @@ impl Config {
             || !self.max_grad_norm.is_finite()
             || self.max_grad_norm < 0.0
             || self.target_kl.is_some_and(|v| !v.is_finite() || v <= 0.0)
+            || self.desired_kl.is_some_and(|v| !v.is_finite() || v <= 0.0)
         {
             return Err("PPO hyperparameters must be finite and within supported ranges".into());
         }
@@ -202,7 +212,16 @@ pub fn bench_single_env(env: &mut dyn Env, steps: usize, seed: u64) -> (f64, f64
 
 pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
     let mut rng = Rng::new(cfg.seed);
-    let mut backend = if cfg.ortho_init {
+    let mut backend = if env.critic_obs_dim() != env.obs_dim() {
+        StdBackend::new_asymmetric(
+            &mut rng,
+            env.obs_dim(),
+            env.critic_obs_dim(),
+            env.act_dim(),
+            env.act_bound(),
+            cfg.ortho_init,
+        )
+    } else if cfg.ortho_init {
         StdBackend::new_orthogonal(&mut rng, env.obs_dim(), env.act_dim(), env.act_bound())
     } else {
         StdBackend::new(&mut rng, env.obs_dim(), env.act_dim(), env.act_bound())
@@ -224,7 +243,16 @@ pub fn run_with_backend<B: PolicyBackend>(
 // cfg.total_steps counts env steps across all envs.
 pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv) -> f32 {
     let mut rng = Rng::new(cfg.seed);
-    let mut backend = if cfg.ortho_init {
+    let mut backend = if venv.critic_obs_dim() != venv.obs_dim() {
+        StdBackend::new_asymmetric(
+            &mut rng,
+            venv.obs_dim(),
+            venv.critic_obs_dim(),
+            venv.act_dim(),
+            venv.act_bound(),
+            cfg.ortho_init,
+        )
+    } else if cfg.ortho_init {
         StdBackend::new_orthogonal(&mut rng, venv.obs_dim(), venv.act_dim(), venv.act_bound())
     } else {
         StdBackend::new(&mut rng, venv.obs_dim(), venv.act_dim(), venv.act_bound())
@@ -361,10 +389,16 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
     mut intrinsic: Option<&mut IntrinsicRewardHook<'_>>,
 ) -> f32 {
     let (od, ad, n_envs) = envs.shape();
+    let cod = envs.critic_obs_dim();
     cfg.validate(n_envs)
         .unwrap_or_else(|e| panic!("invalid PPO config: {e}"));
     let single = envs.single();
     assert_eq!(backend.obs_dim(), od, "backend obs dim mismatch");
+    assert_eq!(
+        backend.critic_obs_dim(),
+        cod,
+        "backend critic obs dim mismatch"
+    );
     assert_eq!(backend.act_dim(), ad, "backend act dim mismatch");
     if let Some(p) = &cfg.load_checkpoint {
         backend
@@ -372,11 +406,20 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
             .expect("load checkpoint");
     }
     let (mut rollout, mut obs) = Collector::start(envs, rng);
+    let asymmetric = rollout.critic_obs.is_some();
+    let mut critic_obs = rollout.critic_obs.clone();
     let mut obs_norm = cfg.norm_obs.then(|| crate::env::ObsNormalizer::new(od));
+    let mut critic_obs_norm =
+        (cfg.norm_obs && asymmetric).then(|| crate::env::ObsNormalizer::new(cod));
     if let Some(norm) = &mut obs_norm {
         norm.update(&obs);
         obs = norm.normalize(&obs);
         backend.sync_obs_norm(norm);
+    }
+    if let (Some(norm), Some(co)) = (&mut critic_obs_norm, &mut critic_obs) {
+        norm.update(co);
+        *co = norm.normalize(co);
+        backend.sync_critic_obs_norm(norm);
     }
     let full_batch = cfg.rollout_steps * n_envs;
     if a2c {
@@ -391,10 +434,17 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
     }
     let total_iters = (cfg.total_steps / n_envs).div_ceil(cfg.rollout_steps);
     let mut global = 0usize;
+    let mut adaptive_lr = cfg.lr;
     let mut rew_norm = RewardNormalizer::new(n_envs, cfg.gamma);
     let mut storage =
         TrajectoryStorage::new(RolloutShape::new(cfg.rollout_steps, n_envs, od, ad).unwrap());
-    let mut mb_scratch = MinibatchScratch::new(cfg.minibatch.min(full_batch), od, ad);
+    let mut critic_obs_storage = if asymmetric {
+        vec![0.0f32; full_batch * cod]
+    } else {
+        Vec::new()
+    };
+    let mut mb_scratch =
+        MinibatchScratch::new(cfg.minibatch.min(full_batch), od, cod, ad, asymmetric);
     let mut order: Vec<usize> = (0..full_batch).collect();
     let (mut logps, mut vals) = (vec![0.], vec![0.]);
     let start = Instant::now();
@@ -407,6 +457,9 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
             // Only the final partial rollout changes shape; full updates reuse scratch.
             storage =
                 TrajectoryStorage::new(RolloutShape::new(steps_per_env, n_envs, od, ad).unwrap());
+            if asymmetric {
+                critic_obs_storage.resize(batch * cod, 0.0);
+            }
         }
         if order.len() != batch {
             order.clear();
@@ -415,7 +468,15 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
         for step in 0..steps_per_env {
             // Scalar backends may implement act and act_batch differently.
             let actions;
-            if single {
+            if let Some(co) = &critic_obs {
+                if single {
+                    (actions, logps[0], _, vals[0]) = backend.act_asymmetric(rng, &obs, co);
+                } else {
+                    (actions, logps, vals) = backend.act_batch_asymmetric(rng, &obs, co, n_envs);
+                }
+                let base = step * n_envs * cod;
+                critic_obs_storage[base..base + n_envs * cod].copy_from_slice(co);
+            } else if single {
                 (actions, logps[0], _, vals[0]) = backend.act(rng, &obs);
             } else {
                 (actions, logps, vals) = backend.act_batch(rng, &obs, n_envs);
@@ -448,17 +509,39 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
                     *r = rew_norm.normalize(i, *r, rollout.dones[i] == 1.);
                 }
             }
-            for (i, last) in &rollout.timeouts {
-                let v = if let Some(norm) = &obs_norm {
-                    backend.value(&norm.normalize(last))
-                } else {
-                    backend.value(last)
-                };
-                rollout.rewards[*i] += cfg.gamma * v;
+            if asymmetric {
+                for (i, last) in &rollout.critic_timeouts {
+                    let v = if let Some(norm) = &critic_obs_norm {
+                        backend.value(&norm.normalize(last))
+                    } else {
+                        backend.value(last)
+                    };
+                    rollout.rewards[*i] += cfg.gamma * v;
+                }
+            } else {
+                for (i, last) in &rollout.timeouts {
+                    let v = if let Some(norm) = &obs_norm {
+                        backend.value(&norm.normalize(last))
+                    } else {
+                        backend.value(last)
+                    };
+                    rollout.rewards[*i] += cfg.gamma * v;
+                }
             }
             if let Some(norm) = &mut obs_norm {
                 norm.update(&next);
                 next = norm.normalize(&next);
+            }
+            if asymmetric {
+                let mut next_co = rollout
+                    .critic_obs
+                    .clone()
+                    .expect("asymmetric env must provide critic_obs");
+                if let Some(norm) = &mut critic_obs_norm {
+                    norm.update(&next_co);
+                    next_co = norm.normalize(&next_co);
+                }
+                critic_obs = Some(next_co);
             }
             storage
                 .write_step(
@@ -474,10 +557,11 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
             global += n_envs;
             obs = next;
         }
+        let val_obs = critic_obs.as_deref().unwrap_or(&obs);
         let last_values = if single {
-            vec![backend.value(&obs)]
+            vec![backend.value(val_obs)]
         } else {
-            backend.value_batch(&obs, n_envs)
+            backend.value_batch(val_obs, n_envs)
         };
         storage
             .compute_gae(&last_values, cfg.gamma, cfg.gae_lambda)
@@ -494,10 +578,12 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
         }
         let lr_now = if a2c {
             cfg.lr
+        } else if cfg.desired_kl.is_some() {
+            adaptive_lr
         } else {
             cfg.lr * (1.0 - iter as f32 / total_iters as f32)
         };
-        let params = PpoUpdateParams {
+        let mut params = PpoUpdateParams {
             a2c,
             lr: lr_now,
             clip: cfg.clip,
@@ -514,7 +600,18 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
             while start_idx != batch {
                 let end = start_idx.saturating_add(cfg.minibatch).min(batch);
                 let mb = &order[start_idx..end];
-                let st = update_minibatch(backend, &storage, &mut mb_scratch, mb, &params);
+                let st = update_minibatch(
+                    backend,
+                    &storage,
+                    if asymmetric {
+                        Some((&critic_obs_storage, cod))
+                    } else {
+                        None
+                    },
+                    &mut mb_scratch,
+                    mb,
+                    &params,
+                );
                 if CHECK_FINITE {
                     assert!(
                         [st.pg_loss, st.vf_loss, st.entropy, st.approx_kl]
@@ -522,6 +619,16 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
                             .all(|v| v.is_finite()),
                         "nonfinite PPO update"
                     );
+                }
+                if let Some(dkl) = cfg.desired_kl {
+                    if !a2c {
+                        if st.approx_kl > dkl * 2.0 {
+                            adaptive_lr = (adaptive_lr / 1.5).max(1e-5);
+                        } else if st.approx_kl < dkl * 0.5 && st.approx_kl > 0.0 {
+                            adaptive_lr = (adaptive_lr * 1.5).min(1e-2);
+                        }
+                        params.lr = adaptive_lr;
+                    }
                 }
                 kl_sum += st.approx_kl;
                 mb_count += 1;
@@ -535,6 +642,9 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
         }
         if let Some(norm) = &obs_norm {
             backend.sync_obs_norm(norm);
+        }
+        if let Some(norm) = &critic_obs_norm {
+            backend.sync_critic_obs_norm(norm);
         }
         observe(backend, global, rollout.average());
         if iter % 10 == 9 || iter + 1 == total_iters {
@@ -578,6 +688,7 @@ pub(crate) fn shuffle(v: &mut [usize], rng: &mut Rng) {
 fn update_minibatch<B: PolicyBackend>(
     backend: &mut B,
     st: &TrajectoryStorage,
+    critic_obs: Option<(&[f32], usize)>,
     sc: &mut MinibatchScratch,
     mb: &[usize],
     params: &PpoUpdateParams,
@@ -587,6 +698,9 @@ fn update_minibatch<B: PolicyBackend>(
     let ad = st.shape.act_dim;
     for (k, &i) in mb.iter().enumerate() {
         sc.obs[k * od..(k + 1) * od].copy_from_slice(&st.obs[i * od..(i + 1) * od]);
+        if let Some((co, cod)) = critic_obs {
+            sc.critic_obs[k * cod..(k + 1) * cod].copy_from_slice(&co[i * cod..(i + 1) * cod]);
+        }
         sc.act[k * ad..(k + 1) * ad].copy_from_slice(&st.act[i * ad..(i + 1) * ad]);
         sc.logp[k] = st.logp[i];
         sc.val[k] = st.val[i];
@@ -606,9 +720,15 @@ fn update_minibatch<B: PolicyBackend>(
             *a = (*a - mean_a) / std_a;
         }
     }
+    let critic_slice = if let Some((_, cod)) = critic_obs {
+        &sc.critic_obs[..b * cod]
+    } else {
+        &sc.obs[..b * od]
+    };
     let batch = PpoBatch {
         batch_size: b,
         obs: &sc.obs[..b * od],
+        critic_obs: critic_slice,
         act: &sc.act[..b * ad],
         old_logp: &sc.logp[..b],
         old_val: &sc.val[..b],
@@ -808,6 +928,7 @@ mod tests {
         let batch = PpoBatch {
             batch_size: 2,
             obs: &obs,
+            critic_obs: &obs,
             act: &act,
             old_logp: &logp,
             old_val: &val,
@@ -994,5 +1115,117 @@ mod trainer_contract {
             assert!(!p.a2c);
             assert_eq!(ret, [3.5; 2]);
         }
+    }
+
+    #[test]
+    fn rslrl_adaptive_kl_lr_scales_up_and_down_within_bounds() {
+        struct FixedKlBackend(f32, Vec<f32>);
+        impl PolicyBackend for FixedKlBackend {
+            fn obs_dim(&self) -> usize {
+                1
+            }
+            fn act_dim(&self) -> usize {
+                1
+            }
+            fn act_bound(&self) -> &[f32] {
+                &[1.]
+            }
+            fn act(&self, _: &mut Rng, _: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32) {
+                (vec![0.], 0., vec![0.], 0.)
+            }
+            fn act_batch(
+                &self,
+                _: &mut Rng,
+                _: &[f32],
+                b: usize,
+            ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+                (vec![0.; b], vec![0.; b], vec![0.; b])
+            }
+            fn value(&self, _: &[f32]) -> f32 {
+                0.
+            }
+            fn value_batch(&self, _: &[f32], b: usize) -> Vec<f32> {
+                vec![0.; b]
+            }
+            fn ppo_update(&mut self, _: &PpoBatch<'_>, p: &PpoUpdateParams) -> UpdateStats {
+                self.1.push(p.lr);
+                UpdateStats {
+                    approx_kl: self.0,
+                    ..Default::default()
+                }
+            }
+            fn log_std_mean(&self) -> f32 {
+                0.
+            }
+            fn save_checkpoint(&self, _: &Path) -> std::io::Result<()> {
+                unreachable!()
+            }
+            fn load_checkpoint(&mut self, _: &Path) -> std::io::Result<()> {
+                unreachable!()
+            }
+        }
+        let cfg = Config {
+            total_steps: 4,
+            rollout_steps: 2,
+            minibatch: 2,
+            epochs: 2,
+            lr: 1e-3,
+            desired_kl: Some(0.01),
+            target_kl: None,
+            norm_reward: false,
+            ..Default::default()
+        };
+        // High KL (> 2 * 0.01) shrinks LR by 1.5x per minibatch.
+        let mut rng = Rng::new(1);
+        let mut hi = FixedKlBackend(0.05, Vec::new());
+        let mut env = VecEnv::new(vec![Box::new(OneStep(Arc::new(AtomicUsize::new(0))))]);
+        run_vec_observed(&cfg, &mut env, &mut hi, &mut rng, |_, _, _| {});
+        assert!(hi.1.len() == 4 && hi.1[1] < hi.1[0] && hi.1[3] < hi.1[2]);
+        // Low nonzero KL (< 0.5 * 0.01) grows LR by 1.5x per minibatch.
+        let mut lo = FixedKlBackend(0.001, Vec::new());
+        run_vec_observed(&cfg, &mut env, &mut lo, &mut rng, |_, _, _| {});
+        assert!(lo.1.len() == 4 && lo.1[1] > lo.1[0] && lo.1[3] > lo.1[2]);
+    }
+
+    #[test]
+    fn asymmetric_privileged_critic_runs_and_roundtrips_checkpoint() {
+        use crate::env::PrivilegedPendulum;
+        let envs: Vec<Box<dyn Env>> = (0..4)
+            .map(|_| Box::new(PrivilegedPendulum::new(32)) as Box<dyn Env>)
+            .collect();
+        let mut venv = VecEnv::new(envs);
+        assert_eq!(venv.obs_dim(), 2);
+        assert_eq!(venv.critic_obs_dim(), 3);
+        let cfg = Config {
+            seed: 7,
+            total_steps: 256,
+            rollout_steps: 32,
+            minibatch: 32,
+            epochs: 2,
+            norm_obs: true,
+            ortho_init: true,
+            desired_kl: Some(0.01),
+            ..Default::default()
+        };
+        let mut rng = Rng::new(cfg.seed);
+        let mut backend = StdBackend::new_asymmetric(
+            &mut rng,
+            venv.obs_dim(),
+            venv.critic_obs_dim(),
+            venv.act_dim(),
+            venv.act_bound(),
+            cfg.ortho_init,
+        );
+        let ret = run_vec_with_backend(&cfg, &mut venv, &mut backend, &mut rng);
+        assert!(ret.is_finite());
+        assert!(backend.obs_norm.is_some());
+        assert!(backend.critic_obs_norm.is_some());
+        let path = std::env::temp_dir().join(format!("ff-asym-{}.bin", std::process::id()));
+        backend.save_checkpoint(&path).unwrap();
+        let mut loaded = StdBackend::new_asymmetric(&mut rng, 2, 3, 1, vec![2.], false);
+        loaded.load_checkpoint(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.obs_dim(), 2);
+        assert_eq!(loaded.critic_obs_dim(), 3);
     }
 }

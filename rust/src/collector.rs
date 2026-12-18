@@ -16,6 +16,12 @@ impl Envs<'_> {
             Self::Batch(e, _) => (e.obs_dim(), e.act_dim(), e.num_envs()),
         }
     }
+    pub fn critic_obs_dim(&self) -> usize {
+        match self {
+            Self::Single(e) => e.critic_obs_dim(),
+            Self::Batch(e, _) => e.critic_obs_dim(),
+        }
+    }
     pub fn bounds(&self) -> Vec<f32> {
         match self {
             Self::Single(e) => e.act_bound(),
@@ -43,12 +49,20 @@ pub(crate) struct Collector<'a> {
     pub rewards: Vec<f32>,
     pub dones: Vec<f32>,
     pub timeouts: Vec<(usize, Vec<f32>)>,
+    pub critic_obs: Option<Vec<f32>>,
+    pub critic_timeouts: Vec<(usize, Vec<f32>)>,
 }
 impl<'a> Collector<'a> {
     pub fn start(mut envs: Envs<'a>, rng: &mut Rng) -> (Self, Vec<f32>) {
-        let (n, obs) = match &mut envs {
-            Envs::Single(e) => (1, e.reset(rng)),
-            Envs::Batch(e, _) => (e.num_envs(), e.reset_all(rng)),
+        let (n, obs, critic_obs) = match &mut envs {
+            Envs::Single(e) => {
+                let o = e.reset(rng);
+                (1, o, e.critic_obs())
+            }
+            Envs::Batch(e, _) => {
+                let (o, co) = e.reset_all_with_critic(rng);
+                (e.num_envs(), o, co)
+            }
         };
         (
             Self {
@@ -58,6 +72,8 @@ impl<'a> Collector<'a> {
                 rewards: vec![0.; n],
                 dones: vec![0.; n],
                 timeouts: Vec::new(),
+                critic_obs,
+                critic_timeouts: Vec::new(),
             },
             obs,
         )
@@ -83,27 +99,32 @@ impl<'a> Collector<'a> {
                 self.rewards[0] = r;
                 self.dones[0] = if terminated || truncated { 1. } else { 0. };
                 self.timeouts.clear();
-                if terminated || truncated {
+                self.critic_timeouts.clear();
+                let next_o = if terminated || truncated {
                     if truncated && !terminated {
+                        if let Some(co) = env.critic_obs() {
+                            self.critic_timeouts.push((0, co));
+                        }
                         self.timeouts.push((0, last));
                     }
                     env.reset(rng)
                 } else {
                     last
-                }
+                };
+                self.critic_obs = env.critic_obs();
+                next_o
             }
             Envs::Batch(env, parallel) => {
-                let (next, rewards, dones, timeouts) = if *parallel {
-                    env.step_batch_par_ex(actions, rng)
-                } else {
-                    env.step_batch_ex(actions, rng)
-                };
+                let ((next, rewards, dones, timeouts), next_crit, trunc_crit) =
+                    env.step_batch_with_critic(actions, rng, *parallel);
                 if let Some((rb, obs)) = replay {
                     rb.push_vector(obs, actions, &rewards, &next, &dones, &timeouts);
                 }
                 self.rewards = rewards;
                 self.dones = dones;
                 self.timeouts = timeouts;
+                self.critic_obs = next_crit;
+                self.critic_timeouts = trunc_crit;
                 next
             }
         };

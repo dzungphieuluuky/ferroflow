@@ -28,6 +28,7 @@ pub(crate) fn ppo_surrogate(log_ratio: f32, adv: f32, clip: f32) -> (f32, f32, f
 pub struct PpoBatch<'a> {
     pub batch_size: usize,
     pub obs: &'a [f32],
+    pub critic_obs: &'a [f32],
     pub act: &'a [f32],
     pub old_logp: &'a [f32],
     pub old_val: &'a [f32],
@@ -57,16 +58,37 @@ pub struct UpdateStats {
 
 pub trait PolicyBackend {
     fn obs_dim(&self) -> usize;
+    fn critic_obs_dim(&self) -> usize {
+        self.obs_dim()
+    }
     fn act_dim(&self) -> usize;
     fn act_bound(&self) -> &[f32];
     fn act(&self, rng: &mut Rng, obs: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32);
+    fn act_asymmetric(
+        &self,
+        rng: &mut Rng,
+        obs: &[f32],
+        _critic_obs: &[f32],
+    ) -> (Vec<f32>, f32, Vec<f32>, f32) {
+        self.act(rng, obs)
+    }
     fn act_batch(&self, rng: &mut Rng, obs: &[f32], batch: usize)
         -> (Vec<f32>, Vec<f32>, Vec<f32>);
+    fn act_batch_asymmetric(
+        &self,
+        rng: &mut Rng,
+        obs: &[f32],
+        _critic_obs: &[f32],
+        batch: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        self.act_batch(rng, obs, batch)
+    }
     fn value(&self, obs: &[f32]) -> f32;
     fn value_batch(&self, obs: &[f32], batch: usize) -> Vec<f32>;
     fn ppo_update(&mut self, batch: &PpoBatch<'_>, params: &PpoUpdateParams) -> UpdateStats;
     fn log_std_mean(&self) -> f32;
     fn sync_obs_norm(&mut self, _norm: &crate::env::ObsNormalizer) {}
+    fn sync_critic_obs_norm(&mut self, _norm: &crate::env::ObsNormalizer) {}
     fn save_checkpoint(&self, path: &Path) -> io::Result<()>;
     fn load_checkpoint(&mut self, path: &Path) -> io::Result<()>;
 }
@@ -115,6 +137,7 @@ pub struct StdBackend {
     pub net: ActorCritic,
     pub adam_t: f32,
     pub obs_norm: Option<crate::env::ObsNormalizer>,
+    pub critic_obs_norm: Option<crate::env::ObsNormalizer>,
     #[cfg(feature = "ppo-scratch")]
     ppo_scratch: Option<PpoScratch>,
     #[cfg(feature = "gemm-diagnostics")]
@@ -146,11 +169,30 @@ impl StdBackend {
         ))
     }
 
+    pub fn new_asymmetric(
+        rng: &mut Rng,
+        obs_dim: usize,
+        critic_obs_dim: usize,
+        act_dim: usize,
+        act_bound: Vec<f32>,
+        ortho_init: bool,
+    ) -> Self {
+        Self::from_net(ActorCritic::new_asymmetric(
+            rng,
+            obs_dim,
+            critic_obs_dim,
+            act_dim,
+            act_bound,
+            ortho_init,
+        ))
+    }
+
     fn from_net(net: ActorCritic) -> Self {
         StdBackend {
             net,
             adam_t: 1.0,
             obs_norm: None,
+            critic_obs_norm: None,
             #[cfg(feature = "ppo-scratch")]
             ppo_scratch: None,
             #[cfg(feature = "gemm-diagnostics")]
@@ -164,6 +206,10 @@ impl StdBackend {
 impl PolicyBackend for StdBackend {
     fn obs_dim(&self) -> usize {
         self.net.actor.layers[0].in_dim
+    }
+
+    fn critic_obs_dim(&self) -> usize {
+        self.net.critic.layers[0].in_dim
     }
 
     fn act_dim(&self) -> usize {
@@ -180,6 +226,17 @@ impl PolicyBackend for StdBackend {
         self.net.act(rng, obs)
     }
 
+    fn act_asymmetric(
+        &self,
+        rng: &mut Rng,
+        obs: &[f32],
+        critic_obs: &[f32],
+    ) -> (Vec<f32>, f32, Vec<f32>, f32) {
+        #[cfg(feature = "gemm-diagnostics")]
+        let _gemm_scope = crate::mlp::GemmScope::new(self.gemm_rollout);
+        self.net.act_asymmetric(rng, obs, critic_obs)
+    }
+
     fn act_batch(
         &self,
         rng: &mut Rng,
@@ -191,10 +248,22 @@ impl PolicyBackend for StdBackend {
         self.net.act_batch(rng, obs, batch)
     }
 
+    fn act_batch_asymmetric(
+        &self,
+        rng: &mut Rng,
+        obs: &[f32],
+        critic_obs: &[f32],
+        batch: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        #[cfg(feature = "gemm-diagnostics")]
+        let _gemm_scope = crate::mlp::GemmScope::new(self.gemm_rollout);
+        self.net.act_batch_asymmetric(rng, obs, critic_obs, batch)
+    }
+
     fn value(&self, obs: &[f32]) -> f32 {
         #[cfg(feature = "gemm-diagnostics")]
         let _gemm_scope = crate::mlp::GemmScope::new(self.gemm_rollout);
-        self.net.mean_value(obs).1
+        self.net.value_only(obs)
     }
 
     fn value_batch(&self, obs: &[f32], batch: usize) -> Vec<f32> {
@@ -279,14 +348,14 @@ impl PolicyBackend for StdBackend {
             .backward_with_scratch(batch.obs, b, grad_raw, &mut scratch.actor);
 
         #[cfg(not(feature = "ppo-scratch"))]
-        let (vals, vacts) = self.net.critic.forward(batch.obs, b);
+        let (vals, vacts) = self.net.critic.forward(batch.critic_obs, b);
         #[cfg(not(feature = "ppo-scratch"))]
         let mut grad_v = vec![0.0f32; b];
         #[cfg(feature = "ppo-scratch")]
         let vals = self
             .net
             .critic
-            .forward_with_scratch(batch.obs, b, &mut scratch.critic);
+            .forward_with_scratch(batch.critic_obs, b, &mut scratch.critic);
         #[cfg(feature = "ppo-scratch")]
         let grad_v = &mut scratch.grad_v[..b];
         let mut vf_loss_sum = 0.0f32;
@@ -317,7 +386,7 @@ impl PolicyBackend for StdBackend {
         #[cfg(feature = "ppo-scratch")]
         self.net
             .critic
-            .backward_with_scratch(batch.obs, b, grad_v, &mut scratch.critic);
+            .backward_with_scratch(batch.critic_obs, b, grad_v, &mut scratch.critic);
 
         if params.max_grad_norm > 0.0 {
             self.net.clip_grad_norm(params.max_grad_norm);
@@ -341,18 +410,29 @@ impl PolicyBackend for StdBackend {
         self.obs_norm = Some(norm.clone());
     }
 
+    fn sync_critic_obs_norm(&mut self, norm: &crate::env::ObsNormalizer) {
+        self.critic_obs_norm = Some(norm.clone());
+    }
+
     fn save_checkpoint(&self, path: &Path) -> io::Result<()> {
         crate::checkpoint::save(&self.net, self.adam_t, path)
     }
 
     fn load_checkpoint(&mut self, path: &Path) -> io::Result<()> {
         let od = self.obs_dim();
+        let cod = self.critic_obs_dim();
         let ad = self.act_dim();
         let (loaded, t) = crate::checkpoint::load(path)?;
         if loaded.actor.layers[0].in_dim != od {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "checkpoint obs dim mismatch",
+            ));
+        }
+        if loaded.critic.layers[0].in_dim != cod {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint critic obs dim mismatch",
             ));
         }
         if loaded.actor.layers.last().unwrap().out_dim != ad {
@@ -395,6 +475,7 @@ mod phase_tests {
             let batch = PpoBatch {
                 batch_size: 64,
                 obs: &obs,
+                critic_obs: &obs,
                 act: &actions,
                 old_logp: &logp,
                 old_val: &val,
@@ -437,6 +518,7 @@ mod ppo_scratch_tests {
             let batch = PpoBatch {
                 batch_size: b,
                 obs: &obs,
+                critic_obs: &obs,
                 act: &actions,
                 old_logp: &logp,
                 old_val: &val,
@@ -474,6 +556,7 @@ fn extreme_ppo_ratio() {
         &PpoBatch {
             batch_size: 1,
             obs: &[0.],
+            critic_obs: &[0.],
             act: &act,
             old_logp: &[logp[0] - 100.],
             old_val: &val,
@@ -512,6 +595,7 @@ fn per_dim_log_std_updates_independently() {
         &PpoBatch {
             batch_size: 1,
             obs: &obs,
+            critic_obs: &obs,
             act: &act,
             old_logp: &[logp],
             old_val: &[0.],

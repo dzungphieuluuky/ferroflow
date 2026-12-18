@@ -53,6 +53,9 @@ fn boxed_env(name: &str) -> Box<dyn Env> {
     if name == "pendulum" {
         return Box::new(Pendulum::new(200));
     }
+    if name == "privileged_pendulum" {
+        return Box::new(ferroflow::env::PrivilegedPendulum::new(200));
+    }
     #[cfg(not(feature = "mujoco"))]
     panic!("{name} env needs build with --features mujoco");
     #[cfg(feature = "mujoco")]
@@ -92,6 +95,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--algo",
     "--bench",
     "--cfm-weight",
+    "--desired-kl",
     "--ent-coef",
     "--env",
     "--envs",
@@ -171,6 +175,14 @@ fn main() {
             .expect("--target-kl requires a finite positive value");
         cfg.target_kl = Some(value);
     }
+    if let Some(s) = arg_value("--desired-kl") {
+        let value = s
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.)
+            .expect("--desired-kl requires a finite positive value");
+        cfg.desired_kl = Some(value);
+    }
     cfg.load_checkpoint = arg_value("--load");
     cfg.save_checkpoint = arg_value("--save");
     let algo = arg_value("--algo").unwrap_or_else(|| "ppo".to_string());
@@ -187,7 +199,7 @@ fn main() {
     } else {
         matches!(
             env_name.as_str(),
-            "pendulum" | "hopper" | "halfcheetah" | "walker2d" | "ant"
+            "pendulum" | "privileged_pendulum" | "hopper" | "halfcheetah" | "walker2d" | "ant"
         )
     };
     assert!(valid_env, "invalid --env {env_name} for --algo {algo}");

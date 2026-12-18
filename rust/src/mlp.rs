@@ -1015,22 +1015,44 @@ impl ActorCritic {
         act_dim: usize,
         act_bound: Vec<f32>,
     ) -> Self {
-        let hidden_gain = 2.0f32.sqrt();
+        Self::new_asymmetric(rng, obs_dim, obs_dim, act_dim, act_bound, true)
+    }
+    /// Asymmetric actor-critic where the critic receives privileged `critic_obs_dim` inputs.
+    pub fn new_asymmetric(
+        rng: &mut Rng,
+        obs_dim: usize,
+        critic_obs_dim: usize,
+        act_dim: usize,
+        act_bound: Vec<f32>,
+        ortho_init: bool,
+    ) -> Self {
+        let (actor, critic) = if ortho_init {
+            let hidden_gain = 2.0f32.sqrt();
+            (
+                Net::new_orthogonal(
+                    rng,
+                    &[obs_dim, 64, 64, act_dim],
+                    Activation::Tanh,
+                    hidden_gain,
+                    0.01,
+                ),
+                Net::new_orthogonal(
+                    rng,
+                    &[critic_obs_dim, 64, 64, 1],
+                    Activation::Tanh,
+                    hidden_gain,
+                    1.0,
+                ),
+            )
+        } else {
+            (
+                Net::new_with_last_scale(rng, &[obs_dim, 64, 64, act_dim], 0.01),
+                Net::new(rng, &[critic_obs_dim, 64, 64, 1]),
+            )
+        };
         ActorCritic {
-            actor: Net::new_orthogonal(
-                rng,
-                &[obs_dim, 64, 64, act_dim],
-                Activation::Tanh,
-                hidden_gain,
-                0.01,
-            ),
-            critic: Net::new_orthogonal(
-                rng,
-                &[obs_dim, 64, 64, 1],
-                Activation::Tanh,
-                hidden_gain,
-                1.0,
-            ),
+            actor,
+            critic,
             log_std: vec![0.0; act_dim],
             act_bound,
             grad_log_std: vec![0.0; act_dim],
@@ -1102,8 +1124,20 @@ impl ActorCritic {
         let val = self.critic.forward_eval(obs, 1);
         (mean, val[0])
     }
+    pub fn value_only(&self, critic_obs: &[f32]) -> f32 {
+        self.critic.forward_eval(critic_obs, 1)[0]
+    }
     pub fn act(&self, rng: &mut Rng, obs: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32) {
-        let (mean, value) = self.mean_value(obs);
+        self.act_asymmetric(rng, obs, obs)
+    }
+    pub fn act_asymmetric(
+        &self,
+        rng: &mut Rng,
+        obs: &[f32],
+        critic_obs: &[f32],
+    ) -> (Vec<f32>, f32, Vec<f32>, f32) {
+        let mean = self.actor.forward_eval(obs, 1);
+        let value = self.critic.forward_eval(critic_obs, 1)[0];
         let mut action = Vec::with_capacity(mean.len());
         let mut logp = 0.0f32;
         for (d, m) in mean.iter().enumerate() {
@@ -1123,11 +1157,26 @@ impl ActorCritic {
         obs: &[f32],
         batch: usize,
     ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        self.act_batch_asymmetric(rng, obs, obs, batch)
+    }
+    pub fn act_batch_asymmetric(
+        &self,
+        rng: &mut Rng,
+        obs: &[f32],
+        critic_obs: &[f32],
+        batch: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let od = self.actor.layers[0].in_dim;
+        let cod = self.critic.layers[0].in_dim;
         let ad = self.act_bound.len();
         assert_eq!(obs.len(), batch * od, "act_batch obs size mismatch");
+        assert_eq!(
+            critic_obs.len(),
+            batch * cod,
+            "act_batch critic_obs size mismatch"
+        );
         let raw = self.actor.forward_eval(obs, batch);
-        let vals = self.critic.forward_eval(obs, batch);
+        let vals = self.critic.forward_eval(critic_obs, batch);
         let stds = self.std_devs();
         let mut actions = Vec::with_capacity(batch * ad);
         let mut logps = Vec::with_capacity(batch);

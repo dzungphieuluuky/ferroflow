@@ -342,6 +342,7 @@ fn bench_w2(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
     let batch = PpoBatch {
         batch_size: mb,
         obs: &obs,
+        critic_obs: &obs,
         act: &act,
         old_logp: &lp,
         old_val: &val,

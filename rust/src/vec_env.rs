@@ -12,6 +12,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 pub type StepBatchEx = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<(usize, Vec<f32>)>);
+pub type StepBatchCritic = (StepBatchEx, Option<Vec<f32>>, Vec<(usize, Vec<f32>)>);
 
 enum WorkerCmd {
     Reset { seed: u64 },
@@ -20,8 +21,8 @@ enum WorkerCmd {
 }
 
 enum WorkerResp {
-    Reset(Vec<f32>),
-    Step(Vec<f32>, Vec<f32>, Vec<f32>, Vec<(usize, Vec<f32>)>),
+    Reset(Vec<f32>, Option<Vec<f32>>),
+    Step(StepBatchCritic),
     Envs(Vec<Box<dyn Env>>),
 }
 
@@ -37,7 +38,13 @@ struct VecEnvPool {
 }
 
 impl VecEnvPool {
-    fn new(mut envs: Vec<Box<dyn Env>>, od: usize, ad: usize, n_threads: usize) -> Self {
+    fn new(
+        mut envs: Vec<Box<dyn Env>>,
+        od: usize,
+        cod: usize,
+        ad: usize,
+        n_threads: usize,
+    ) -> Self {
         let n = envs.len();
         let chunk = n.div_ceil(n_threads);
         let mut workers = Vec::new();
@@ -53,21 +60,29 @@ impl VecEnvPool {
                         WorkerCmd::Reset { seed } => {
                             let mut crng = Rng::new(seed);
                             let mut out = Vec::with_capacity(my_envs.len() * od);
+                            let mut crit: Option<Vec<f32>> = None;
                             for e in my_envs.iter_mut() {
                                 out.extend_from_slice(&e.reset(&mut crng));
+                                if let Some(co) = e.critic_obs() {
+                                    crit.get_or_insert_with(|| Vec::with_capacity(chunk_len * cod))
+                                        .extend_from_slice(&co);
+                                }
                             }
-                            if resp_tx.send(WorkerResp::Reset(out)).is_err() {
+                            if resp_tx.send(WorkerResp::Reset(out, crit)).is_err() {
                                 break;
                             }
                         }
                         WorkerCmd::Step { actions, seed } => {
                             let mut crng = Rng::new(seed);
-                            let (next_obs, rewards, dones, trunc_obs) =
-                                step_envs(&mut my_envs, &actions, &mut crng, od, ad);
-                            if resp_tx
-                                .send(WorkerResp::Step(next_obs, rewards, dones, trunc_obs))
-                                .is_err()
-                            {
+                            let res = step_envs_with_critic(
+                                &mut my_envs,
+                                &actions,
+                                &mut crng,
+                                od,
+                                cod,
+                                ad,
+                            );
+                            if resp_tx.send(WorkerResp::Step(res)).is_err() {
                                 break;
                             }
                         }
@@ -88,20 +103,33 @@ impl VecEnvPool {
         VecEnvPool { workers }
     }
 
-    fn reset_all(&mut self, rng: &mut Rng, n: usize, od: usize) -> Vec<f32> {
+    fn reset_all(
+        &mut self,
+        rng: &mut Rng,
+        n: usize,
+        od: usize,
+        cod: usize,
+    ) -> (Vec<f32>, Option<Vec<f32>>) {
         for w in self.workers.iter() {
             let seed = rng.next_u64();
             w.tx.send(WorkerCmd::Reset { seed })
                 .expect("vec env worker dead");
         }
         let mut out = Vec::with_capacity(n * od);
+        let mut crit: Option<Vec<f32>> = None;
         for w in self.workers.iter() {
             match w.rx.recv().expect("vec env worker panicked") {
-                WorkerResp::Reset(obs) => out.extend_from_slice(&obs),
+                WorkerResp::Reset(obs, co) => {
+                    out.extend_from_slice(&obs);
+                    if let Some(c) = co {
+                        crit.get_or_insert_with(|| Vec::with_capacity(n * cod))
+                            .extend_from_slice(&c);
+                    }
+                }
                 _ => panic!("unexpected worker response to Reset"),
             }
         }
-        out
+        (out, crit)
     }
 
     fn step_batch(
@@ -110,8 +138,9 @@ impl VecEnvPool {
         rng: &mut Rng,
         n: usize,
         od: usize,
+        cod: usize,
         ad: usize,
-    ) -> StepBatchEx {
+    ) -> StepBatchCritic {
         let mut offset = 0usize;
         for w in self.workers.iter() {
             let seed = rng.next_u64();
@@ -128,22 +157,32 @@ impl VecEnvPool {
         let mut rewards = Vec::with_capacity(n);
         let mut dones = Vec::with_capacity(n);
         let mut trunc_obs: Vec<(usize, Vec<f32>)> = Vec::new();
+        let mut next_crit: Option<Vec<f32>> = None;
+        let mut trunc_crit: Vec<(usize, Vec<f32>)> = Vec::new();
         let mut base_env = 0usize;
         for w in self.workers.iter() {
             match w.rx.recv().expect("vec env worker panicked") {
-                WorkerResp::Step(o, r, d, t) => {
+                WorkerResp::Step(((o, r, d, t), co, ct)) => {
                     next_obs.extend_from_slice(&o);
                     rewards.extend_from_slice(&r);
                     dones.extend_from_slice(&d);
                     for (local_i, fobs) in t {
                         trunc_obs.push((base_env + local_i, fobs));
                     }
+                    if let Some(c) = co {
+                        next_crit
+                            .get_or_insert_with(|| Vec::with_capacity(n * cod))
+                            .extend_from_slice(&c);
+                    }
+                    for (local_i, fc) in ct {
+                        trunc_crit.push((base_env + local_i, fc));
+                    }
                     base_env += w.chunk_len;
                 }
                 _ => panic!("unexpected worker response to Step"),
             }
         }
-        (next_obs, rewards, dones, trunc_obs)
+        ((next_obs, rewards, dones, trunc_obs), next_crit, trunc_crit)
     }
 
     fn into_envs(mut self) -> Vec<Box<dyn Env>> {
@@ -185,6 +224,7 @@ pub struct VecEnv {
     storage: EnvStorage,
     n_envs: usize,
     obs_dim: usize,
+    critic_obs_dim: usize,
     act_dim: usize,
     act_bound: Vec<f32>,
 }
@@ -193,10 +233,12 @@ impl VecEnv {
     pub fn new(envs: Vec<Box<dyn Env>>) -> Self {
         assert!(!envs.is_empty(), "VecEnv needs at least one env");
         let od = envs[0].obs_dim();
+        let cod = envs[0].critic_obs_dim();
         let ad = envs[0].act_dim();
         let ab = envs[0].act_bound();
         for e in envs.iter().skip(1) {
             assert_eq!(e.obs_dim(), od, "VecEnv obs dims must match");
+            assert_eq!(e.critic_obs_dim(), cod, "VecEnv critic obs dims must match");
             assert_eq!(e.act_dim(), ad, "VecEnv act dims must match");
             assert_eq!(e.act_bound(), ab, "VecEnv act bounds must match");
         }
@@ -205,6 +247,7 @@ impl VecEnv {
             storage: EnvStorage::Inline(envs),
             n_envs,
             obs_dim: od,
+            critic_obs_dim: cod,
             act_dim: ad,
             act_bound: ab,
         }
@@ -215,6 +258,9 @@ impl VecEnv {
     }
     pub fn obs_dim(&self) -> usize {
         self.obs_dim
+    }
+    pub fn critic_obs_dim(&self) -> usize {
+        self.critic_obs_dim
     }
     pub fn act_dim(&self) -> usize {
         self.act_dim
@@ -245,7 +291,13 @@ impl VecEnv {
             if threads > 1 {
                 let old = std::mem::replace(&mut self.storage, EnvStorage::Inline(Vec::new()));
                 if let EnvStorage::Inline(envs) = old {
-                    let pool = VecEnvPool::new(envs, self.obs_dim, self.act_dim, threads);
+                    let pool = VecEnvPool::new(
+                        envs,
+                        self.obs_dim,
+                        self.critic_obs_dim,
+                        self.act_dim,
+                        threads,
+                    );
                     self.storage = EnvStorage::Pooled(pool);
                 }
             }
@@ -253,15 +305,28 @@ impl VecEnv {
     }
 
     pub fn reset_all(&mut self, rng: &mut Rng) -> Vec<f32> {
+        self.reset_all_with_critic(rng).0
+    }
+
+    pub fn reset_all_with_critic(&mut self, rng: &mut Rng) -> (Vec<f32>, Option<Vec<f32>>) {
         match &mut self.storage {
             EnvStorage::Inline(envs) => {
                 let mut out = Vec::with_capacity(self.n_envs * self.obs_dim);
+                let mut crit: Option<Vec<f32>> = None;
                 for e in envs.iter_mut() {
                     out.extend_from_slice(&e.reset(rng));
+                    if let Some(co) = e.critic_obs() {
+                        crit.get_or_insert_with(|| {
+                            Vec::with_capacity(self.n_envs * self.critic_obs_dim)
+                        })
+                        .extend_from_slice(&co);
+                    }
                 }
-                out
+                (out, crit)
             }
-            EnvStorage::Pooled(pool) => pool.reset_all(rng, self.n_envs, self.obs_dim),
+            EnvStorage::Pooled(pool) => {
+                pool.reset_all(rng, self.n_envs, self.obs_dim, self.critic_obs_dim)
+            }
         }
     }
 
@@ -275,11 +340,7 @@ impl VecEnv {
     // Extended sequential batched step also returning `(env_idx, final_obs)` for
     // time-limit truncated (non-terminal) episodes so PPO can bootstrap V(s_final).
     pub fn step_batch_ex(&mut self, actions: &[f32], rng: &mut Rng) -> StepBatchEx {
-        let n = self.n_envs;
-        let od = self.obs_dim;
-        let ad = self.act_dim;
-        assert_eq!(actions.len(), n * ad, "VecEnv action batch size mismatch");
-        step_envs(self.ensure_inline(), actions, rng, od, ad)
+        self.step_batch_with_critic(actions, rng, false).0
     }
 
     // Parallel batched step over a persistent worker thread pool (lazily created).
@@ -295,15 +356,27 @@ impl VecEnv {
     }
 
     pub fn step_batch_par_ex(&mut self, actions: &[f32], rng: &mut Rng) -> StepBatchEx {
+        self.step_batch_with_critic(actions, rng, true).0
+    }
+
+    pub fn step_batch_with_critic(
+        &mut self,
+        actions: &[f32],
+        rng: &mut Rng,
+        parallel: bool,
+    ) -> StepBatchCritic {
         let n = self.n_envs;
         let od = self.obs_dim;
+        let cod = self.critic_obs_dim;
         let ad = self.act_dim;
         assert_eq!(actions.len(), n * ad, "VecEnv action batch size mismatch");
-        self.ensure_pooled();
-        match &mut self.storage {
-            EnvStorage::Pooled(pool) => pool.step_batch(actions, rng, n, od, ad),
-            EnvStorage::Inline(_) => self.step_batch_ex(actions, rng),
+        if parallel {
+            self.ensure_pooled();
+            if let EnvStorage::Pooled(pool) = &mut self.storage {
+                return pool.step_batch(actions, rng, n, od, cod, ad);
+            }
         }
+        step_envs_with_critic(self.ensure_inline(), actions, rng, od, cod, ad)
     }
 }
 
@@ -315,18 +388,21 @@ pub fn bench_batch_par(envs: Vec<Box<dyn Env>>, batch_steps: usize, seed: u64) -
     bench(envs, batch_steps, seed, true)
 }
 
-fn step_envs(
+fn step_envs_with_critic(
     envs: &mut [Box<dyn Env>],
     actions: &[f32],
     rng: &mut Rng,
     od: usize,
+    cod: usize,
     ad: usize,
-) -> StepBatchEx {
+) -> StepBatchCritic {
     let n = envs.len();
     let mut next_obs = vec![0.0f32; n * od];
     let mut rewards = vec![0.0f32; n];
     let mut dones = vec![0.0f32; n];
     let mut trunc_obs: Vec<(usize, Vec<f32>)> = Vec::new();
+    let mut next_crit: Option<Vec<f32>> = None;
+    let mut trunc_crit: Vec<(usize, Vec<f32>)> = Vec::new();
     for i in 0..n {
         let a = &actions[i * ad..(i + 1) * ad];
         let (mut obs, rew, term, trunc) = envs[i].step_ex(a);
@@ -335,13 +411,20 @@ fn step_envs(
         dones[i] = if done { 1.0 } else { 0.0 };
         if done {
             if trunc && !term {
+                if let Some(co) = envs[i].critic_obs() {
+                    trunc_crit.push((i, co));
+                }
                 trunc_obs.push((i, obs));
             }
             obs = envs[i].reset(rng);
         }
         next_obs[i * od..(i + 1) * od].copy_from_slice(&obs);
+        if let Some(co) = envs[i].critic_obs() {
+            let buf = next_crit.get_or_insert_with(|| vec![0.0f32; n * cod]);
+            buf[i * cod..(i + 1) * cod].copy_from_slice(&co);
+        }
     }
-    (next_obs, rewards, dones, trunc_obs)
+    ((next_obs, rewards, dones, trunc_obs), next_crit, trunc_crit)
 }
 
 fn bench(envs: Vec<Box<dyn Env>>, batch_steps: usize, seed: u64, parallel: bool) -> (f64, f64) {

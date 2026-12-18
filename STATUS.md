@@ -263,3 +263,10 @@ ACCEPT for learning and CPU correctness (EXP-056). Bprev `af2a9ff`. Fixed remain
 - **Native FPO++ (`fpo.rs`, `main.rs`)**: added `norm_obs` (`ObsNormalizer` including timeout obs) and `--norm-obs` CLI flag. HalfCheetah-v4 (204,800 steps, seed 1) jumped from **`-39.3`** to **`+474.9`**.
 - **Native HalfCheetah-v4 TD3** (100k steps, 4 envs, `utd=1`, `hidden=128`, `lr=1e-3`, `--features mujoco,gemm`): reached **`1,067.1`**.
 - **Tests**: `cargo fmt --check`, strict `clippy` (workspace + `gen-burn --features cpu,rl`), `cargo test --locked --workspace`, `cargo test --locked -p gen-burn --features cpu,rl --all-targets`, and `cargo test --locked -p ferroflow --features mujoco` (71/71) all passed. Roll back with `git revert <PE-60-commit>`.
+
+### PE-61 RSL-RL PPO parity: KL-adaptive LR and asymmetric privileged critic (perf/PE-61-rslrl-features)
+
+ACCEPT for correctness and local learning verification (EXP-057). Bprev `44ffe2e5b822e5310532ead763aade1c6d7d54f7`. Added the two RSL-RL PPO features:
+- **KL-adaptive LR (`desired_kl: Option<f32>`, CLI `--desired-kl`)**: per-minibatch adaptive LR (`kl > 2 * desired_kl => lr /= 1.5` clamped `>= 1e-5`, `0 < kl < 0.5 * desired_kl => lr *= 1.5` clamped `<= 1e-2`), overriding linear LR decay when enabled.
+- **Asymmetric privileged critic observations**: added `Env::critic_obs_dim` / `Env::critic_obs`, `PrivilegedPendulum` (2D actor obs, 3D privileged critic obs, CLI `--env privileged_pendulum`), `ActorCritic::new_asymmetric`, `StdBackend` + `BurnPpoBackend` + `VecEnv` + `Collector` asymmetric paths, separate `critic_obs_norm`, and asymmetric checkpoint roundtrip.
+- **Local verification** (AMD Ryzen 7 PRO 7840U, ~60% CPU cap): HalfCheetah-v4 with `--desired-kl 0.01` at 500k steps reached `1609.2` / `2877.8` / `756.0` (17s/seed); `privileged_pendulum` ran cleanly with `v_mse 0.0`. `cargo fmt --check`, strict `clippy`, `--workspace`, `gen-burn --features cpu,rl`, and `ferroflow --features mujoco` (73/73) all passed. Roll back with `git revert <PE-61-commit>`.

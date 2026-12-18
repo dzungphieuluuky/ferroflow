@@ -115,6 +115,7 @@ pub struct BurnPpoBackend {
     optimizer: ModuleOptimizer,
     device: Device,
     obs_dim: usize,
+    critic_obs_dim: usize,
     act_dim: usize,
     act_bound: Vec<f32>,
     rollout: RefCell<StdBackend>,
@@ -132,6 +133,7 @@ impl BurnPpoBackend {
                 .collect(),
         };
         let obs_dim = rollout.obs_dim();
+        let critic_obs_dim = rollout.critic_obs_dim();
         let act_dim = rollout.act_dim();
         let act_bound = rollout.act_bound().to_vec();
         let model = Gaussian {
@@ -148,6 +150,7 @@ impl BurnPpoBackend {
             optimizer: AdamConfig::new().with_epsilon(1e-5).init(),
             device,
             obs_dim,
+            critic_obs_dim,
             act_dim,
             act_bound,
             rollout: RefCell::new(rollout),
@@ -182,6 +185,9 @@ impl PolicyBackend for BurnPpoBackend {
     fn obs_dim(&self) -> usize {
         self.obs_dim
     }
+    fn critic_obs_dim(&self) -> usize {
+        self.critic_obs_dim
+    }
     fn act_dim(&self) -> usize {
         self.act_dim
     }
@@ -192,9 +198,23 @@ impl PolicyBackend for BurnPpoBackend {
         self.sync_rollout();
         self.rollout.borrow().act(r, x)
     }
+    fn act_asymmetric(&self, r: &mut Rng, x: &[f32], cx: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32) {
+        self.sync_rollout();
+        self.rollout.borrow().act_asymmetric(r, x, cx)
+    }
     fn act_batch(&self, r: &mut Rng, x: &[f32], b: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         self.sync_rollout();
         self.rollout.borrow().act_batch(r, x, b)
+    }
+    fn act_batch_asymmetric(
+        &self,
+        r: &mut Rng,
+        x: &[f32],
+        cx: &[f32],
+        b: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        self.sync_rollout();
+        self.rollout.borrow().act_batch_asymmetric(r, x, cx, b)
     }
     fn value(&self, x: &[f32]) -> f32 {
         self.sync_rollout();
@@ -210,6 +230,9 @@ impl PolicyBackend for BurnPpoBackend {
     }
     fn sync_obs_norm(&mut self, norm: &ferroflow::env::ObsNormalizer) {
         self.rollout.borrow_mut().sync_obs_norm(norm);
+    }
+    fn sync_critic_obs_norm(&mut self, norm: &ferroflow::env::ObsNormalizer) {
+        self.rollout.borrow_mut().sync_critic_obs_norm(norm);
     }
     fn save_checkpoint(&self, _: &Path) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
@@ -235,7 +258,8 @@ impl PolicyBackend for BurnPpoBackend {
         } else {
             crate::ppo_clip_loss(ratio.clone(), upload(batch.adv, [b], d), p.clip)
         };
-        let v = self.model.critic.forward(x).reshape([b]);
+        let cx = upload(batch.critic_obs, [b, self.critic_obs_dim()], d);
+        let v = self.model.critic.forward(cx).reshape([b]);
         let ret = upload(batch.ret, [b], d);
         let mut err = (v.clone() - ret.clone()).square();
         if p.clip_vloss {
@@ -326,6 +350,7 @@ fn a2c_unclipped_update_keeps_gradient_when_ppo_clips() {
     let batch = PpoBatch {
         batch_size: 1,
         obs: &obs,
+        critic_obs: &obs,
         act: &act,
         old_logp: &lp,
         old_val: &[0.],
@@ -375,6 +400,7 @@ fn gaussian_updates_match_native() {
         let batch = PpoBatch {
             batch_size: 3,
             obs: &obs,
+            critic_obs: &obs,
             act: &act,
             old_logp: &lp,
             old_val: &[1., -1., 0.],

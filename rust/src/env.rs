@@ -102,6 +102,14 @@ pub trait Env: Send {
         let (obs, rew, done) = self.step(action);
         (obs, rew, done, false)
     }
+    /// Dimension of privileged critic observations (defaults to `obs_dim()`).
+    fn critic_obs_dim(&self) -> usize {
+        self.obs_dim()
+    }
+    /// Privileged critic observation for the current state, if distinct from actor obs.
+    fn critic_obs(&self) -> Option<Vec<f32>> {
+        None
+    }
 }
 
 /// Online Welford observation normalizer (running mean/variance in f64, clipped in f32).
@@ -195,6 +203,50 @@ impl Env for Pendulum {
     fn step_ex(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool, bool) {
         let (obs, reward, truncated) = Pendulum::step(self, action[0]);
         (obs.to_vec(), reward, false, truncated)
+    }
+}
+
+/// Asymmetric-observation Pendulum: actor observes only `[cos(theta), sin(theta)]` (2D),
+/// while the privileged critic observes the full state `[cos(theta), sin(theta), omega/8]` (3D).
+pub struct PrivilegedPendulum {
+    inner: Pendulum,
+}
+
+impl PrivilegedPendulum {
+    pub fn new(max_steps: u32) -> Self {
+        Self {
+            inner: Pendulum::new(max_steps),
+        }
+    }
+}
+
+impl Env for PrivilegedPendulum {
+    fn obs_dim(&self) -> usize {
+        2
+    }
+    fn critic_obs_dim(&self) -> usize {
+        3
+    }
+    fn critic_obs(&self) -> Option<Vec<f32>> {
+        Some(self.inner.observe().to_vec())
+    }
+    fn act_dim(&self) -> usize {
+        1
+    }
+    fn act_bound(&self) -> Vec<f32> {
+        vec![MAX_TORQUE]
+    }
+    fn reset(&mut self, rng: &mut Rng) -> Vec<f32> {
+        let full = self.inner.reset(rng);
+        vec![full[0], full[1]]
+    }
+    fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool) {
+        let (full, reward, done) = self.inner.step(action[0]);
+        (vec![full[0], full[1]], reward, done)
+    }
+    fn step_ex(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool, bool) {
+        let (full, reward, truncated) = self.inner.step(action[0]);
+        (vec![full[0], full[1]], reward, false, truncated)
     }
 }
 /// Analytic CartPole-v1 environment (discrete 2-action control for DQN).

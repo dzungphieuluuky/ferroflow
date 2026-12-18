@@ -226,10 +226,7 @@ pub fn load(path: &Path) -> io::Result<(ActorCritic, f32)> {
     if c.pos != data.len() {
         return Err(invalid("trailing bytes in checkpoint"));
     }
-    if actor.layers[0].in_dim != critic.layers[0].in_dim
-        || actor.layers.last().unwrap().out_dim != nb
-        || critic.layers.last().unwrap().out_dim != 1
-    {
+    if actor.layers.last().unwrap().out_dim != nb || critic.layers.last().unwrap().out_dim != 1 {
         return Err(invalid("inconsistent actor or critic dimensions"));
     }
     let net = ActorCritic::from_parts(actor, critic, log_std, act_bound, m_log_std, v_log_std);
@@ -345,7 +342,7 @@ mod tests {
                 5 => net.act_bound[0] = 0.,
                 6 => net.v_log_std[0] = -1.,
                 7 => {
-                    net.actor.layers.remove(0);
+                    net.critic.layers.pop();
                 }
                 _ => {
                     net.actor.layers[1] = Net::new(&mut rng, &[3, 64]).layers.remove(0);
