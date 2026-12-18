@@ -6,12 +6,11 @@ The [previous audit](cpu-training-health.md) found that the RNG repeated every e
 
 ## Reproduce
 
-Run from the workspace root on the default CPU build. For serial execution omit `--jobs 5`. Five concurrent seeds make wall times sensitive to other work on the host.
+Run from the workspace root on the default CPU build (historical five-seed runs below were collected with the pre-consolidation Python runner; run individual trainers directly with the Rust CLI):
 
 ```bash
 cargo build --release --locked -p ferroflow
-python3 scripts/cpu_learning.py --jobs 5 --algos fpo fpo++ dqn ppo
-FERROFLOW_PROFILE=1 python3 scripts/cpu_learning.py --jobs 5 --algos qf3 td3 sac
+target/release/ferroflow --algo ppo --env pendulum --seed 1 --steps 102400
 ```
 
 The harness stores logs, exact commands, seeds, elapsed times, exit codes and checksums in `artifacts/runs/learning-*/`. It rejects incomplete runs, nonfinite logged metrics and nonpositive median progress. Progress is the final logged rolling return minus the first, computed separately per seed before taking the median. This is a smoke check. It does not measure deterministic policy evaluation, generalization, time to a fixed quality target or the registered W7 HalfCheetah workload.

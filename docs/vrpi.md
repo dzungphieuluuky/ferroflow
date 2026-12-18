@@ -13,7 +13,6 @@ d=artifacts/runs/vrpi-demo
 target/release/ferroflow --algo qf3 --seed 1 --steps 8192 --save "$d/base.bin"
 target/release/ferroflow --algo vrpi --seed 1 --steps 24000 --load "$d/base.bin" --save "$d/deployed.bin"
 target/release/ferroflow --algo vrpi --load "$d/deployed.bin" --eval-only
-python3 scripts/cpu_learning.py --jobs 5 --algos vrpi
 ```
 
 The CLI defaults to Pendulum. Without `--load`, VRPI runs 8,192 additional QF3 steps before the specified fine-tuning budget. The five-seed harness does this automatically. Single-environment QF3 and VRPI write FFVW flow weights and decoder scale. Matching observation and action dimensions are required. Loading starts a fresh optimizer, replay and verification history. Use the same environment and action bounds. The training CLI uses five Euler steps.

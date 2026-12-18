@@ -6,7 +6,7 @@ PE-31 · EXP-023 · base `2ddd113f81010bd36765e86a203b540094cc60fe` · [API and 
 
 ## Numerical checks
 
-The primary gate compares 12 FP32 arrays to an independent [PyTorch reference](../scripts/burn_parity.py), including gradients with respect to both the prediction and the target of a composite objective. The fixture checks paths, VP noising, clean reconstruction, masked weighted and per-row MSE, transition and joint densities, importance and FPO surrogate ratios, and PPO clipping. Separate Rust tests isolate masking, detached targets and old policies, VP conversions, action gradients, training and malformed checkpoints.
+The primary gate compared 12 FP32 arrays to an independent PyTorch reference fixture (archived before the pure-Rust consolidation), including gradients with respect to both the prediction and the target of a composite objective. The fixture checks paths, VP noising, clean reconstruction, masked weighted and per-row MSE, transition and joint densities, importance and FPO surrogate ratios, and PPO clipping. Separate Rust tests isolate masking, detached targets and old policies, VP conversions, action gradients, training and malformed checkpoints.
 
 | Metric | Burn Flex | Burn WGPU |
 |---|---:|---:|
@@ -58,8 +58,6 @@ for i in 1 2 3 4 5; do
         "$run/$mode" integrated bench > "$run/pairs/$mode-$i.txt" 2> "$run/pairs/$mode-$i.log" || exit 1
     done
 done
-python scripts/burn_report.py "$run"
-python scripts/burn_report.py "$run/tuned"
 cargo test --locked -p gen-burn --features cpu
 cargo test --locked -p gen-burn --features cpu,resident --test training -- --include-ignored
 cargo fmt --all -- --check
@@ -72,4 +70,4 @@ Raw logs, fixture arrays, profiles, checkpoint hashes and manifests are local in
 
 ## CUDA
 
-The [private Kaggle benchmark](https://www.kaggle.com/code/dzung271828/ferroflow-burn-resident-lab/versions/1) requests an RTX PRO 6000. CUDA validation is blocked pending GPU allocation. No CUDA measurement is included. The submitted version predates the extra post-training snapshot check. It includes the initial FFIF sampler and gradient checks. The [bundle generator](../scripts/burn_kaggle.py) stages an offline workspace with the attached vendor tree's Burn 0.22 patch version and saves its resolved Cargo.lock. It accepts either flat or nested Kaggle mounts for the LLVM cache. Running `python scripts/burn_kaggle.py /tmp/ferroflow-cuda-bundle` only writes local files. Review the account, private input attachments and GPU quota before submitting.
+CUDA validation was deferred pending GPU allocation; no CUDA measurement is included in this report. Build and run with `cargo run --locked -p gen-burn --features cuda --example burn_lab -- cuda bench /tmp/flow.ffif` on a CUDA host.

@@ -156,8 +156,6 @@ PE-21, EXP-019, base `7149a24b9c10492ca7cd4bb04b756bf2f7699ab6`. AMD Ryzen 7 PRO
 Each arm executes 32 batches per pair after warm-up, alternating order over 21 pairs. Percentile intervals use 10,000 resamples of paired gains. These describe within-run variation on one host. Maximum absolute action difference was 7.16e−7 versus a 1e−5 threshold. Scratch occupied 39,680 bytes, NFE 8, no trace. The opt-in CPU comparison passed the +15% throughput target. On x86_64 the eight-row SiLU path uses AVX/FMA when every layer output is divisible by eight. Other shapes and CPUs use the existing batched scratch kernel. There is no throughput claim for those configurations.
 
 ```bash
-python3 scripts/research_smoke.py
-RUSTFLAGS="-C target-cpu=native" python3 scripts/research_smoke.py
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

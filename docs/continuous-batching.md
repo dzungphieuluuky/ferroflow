@@ -62,7 +62,6 @@ run="artifacts/runs/pe29-$(date +%s)"
 mkdir -p "$run"
 /usr/bin/time -v target/release/examples/continuous --gpu > "$run/vulkan.csv" 2> "$run/vulkan.log"
 /usr/bin/time -v target/release/examples/continuous > "$run/cpu.csv" 2> "$run/cpu.log"
-python3 scripts/continuous_report.py "$run"
 cargo test --locked -p ferroflow-runtime --all-features --test continuous -- --include-ignored
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
