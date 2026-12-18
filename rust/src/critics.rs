@@ -11,9 +11,15 @@ pub(crate) struct TwinQ {
     adam_t: f32,
 }
 impl TwinQ {
-    pub fn new(rng: &mut Rng, input: usize, hidden: usize) -> Self {
+    pub fn new_with_arch(
+        rng: &mut Rng,
+        input: usize,
+        hidden: usize,
+        act: Activation,
+        layer_norm: bool,
+    ) -> Self {
         let online = std::array::from_fn(|_| {
-            Net::new_with_act(rng, &[input, hidden, hidden, 1], Activation::ReLU)
+            Net::new_with_act(rng, &[input, hidden, hidden, 1], act).with_layer_norm(layer_norm)
         });
         Self {
             targets: online.clone(),

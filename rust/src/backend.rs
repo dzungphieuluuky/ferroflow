@@ -117,6 +117,8 @@ impl PpoScratch {
         fn net_fits(sc: &crate::mlp::NetScratch, net: &crate::mlp::Net, batch: usize) -> bool {
             sc.pre.len() == net.layers.len()
                 && sc.post.len() == net.layers.len()
+                && sc.ln_xhat.len() == net.layer_norms.len()
+                && sc.ln_inv_std.len() == net.layer_norms.len()
                 && net.layers.iter().enumerate().all(|(i, l)| {
                     let n = batch * l.out_dim;
                     let delta = batch * l.in_dim.max(l.out_dim);
@@ -124,6 +126,9 @@ impl PpoScratch {
                         && sc.post[i].len() >= n
                         && sc.delta_a.len() >= delta
                         && sc.delta_b.len() >= delta
+                })
+                && net.layer_norms.iter().enumerate().all(|(i, ln)| {
+                    sc.ln_xhat[i].len() >= batch * ln.dim && sc.ln_inv_std[i].len() >= batch
                 })
         }
         self.grad_raw.len() >= batch * net.act_bound.len()
@@ -198,6 +203,7 @@ impl StdBackend {
         critic_hidden: &[usize],
         act: crate::mlp::Activation,
         ortho_init: bool,
+        layer_norm: bool,
     ) -> Self {
         Self::from_net(ActorCritic::new_with_arch(
             rng,
@@ -209,6 +215,7 @@ impl StdBackend {
             critic_hidden,
             act,
             ortho_init,
+            layer_norm,
         ))
     }
 

@@ -62,6 +62,7 @@ pub struct Config {
     pub actor_hidden: Vec<usize>,
     pub critic_hidden: Vec<usize>,
     pub activation: crate::mlp::Activation,
+    pub layer_norm: bool,
     pub load_checkpoint: Option<String>,
     pub save_checkpoint: Option<String>,
     pub parallel_steps: bool,
@@ -88,9 +89,10 @@ impl Default for Config {
             norm_obs: false,
             norm_reward: true,
             ortho_init: false,
-            actor_hidden: vec![64, 64],
-            critic_hidden: vec![64, 64],
-            activation: crate::mlp::Activation::Tanh,
+            actor_hidden: vec![256, 128, 64],
+            critic_hidden: vec![256, 128, 64],
+            activation: crate::mlp::Activation::ELU,
+            layer_norm: true,
             load_checkpoint: None,
             save_checkpoint: None,
             parallel_steps: false,
@@ -228,6 +230,7 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
         &cfg.critic_hidden,
         cfg.activation,
         cfg.ortho_init,
+        cfg.layer_norm,
     );
     run_with_backend(cfg, env, &mut backend, &mut rng)
 }
@@ -256,6 +259,7 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv) -> f32 {
         &cfg.critic_hidden,
         cfg.activation,
         cfg.ortho_init,
+        cfg.layer_norm,
     );
     run_vec_with_backend(cfg, venv, &mut backend, &mut rng)
 }

@@ -38,7 +38,7 @@ impl Default for QdaggerConfig {
             learning_starts: 1_000,
             capacity: 20_000,
             batch_size: 128,
-            hidden: 64,
+            hidden: 128,
             target_frequency: 500,
             learning_rate: 3e-4,
             gamma: 0.99,

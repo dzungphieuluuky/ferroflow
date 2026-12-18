@@ -40,7 +40,7 @@ impl Default for C51Config {
             batch_size: 128,
             capacity: 10_000,
             target_frequency: 500,
-            hidden: 64,
+            hidden: 128,
             atoms: 51,
             v_min: -10.,
             v_max: 500.,

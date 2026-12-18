@@ -34,7 +34,7 @@ impl Default for PpgConfig {
         Self {
             seed: 1,
             total_steps: 50_000,
-            hidden: 64,
+            hidden: 128,
             rollout_steps: 128,
             policy_epochs: 4,
             aux_every: 8,

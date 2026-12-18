@@ -33,7 +33,7 @@ impl Default for RecurrentPpoConfig {
             seed: 1,
             total_steps: 50_000,
             rollout_steps: 32,
-            hidden: 64,
+            hidden: 128,
             epochs: 4,
             learning_rate: 1e-3,
             gamma: 0.99,

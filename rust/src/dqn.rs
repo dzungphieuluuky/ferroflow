@@ -21,6 +21,7 @@ pub struct Config {
     pub learning_starts: usize,
     pub train_frequency: usize,
     pub hidden: usize,
+    pub layer_norm: bool,
 }
 
 impl Default for Config {
@@ -39,7 +40,8 @@ impl Default for Config {
             exploration_fraction: 0.5,
             learning_starts: 1_000,
             train_frequency: 10,
-            hidden: 64,
+            hidden: 128,
+            layer_norm: true,
         }
     }
 }
@@ -103,8 +105,9 @@ pub fn run_cartpole_observed(cfg: &Config, mut observe: impl FnMut(&Net, usize))
     let mut q_net = Net::new_with_act(
         &mut rng,
         &[od, cfg.hidden, cfg.hidden, n_act],
-        Activation::ReLU,
-    );
+        Activation::ELU,
+    )
+    .with_layer_norm(cfg.layer_norm);
     observe(&q_net, 0);
     let mut target_net = q_net.clone();
     let mut rb = ReplayBuffer::new(cfg.buffer_size, od, 1);

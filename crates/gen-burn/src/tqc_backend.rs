@@ -41,7 +41,7 @@ impl Default for TqcConfig {
             capacity: 100_000,
             batch_size: 128,
             learning_starts: 1000,
-            hidden: 64,
+            hidden: 256,
             critics: 2,
             quantiles: 25,
             drop_per_critic: 2,

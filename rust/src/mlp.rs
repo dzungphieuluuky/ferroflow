@@ -198,10 +198,209 @@ fn adam_apply(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], lr: f32, t
     }
 }
 
+/// Per-hidden-layer LayerNorm with learnable affine scale `g` (gamma) and shift `b` (beta).
+#[derive(Clone)]
+pub struct LayerNorm {
+    pub dim: usize,
+    pub g: Vec<f32>,
+    pub b: Vec<f32>,
+    gg: Vec<f32>,
+    gb: Vec<f32>,
+    pub(crate) mg: Vec<f32>,
+    pub(crate) mb: Vec<f32>,
+    pub(crate) vg: Vec<f32>,
+    pub(crate) vb: Vec<f32>,
+}
+
+const LN_EPS: f32 = 1e-5;
+
+impl LayerNorm {
+    pub fn new(dim: usize) -> Self {
+        Self {
+            dim,
+            g: vec![1.0; dim],
+            b: vec![0.0; dim],
+            gg: vec![0.0; dim],
+            gb: vec![0.0; dim],
+            mg: vec![0.0; dim],
+            mb: vec![0.0; dim],
+            vg: vec![0.0; dim],
+            vb: vec![0.0; dim],
+        }
+    }
+
+    pub(crate) fn from_state(
+        dim: usize,
+        g: Vec<f32>,
+        b: Vec<f32>,
+        mg: Vec<f32>,
+        mb: Vec<f32>,
+        vg: Vec<f32>,
+        vb: Vec<f32>,
+    ) -> Self {
+        Self {
+            dim,
+            g,
+            b,
+            gg: vec![0.0; dim],
+            gb: vec![0.0; dim],
+            mg,
+            mb,
+            vg,
+            vb,
+        }
+    }
+
+    pub fn zero_grad(&mut self) {
+        self.gg.fill(0.0);
+        self.gb.fill(0.0);
+    }
+
+    pub fn training_state_is_finite(&self) -> bool {
+        [
+            &self.g, &self.b, &self.gg, &self.gb, &self.mg, &self.mb, &self.vg, &self.vb,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|x| x.is_finite())
+    }
+
+    pub fn grad_norm_sq(&self) -> f32 {
+        let mut s = 0.0f32;
+        for &v in &self.gg {
+            s += v * v;
+        }
+        for &v in &self.gb {
+            s += v * v;
+        }
+        s
+    }
+
+    pub fn scale_grad(&mut self, scale: f32) {
+        for v in &mut self.gg {
+            *v *= scale;
+        }
+        for v in &mut self.gb {
+            *v *= scale;
+        }
+    }
+
+    pub fn adam_step(&mut self, lr: f32, t: f32) {
+        adam_apply(&mut self.g, &self.gg, &mut self.mg, &mut self.vg, lr, t);
+        adam_apply(&mut self.b, &self.gb, &mut self.mb, &mut self.vb, lr, t);
+    }
+
+    pub fn copy_params_from(&mut self, other: &LayerNorm) {
+        self.g.copy_from_slice(&other.g);
+        self.b.copy_from_slice(&other.b);
+    }
+
+    pub fn polyak_from(&mut self, other: &LayerNorm, tau: f32) {
+        let keep = 1.0 - tau;
+        for (dst, src) in self.g.iter_mut().zip(other.g.iter()) {
+            *dst = keep * *dst + tau * *src;
+        }
+        for (dst, src) in self.b.iter_mut().zip(other.b.iter()) {
+            *dst = keep * *dst + tau * *src;
+        }
+    }
+
+    #[inline]
+    pub fn forward_inplace(&self, x: &mut [f32], batch: usize) {
+        let d = self.dim;
+        let inv_d = 1.0 / d as f32;
+        for row in 0..batch {
+            let s = &mut x[row * d..(row + 1) * d];
+            let mean: f32 = s.iter().copied().sum::<f32>() * inv_d;
+            let var: f32 = s
+                .iter()
+                .map(|&v| {
+                    let diff = v - mean;
+                    diff * diff
+                })
+                .sum::<f32>()
+                * inv_d;
+            let inv_std = 1.0 / (var + LN_EPS).sqrt();
+            for j in 0..d {
+                let xh = (s[j] - mean) * inv_std;
+                s[j] = self.g[j] * xh + self.b[j];
+            }
+        }
+    }
+
+    #[inline]
+    pub fn forward_cached(
+        &self,
+        x: &mut [f32],
+        x_hat_out: &mut [f32],
+        inv_std_out: &mut [f32],
+        batch: usize,
+    ) {
+        let d = self.dim;
+        let inv_d = 1.0 / d as f32;
+        for (row, inv_slot) in inv_std_out.iter_mut().enumerate().take(batch) {
+            let s = &mut x[row * d..(row + 1) * d];
+            let xh_row = &mut x_hat_out[row * d..(row + 1) * d];
+            let mean: f32 = s.iter().copied().sum::<f32>() * inv_d;
+            let var: f32 = s
+                .iter()
+                .map(|&v| {
+                    let diff = v - mean;
+                    diff * diff
+                })
+                .sum::<f32>()
+                * inv_d;
+            let inv_std = 1.0 / (var + LN_EPS).sqrt();
+            *inv_slot = inv_std;
+            for j in 0..d {
+                let xh = (s[j] - mean) * inv_std;
+                xh_row[j] = xh;
+                s[j] = self.g[j] * xh + self.b[j];
+            }
+        }
+    }
+
+    #[inline]
+    pub fn backward_inplace<const PARAMETERS: bool>(
+        &mut self,
+        grad: &mut [f32],
+        x_hat: &[f32],
+        inv_std: &[f32],
+        batch: usize,
+    ) {
+        let d = self.dim;
+        let inv_d = 1.0 / d as f32;
+        for (row, &r) in inv_std.iter().enumerate().take(batch) {
+            let dy = &mut grad[row * d..(row + 1) * d];
+            let xh = &x_hat[row * d..(row + 1) * d];
+            let mut sum_dxh = 0.0f32;
+            let mut sum_dxh_xh = 0.0f32;
+            for j in 0..d {
+                let g_out = dy[j];
+                if PARAMETERS {
+                    self.gg[j] += g_out * xh[j];
+                    self.gb[j] += g_out;
+                }
+                let dxh = g_out * self.g[j];
+                dy[j] = dxh;
+                sum_dxh += dxh;
+                sum_dxh_xh += dxh * xh[j];
+            }
+            let m1 = sum_dxh * inv_d;
+            let m2 = sum_dxh_xh * inv_d;
+            for j in 0..d {
+                dy[j] = r * (dy[j] - m1 - xh[j] * m2);
+            }
+        }
+    }
+}
+
 /// Reusable per-layer training scratch buffers for zero-allocation forward/backward (`PE-16`).
 pub struct NetScratch {
     pub pre: Vec<Vec<f32>>,
     pub post: Vec<Vec<f32>>,
+    pub ln_xhat: Vec<Vec<f32>>,
+    pub ln_inv_std: Vec<Vec<f32>>,
     pub delta_a: Vec<f32>,
     pub delta_b: Vec<f32>,
 }
@@ -210,15 +409,23 @@ impl NetScratch {
     pub fn new(net: &Net, max_batch: usize) -> Self {
         let mut pre = Vec::with_capacity(net.layers.len());
         let mut post = Vec::with_capacity(net.layers.len());
+        let mut ln_xhat = Vec::with_capacity(net.layer_norms.len());
+        let mut ln_inv_std = Vec::with_capacity(net.layer_norms.len());
         let mut max_dim = 1usize;
         for l in &net.layers {
             max_dim = max_dim.max(l.in_dim).max(l.out_dim);
             pre.push(vec![0.0; max_batch * l.out_dim]);
             post.push(vec![0.0; max_batch * l.out_dim]);
         }
+        for ln in &net.layer_norms {
+            ln_xhat.push(vec![0.0; max_batch * ln.dim]);
+            ln_inv_std.push(vec![0.0; max_batch]);
+        }
         Self {
             pre,
             post,
+            ln_xhat,
+            ln_inv_std,
             delta_a: vec![0.0; max_batch * max_dim],
             delta_b: vec![0.0; max_batch * max_dim],
         }
@@ -229,6 +436,8 @@ impl NetScratch {
 pub struct Net {
     pub layers: Vec<Lin>,
     pub act: Activation,
+    /// Optional per-hidden-layer LayerNorm (`len == layers.len() - 1` when enabled, empty when off).
+    pub layer_norms: Vec<LayerNorm>,
 }
 
 /// High-accuracy Padé [7/6] approximation to tanh(x), max error < 1e-6 on f32,
@@ -772,7 +981,11 @@ impl Net {
                 layers.push(Lin::new(rng, w[0], w[1]));
             }
         }
-        Net { layers, act }
+        Net {
+            layers,
+            act,
+            layer_norms: Vec::new(),
+        }
     }
     pub fn new_orthogonal(
         rng: &mut Rng,
@@ -787,19 +1000,46 @@ impl Net {
             let gain = if i + 1 == n { last_gain } else { hidden_gain };
             layers.push(Lin::new_orthogonal(rng, w[0], w[1], gain));
         }
-        Net { layers, act }
+        Net {
+            layers,
+            act,
+            layer_norms: Vec::new(),
+        }
+    }
+    /// Enable or disable per-hidden-layer LayerNorm (`Linear -> LayerNorm -> Activation`).
+    pub fn with_layer_norm(mut self, enabled: bool) -> Self {
+        if enabled && self.layers.len() > 1 {
+            self.layer_norms = self.layers[..self.layers.len() - 1]
+                .iter()
+                .map(|l| LayerNorm::new(l.out_dim))
+                .collect();
+        } else {
+            self.layer_norms.clear();
+        }
+        self
+    }
+    pub fn has_layer_norm(&self) -> bool {
+        !self.layer_norms.is_empty()
     }
     pub fn zero_grad(&mut self) {
         for l in self.layers.iter_mut() {
             l.zero_grad();
         }
+        for ln in self.layer_norms.iter_mut() {
+            ln.zero_grad();
+        }
     }
     pub fn grad_norm_sq(&self) -> f32 {
-        self.layers.iter().map(|l| l.grad_norm_sq()).sum()
+        let lin: f32 = self.layers.iter().map(|l| l.grad_norm_sq()).sum();
+        let ln: f32 = self.layer_norms.iter().map(|l| l.grad_norm_sq()).sum();
+        lin + ln
     }
     pub fn scale_grad(&mut self, scale: f32) {
         for l in self.layers.iter_mut() {
             l.scale_grad(scale);
+        }
+        for ln in self.layer_norms.iter_mut() {
+            ln.scale_grad(scale);
         }
     }
     pub fn clip_grad_norm(&mut self, max_norm: f32) -> f32 {
@@ -813,14 +1053,23 @@ impl Net {
         for l in self.layers.iter_mut() {
             l.adam_step(lr, t);
         }
+        for ln in self.layer_norms.iter_mut() {
+            ln.adam_step(lr, t);
+        }
     }
     pub fn copy_params_from(&mut self, other: &Net) {
         for (dst, src) in self.layers.iter_mut().zip(other.layers.iter()) {
             dst.copy_params_from(src);
         }
+        for (dst, src) in self.layer_norms.iter_mut().zip(other.layer_norms.iter()) {
+            dst.copy_params_from(src);
+        }
     }
     pub fn polyak_from(&mut self, other: &Net, tau: f32) {
         for (dst, src) in self.layers.iter_mut().zip(other.layers.iter()) {
+            dst.polyak_from(src, tau);
+        }
+        for (dst, src) in self.layer_norms.iter_mut().zip(other.layer_norms.iter()) {
             dst.polyak_from(src, tau);
         }
     }
@@ -832,6 +1081,7 @@ impl Net {
         sc: &'a mut NetScratch,
     ) -> &'a [f32] {
         let last = self.layers.len() - 1;
+        let has_ln = !self.layer_norms.is_empty();
         for (li, layer) in self.layers.iter().enumerate() {
             let out_len = batch * layer.out_dim;
             let inp = if li == 0 {
@@ -841,6 +1091,14 @@ impl Net {
             };
             linear_forward(layer, inp, &mut sc.pre[li][..out_len], batch);
             if li != last {
+                if has_ln {
+                    self.layer_norms[li].forward_cached(
+                        &mut sc.pre[li][..out_len],
+                        &mut sc.ln_xhat[li][..out_len],
+                        &mut sc.ln_inv_std[li][..batch],
+                        batch,
+                    );
+                }
                 apply_act(
                     self.act,
                     &sc.pre[li][..out_len],
@@ -861,6 +1119,7 @@ impl Net {
         sc: &mut NetScratch,
     ) {
         let n_layers = self.layers.len();
+        let has_ln = !self.layer_norms.is_empty();
         sc.delta_a[..grad_out.len()].copy_from_slice(grad_out);
         let mut a_is_delta = true;
         for li in (0..n_layers).rev() {
@@ -888,6 +1147,14 @@ impl Net {
                 layer.input_gradient(delta, grad_in, batch);
                 self.act
                     .backward(grad_in, &sc.pre[li - 1], &sc.post[li - 1]);
+                if has_ln {
+                    self.layer_norms[li - 1].backward_inplace::<true>(
+                        grad_in,
+                        &sc.ln_xhat[li - 1][..batch * in_dim],
+                        &sc.ln_inv_std[li - 1][..batch],
+                        batch,
+                    );
+                }
                 a_is_delta = !a_is_delta;
             }
         }
@@ -925,34 +1192,57 @@ impl Net {
         mut dst: &'a mut [f32],
         mut src: &'a mut [f32],
     ) {
+        let has_ln = !self.layer_norms.is_empty();
         src[..x.len()].copy_from_slice(x);
         for (i, layer) in self.layers.iter().enumerate() {
             let input = &src[..batch * layer.in_dim];
             let output = &mut dst[..batch * layer.out_dim];
             linear_forward(layer, input, output, batch);
             if i + 1 != self.layers.len() {
+                if has_ln {
+                    self.layer_norms[i].forward_inplace(output, batch);
+                }
                 apply_act_inplace(self.act, output);
             }
             std::mem::swap(&mut src, &mut dst);
         }
     }
-    // Returns (final pre-activation, cache: [input, pre_0, post_0, ..., final]).
+    // Returns (final pre-activation, cache: [input, pre_0, post_0, ..., final, (ln_xhat_0, ln_r_0, ...)]).
     pub fn forward(&self, x: &[f32], batch: usize) -> (Vec<f32>, Vec<Vec<f32>>) {
-        let mut cache: Vec<Vec<f32>> = Vec::with_capacity(self.layers.len() * 2 + 1);
+        let n_layers = self.layers.len();
+        let has_ln = !self.layer_norms.is_empty();
+        let mut cache: Vec<Vec<f32>> =
+            Vec::with_capacity(n_layers * 2 + if has_ln { 2 * (n_layers - 1) } else { 0 });
+        let mut ln_extra: Vec<Vec<f32>> = if has_ln {
+            Vec::with_capacity(2 * (n_layers - 1))
+        } else {
+            Vec::new()
+        };
         cache.push(x.to_vec());
         for (li, layer) in self.layers.iter().enumerate() {
             let mut pre = vec![0.; batch * layer.out_dim];
             linear_forward(layer, cache.last().unwrap(), &mut pre, batch);
-            if li + 1 == self.layers.len() {
+            if li + 1 == n_layers {
                 cache.push(pre);
             } else {
+                if has_ln {
+                    let mut xh = vec![0.; pre.len()];
+                    let mut inv_std = vec![0.; batch];
+                    self.layer_norms[li].forward_cached(&mut pre, &mut xh, &mut inv_std, batch);
+                    ln_extra.push(xh);
+                    ln_extra.push(inv_std);
+                }
                 let mut post = vec![0.; pre.len()];
                 apply_act(self.act, &pre, &mut post);
                 cache.push(pre);
                 cache.push(post);
             }
         }
-        (cache.last().unwrap().clone(), cache)
+        let out = cache.last().unwrap().clone();
+        if has_ln {
+            cache.extend(ln_extra);
+        }
+        (out, cache)
     }
     // grad_out is d loss / d final pre-activation. Returns d loss / d input.
     pub fn backward(&mut self, cache: &[Vec<f32>], batch: usize, grad_out: &[f32]) -> Vec<f32> {
@@ -985,6 +1275,7 @@ impl Net {
         grad_out: &[f32],
     ) -> Vec<f32> {
         let n_layers = self.layers.len();
+        let has_ln = !self.layer_norms.is_empty();
         let mut delta: Vec<f32> = grad_out.to_vec();
         for li in (0..n_layers).rev() {
             let layer = &mut self.layers[li];
@@ -999,6 +1290,15 @@ impl Net {
             layer.input_gradient(&delta, &mut grad_in, batch);
             if li > 0 {
                 self.act.backward(&mut grad_in, &cache[2 * li - 1], inp);
+                if has_ln {
+                    let base = 2 * n_layers + 2 * (li - 1);
+                    self.layer_norms[li - 1].backward_inplace::<PARAMETERS>(
+                        &mut grad_in,
+                        &cache[base],
+                        &cache[base + 1],
+                        batch,
+                    );
+                }
             }
             delta = grad_in;
         }
@@ -1056,9 +1356,10 @@ impl ActorCritic {
             &[64, 64],
             Activation::Tanh,
             ortho_init,
+            false,
         )
     }
-    /// Configurable actor-critic architecture (supports RSL-RL `[512, 256, 128]` ELU and asymmetric critics).
+    /// Configurable actor-critic architecture (supports LayerNorm + ELU, RSL-RL pyramids, and asymmetric critics).
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_arch(
         rng: &mut Rng,
@@ -1070,6 +1371,7 @@ impl ActorCritic {
         critic_hidden: &[usize],
         act: Activation,
         ortho_init: bool,
+        layer_norm: bool,
     ) -> Self {
         let mut a_dims = Vec::with_capacity(actor_hidden.len() + 2);
         a_dims.push(obs_dim);
@@ -1082,13 +1384,16 @@ impl ActorCritic {
         let (actor, critic) = if ortho_init {
             let hidden_gain = 2.0f32.sqrt();
             (
-                Net::new_orthogonal(rng, &a_dims, act, hidden_gain, 0.01),
-                Net::new_orthogonal(rng, &c_dims, act, hidden_gain, 1.0),
+                Net::new_orthogonal(rng, &a_dims, act, hidden_gain, 0.01)
+                    .with_layer_norm(layer_norm),
+                Net::new_orthogonal(rng, &c_dims, act, hidden_gain, 1.0)
+                    .with_layer_norm(layer_norm),
             )
         } else {
             (
-                Net::new_with_act_and_last_scale(rng, &a_dims, act, 0.01),
-                Net::new_with_act(rng, &c_dims, act),
+                Net::new_with_act_and_last_scale(rng, &a_dims, act, 0.01)
+                    .with_layer_norm(layer_norm),
+                Net::new_with_act(rng, &c_dims, act).with_layer_norm(layer_norm),
             )
         };
         ActorCritic {
@@ -1140,6 +1445,12 @@ impl ActorCritic {
                 .chain(&self.v_log_std)
                 .chain(&self.act_bound)
                 .all(|v| v.is_finite())
+            && self
+                .actor
+                .layer_norms
+                .iter()
+                .chain(&self.critic.layer_norms)
+                .all(|ln| ln.training_state_is_finite())
             && self
                 .actor
                 .layers
@@ -1367,6 +1678,128 @@ mod grad_tests {
                         numeric
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn layernorm_backward_matches_finite_differences() {
+        for act in [
+            Activation::Tanh,
+            Activation::ReLU,
+            Activation::SiLU,
+            Activation::ELU,
+        ] {
+            let mut rng = Rng::new(11);
+            let mut net = Net::new_with_act(&mut rng, &[3, 6, 5, 1], act).with_layer_norm(true);
+            for ln in &mut net.layer_norms {
+                for v in &mut ln.g {
+                    *v = 0.7 + rng.uniform(0.0, 0.6);
+                }
+                for v in &mut ln.b {
+                    *v = rng.uniform(-0.3, 0.3);
+                }
+            }
+            let x = vec![0.3, -0.7, 0.5, 1.2, 0.1, -0.8, -0.4, 0.9, 0.2];
+            net.zero_grad();
+            let (out, cache) = net.forward(&x, 3);
+            let eval_out = net.forward_eval(&x, 3);
+            for (a, b) in out.iter().zip(&eval_out) {
+                assert!((a - b).abs() < 1e-6, "forward_eval mismatch: {a} vs {b}");
+            }
+            let grad_out: Vec<f32> = out.iter().map(|o| 2.0 * o / 3.0).collect();
+            let mut scratch_net = net.clone();
+            let mut sc = NetScratch::new(&scratch_net, 3);
+            let sc_out = scratch_net.forward_with_scratch(&x, 3, &mut sc).to_vec();
+            for (a, b) in out.iter().zip(&sc_out) {
+                assert!((a - b).abs() < 1e-6, "scratch forward mismatch: {a} vs {b}");
+            }
+            scratch_net.zero_grad();
+            scratch_net.backward_with_scratch(&x, 3, &grad_out, &mut sc);
+
+            let dx = net.backward(&cache, 3, &grad_out);
+            for (a, b) in net.layers.iter().zip(&scratch_net.layers) {
+                for (ga, gb) in a.gw.iter().zip(&b.gw) {
+                    assert!((ga - gb).abs() < 1e-6);
+                }
+                for (ga, gb) in a.gb.iter().zip(&b.gb) {
+                    assert!((ga - gb).abs() < 1e-6);
+                }
+            }
+            for (a, b) in net.layer_norms.iter().zip(&scratch_net.layer_norms) {
+                for (ga, gb) in a.gg.iter().zip(&b.gg) {
+                    assert!((ga - gb).abs() < 1e-6);
+                }
+                for (ga, gb) in a.gb.iter().zip(&b.gb) {
+                    assert!((ga - gb).abs() < 1e-6);
+                }
+            }
+
+            let eps = 1e-3f32;
+            for li in 0..net.layers.len() {
+                for j in 0..net.layers[li].w.len() {
+                    let orig = net.layers[li].w[j];
+                    net.layers[li].w[j] = orig + eps;
+                    let lp = loss_of(&net, &x);
+                    net.layers[li].w[j] = orig - eps;
+                    let lm = loss_of(&net, &x);
+                    net.layers[li].w[j] = orig;
+                    let numeric = (lp - lm) / (2.0 * eps);
+                    let analytic = net.layers[li].gw[j];
+                    let tol = 3e-2 + 3e-2 * numeric.abs();
+                    assert!(
+                        (analytic - numeric).abs() <= tol,
+                        "LN {:?} w[{li}][{j}] analytic {analytic} numeric {numeric}",
+                        act
+                    );
+                }
+            }
+            for li in 0..net.layer_norms.len() {
+                for j in 0..net.layer_norms[li].dim {
+                    let og = net.layer_norms[li].g[j];
+                    net.layer_norms[li].g[j] = og + eps;
+                    let lp = loss_of(&net, &x);
+                    net.layer_norms[li].g[j] = og - eps;
+                    let lm = loss_of(&net, &x);
+                    net.layer_norms[li].g[j] = og;
+                    let num_g = (lp - lm) / (2.0 * eps);
+                    let ana_g = net.layer_norms[li].gg[j];
+                    let tol = 2e-2 + 2e-2 * num_g.abs();
+                    assert!(
+                        (ana_g - num_g).abs() <= tol,
+                        "LN {:?} gamma[{li}][{j}] analytic {ana_g} numeric {num_g}",
+                        act
+                    );
+
+                    let ob = net.layer_norms[li].b[j];
+                    net.layer_norms[li].b[j] = ob + eps;
+                    let lp = loss_of(&net, &x);
+                    net.layer_norms[li].b[j] = ob - eps;
+                    let lm = loss_of(&net, &x);
+                    net.layer_norms[li].b[j] = ob;
+                    let num_b = (lp - lm) / (2.0 * eps);
+                    let ana_b = net.layer_norms[li].gb[j];
+                    let tol = 2e-2 + 2e-2 * num_b.abs();
+                    assert!(
+                        (ana_b - num_b).abs() <= tol,
+                        "LN {:?} beta[{li}][{j}] analytic {ana_b} numeric {num_b}",
+                        act
+                    );
+                }
+            }
+            for j in 0..x.len() {
+                let mut xp = x.clone();
+                let mut xm = x.clone();
+                xp[j] += eps;
+                xm[j] -= eps;
+                let num_x = (loss_of(&net, &xp) - loss_of(&net, &xm)) / (2.0 * eps);
+                let tol = 3e-2 + 3e-2 * num_x.abs();
+                assert!(
+                    (dx[j] - num_x).abs() <= tol,
+                    "LN {:?} dx[{j}] analytic {} numeric {num_x}",
+                    act,
+                    dx[j]
+                );
             }
         }
     }

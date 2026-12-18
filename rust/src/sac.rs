@@ -29,6 +29,7 @@ pub struct Config {
     pub alpha: f32,
     pub autotune: bool,
     pub hidden: usize,
+    pub layer_norm: bool,
     pub utd_ratio: usize,
 }
 
@@ -48,7 +49,8 @@ impl Default for Config {
             target_network_frequency: 1,
             alpha: 0.2,
             autotune: true,
-            hidden: 64,
+            hidden: 256,
+            layer_norm: true,
             utd_ratio: 1,
         }
     }
@@ -165,10 +167,17 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
     let mut actor = Net::new_with_act(
         &mut rng,
         &[od, cfg.hidden, cfg.hidden, 2 * ad],
-        Activation::ReLU,
-    );
+        Activation::ELU,
+    )
+    .with_layer_norm(cfg.layer_norm);
     observe(&actor, 0);
-    let mut critics = TwinQ::new(&mut rng, od + ad, cfg.hidden);
+    let mut critics = TwinQ::new_with_arch(
+        &mut rng,
+        od + ad,
+        cfg.hidden,
+        Activation::ELU,
+        cfg.layer_norm,
+    );
     let target_entropy = -(ad as f32);
     let (mut log_alpha, mut m_alpha, mut v_alpha, mut alpha) = {
         cfg.validate();

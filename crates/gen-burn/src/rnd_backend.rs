@@ -102,7 +102,7 @@ impl Default for RndPpoConfig {
     fn default() -> Self {
         Self {
             ppo: ferroflow::ppo::Config::default(),
-            predictor_hidden: 64,
+            predictor_hidden: 128,
             feature_dim: 32,
             predictor_learning_rate: 3e-4,
             intrinsic_weight: 0.05,

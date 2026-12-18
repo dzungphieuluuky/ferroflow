@@ -3,13 +3,13 @@
 //! Env state and RNG state are not saved. Resume starts a fresh episode
 //! with the loaded policy and optimizer state.
 
-use crate::mlp::{ActorCritic, Lin, Net};
+use crate::mlp::{ActorCritic, LayerNorm, Lin, Net};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 const MAGIC: &[u8] = b"FFCK";
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 const MAX_DIM: u32 = 100_000;
 const MAX_LAYERS: u32 = 64;
 
@@ -105,10 +105,19 @@ fn save_net(w: &mut dyn Write, net: &Net) -> io::Result<()> {
         w_vec(w, &l.vw)?;
         w_vec(w, &l.vb)?;
     }
+    w.write_all(&[u8::from(!net.layer_norms.is_empty())])?;
+    for ln in &net.layer_norms {
+        w_vec(w, &ln.g)?;
+        w_vec(w, &ln.b)?;
+        w_vec(w, &ln.mg)?;
+        w_vec(w, &ln.mb)?;
+        w_vec(w, &ln.vg)?;
+        w_vec(w, &ln.vb)?;
+    }
     Ok(())
 }
 
-fn load_net(c: &mut Cur, has_act: bool) -> io::Result<Net> {
+fn load_net(c: &mut Cur, has_act: bool, has_ln: bool) -> io::Result<Net> {
     let act = if has_act {
         act_from_u8(c.u8()?)?
     } else {
@@ -144,7 +153,33 @@ fn load_net(c: &mut Cur, has_act: bool) -> io::Result<Net> {
         }
         layers.push(Lin::from_state(nin, nout, w, b, mw, mb, vw, vb));
     }
-    Ok(Net { layers, act })
+    let mut layer_norms = Vec::new();
+    if has_ln {
+        let ln_flag = c.u8()?;
+        if ln_flag > 1 {
+            return Err(invalid("bad layernorm flag"));
+        }
+        if ln_flag == 1 && layers.len() > 1 {
+            for l in &layers[..layers.len() - 1] {
+                let d = l.out_dim;
+                let g = c.vec_f32(d)?;
+                let b = c.vec_f32(d)?;
+                let mg = c.vec_f32(d)?;
+                let mb = c.vec_f32(d)?;
+                let vg = c.vec_f32(d)?;
+                let vb = c.vec_f32(d)?;
+                if vg.iter().chain(&vb).any(|&v| v < 0.) {
+                    return Err(invalid("negative LayerNorm Adam second moment"));
+                }
+                layer_norms.push(LayerNorm::from_state(d, g, b, mg, mb, vg, vb));
+            }
+        }
+    }
+    Ok(Net {
+        layers,
+        act,
+        layer_norms,
+    })
 }
 
 fn write_atomic(
@@ -195,7 +230,13 @@ pub fn save(net: &ActorCritic, adam_t: f32, path: &Path) -> io::Result<()> {
         .layers
         .iter()
         .chain(&net.critic.layers)
-        .any(|l| l.vw.iter().chain(&l.vb).any(|&v| v < 0.));
+        .any(|l| l.vw.iter().chain(&l.vb).any(|&v| v < 0.))
+        || net
+            .actor
+            .layer_norms
+            .iter()
+            .chain(&net.critic.layer_norms)
+            .any(|ln| ln.vg.iter().chain(&ln.vb).any(|&v| v < 0.));
     if !net.parameters_and_optimizer_are_finite()
         || has_neg_v
         || !adam_t.is_finite()
@@ -230,7 +271,7 @@ pub fn load(path: &Path) -> io::Result<(ActorCritic, f32)> {
             let act_bound = c.vec_f32(nb)?;
             (nb, act_bound, vec![ls; nb], vec![m; nb], vec![v; nb])
         }
-        2 | VERSION => {
+        2 | 3 | VERSION => {
             let nb = c.u32()? as usize;
             if nb == 0 || nb > MAX_DIM as usize {
                 return Err(invalid("bad act_bound len"));
@@ -244,8 +285,9 @@ pub fn load(path: &Path) -> io::Result<(ActorCritic, f32)> {
         _ => return Err(invalid("unsupported checkpoint version")),
     };
     let has_act = version >= 3;
-    let actor = load_net(&mut c, has_act)?;
-    let critic = load_net(&mut c, has_act)?;
+    let has_ln = version >= 4;
+    let actor = load_net(&mut c, has_act, has_ln)?;
+    let critic = load_net(&mut c, has_act, has_ln)?;
     if c.pos != data.len() {
         return Err(invalid("trailing bytes in checkpoint"));
     }
@@ -476,7 +518,7 @@ mod tests {
     fn rslrl_elu_multilayer_roundtrip() {
         use crate::mlp::Activation;
         let mut rng = Rng::new(99);
-        let net = ActorCritic::new_with_arch(
+        let mut net = ActorCritic::new_with_arch(
             &mut rng,
             5,
             8,
@@ -486,7 +528,10 @@ mod tests {
             &[32, 16, 8],
             Activation::ELU,
             true,
+            true,
         );
+        net.actor.layer_norms[0].g[0] = 1.37;
+        net.actor.layer_norms[0].b[1] = -0.25;
         let obs = [0.4, -0.8, 0.2, -0.1, 0.9];
         let cobs = [0.4, -0.8, 0.2, -0.1, 0.9, -0.5, 0.3, 0.1];
         let mean_before = net.actor.forward(&obs, 1).0;
@@ -498,6 +543,8 @@ mod tests {
         assert_eq!(step, 12.0);
         assert_eq!(loaded.actor.act, Activation::ELU);
         assert_eq!(loaded.critic.act, Activation::ELU);
+        assert!(loaded.actor.has_layer_norm());
+        assert!(loaded.critic.has_layer_norm());
         assert_eq!(loaded.actor.layers.len(), 4);
         assert_eq!(loaded.critic.layers.len(), 4);
         assert_bits_eq(&loaded.actor.forward(&obs, 1).0, &mean_before);

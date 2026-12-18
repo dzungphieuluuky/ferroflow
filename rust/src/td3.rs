@@ -21,6 +21,7 @@ pub struct Config {
     pub policy_frequency: usize,
     pub noise_clip: f32,
     pub hidden: usize,
+    pub layer_norm: bool,
     pub utd_ratio: usize,
 }
 
@@ -39,7 +40,8 @@ impl Default for Config {
             learning_starts: 2_000,
             policy_frequency: 2,
             noise_clip: 0.5,
-            hidden: 64,
+            hidden: 256,
+            layer_norm: true,
             utd_ratio: 1,
         }
     }
@@ -142,7 +144,8 @@ impl Policy for Net {
 }
 
 fn deterministic(rng: &mut Rng, od: usize, ad: usize, cfg: &Config) -> Net {
-    Net::new_with_act(rng, &[od, cfg.hidden, cfg.hidden, ad], Activation::ReLU)
+    Net::new_with_act(rng, &[od, cfg.hidden, cfg.hidden, ad], Activation::ELU)
+        .with_layer_norm(cfg.layer_norm)
 }
 
 pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
@@ -197,7 +200,13 @@ fn learn<P: Policy>(
     let mut observe = observe;
     observe(&actor, 0);
     cfg.validate();
-    let mut critics = TwinQ::new(&mut rng, od + ad, cfg.hidden);
+    let mut critics = TwinQ::new_with_arch(
+        &mut rng,
+        od + ad,
+        cfg.hidden,
+        Activation::ELU,
+        cfg.layer_norm,
+    );
     let mut target_actor = actor.clone();
     let mut rb = ReplayBuffer::new(cfg.buffer_size, od, ad);
     let (mut rollout, mut obs) = Collector::start(envs, &mut rng);

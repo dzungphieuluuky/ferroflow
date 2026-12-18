@@ -107,6 +107,8 @@ const BOOL_FLAGS: &[&str] = &[
     "--eval-only",
     "--keep-decoder",
     "--norm-obs",
+    "--layer-norm",
+    "--no-layer-norm",
     "--ortho-init",
     "--par",
     "--probe",
@@ -212,6 +214,12 @@ fn main() {
             _ => panic!("unknown --activation {s}"),
         };
     }
+    if has_flag("--layer-norm") {
+        cfg.layer_norm = true;
+    }
+    if has_flag("--no-layer-norm") {
+        cfg.layer_norm = false;
+    }
     if has_flag("--clip-vloss") {
         cfg.clip_vloss = true;
     }
@@ -316,6 +324,9 @@ fn main() {
             dcfg.seed = option("--seed", dcfg.seed);
             dcfg.lr = option("--lr", dcfg.lr);
             dcfg.hidden = option("--hidden", dcfg.hidden);
+            if has_flag("--no-layer-norm") {
+                dcfg.layer_norm = false;
+            }
             let ret = ferroflow::dqn::run_cartpole(&dcfg);
             println!("final avg episodic return: {:.1}", ret);
             return;
@@ -327,6 +338,9 @@ fn main() {
             tcfg.lr = option("--lr", tcfg.lr);
             tcfg.hidden = option("--hidden", tcfg.hidden);
             tcfg.utd_ratio = option("--utd", tcfg.utd_ratio);
+            if has_flag("--no-layer-norm") {
+                tcfg.layer_norm = false;
+            }
             let flow = (algo == "qf3").then(|| {
                 let mut q = ferroflow::qf3::Config {
                     td3: tcfg.clone(),
@@ -372,6 +386,9 @@ fn main() {
             scfg.policy_lr = option("--lr", scfg.policy_lr);
             scfg.hidden = option("--hidden", scfg.hidden);
             scfg.utd_ratio = option("--utd", scfg.utd_ratio);
+            if has_flag("--no-layer-norm") {
+                scfg.layer_norm = false;
+            }
             train(
                 &env_name,
                 |env| ferroflow::sac::run(&scfg, env),

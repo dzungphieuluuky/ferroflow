@@ -285,3 +285,21 @@ ACCEPT for W1 simulation throughput and RSL-RL architecture correctness (EXP-058
   - `hopper`: `N=16` `76.4k → 100.0k` (**+31.0%**), `N=64` `85.1k → 102.1k` (**+19.9%**), `N=256` `86.7k → 89.8k` (**+3.5%**).
   - `halfcheetah`: `N=16` `125.1k → 223.7k` (**+78.8%**), `N=64` `230.1k` (>1.15M MuJoCo substeps/s), `N=256` `161.3k → 207.9k` (**+28.9%**).
 - **RSL-RL end-to-end learning verification** (HalfCheetah-v4, `--envs 16 --par --rslrl --rollout 128 --minibatch 256 --epochs 5 --seed 1`): `[256, 128, 64]` ELU reached `2,220.0` in 500k steps (48.7s, ~10.3k env-steps/s); `[512, 256, 128]` ELU reached `660.2` in 200k steps (54.1s). Roll back with `git revert <PE-62-commit>`.
+
+### PE-63 Stronger default architecture: LayerNorm + ELU MLP (perf/PE-63-layernorm-elu-default)
+
+ACCEPT for correctness and local learning verification (EXP-059). Bprev `5913512`.
+- **Native `LayerNorm`** (`rust/src/mlp.rs`, `backend.rs`, `checkpoint.rs`):
+  - Added per-hidden-layer learnable `LayerNorm` (`gamma`, `beta`, Adam moments, Polyak/copy/grad-clip/finite validation) wired through `forward`/`backprop`, `forward_with_scratch`/`backward_with_scratch` (`NetScratch`), and `forward_eval`.
+  - Verified analytic gradients (`w`, `gamma`, `beta`, `dx`, `forward_eval`, and `NetScratch` parity) against finite differences across all 4 activations (`Tanh`, `ReLU`, `SiLU`, `ELU`).
+  - Bumped checkpoint `VERSION = 4` to persist per-hidden-layer `LayerNorm` parameters and Adam moments while preserving v1/v2/v3 read compatibility.
+- **New default architectures** (`ppo.rs`, `sac.rs`, `td3.rs`, `critics.rs`, `dqn.rs`, `main.rs`, `crates/gen-burn`):
+  - **PPO**: `[256, 128, 64]` LayerNorm + ELU (CLI `--layer-norm` / `--no-layer-norm`).
+  - **SAC / TD3 / QF3 (`TwinQ`)**: `[256, 256]` LayerNorm + ELU.
+  - **DQN**: `[128, 128]` LayerNorm + ELU.
+  - **Burn backends**: `hidden = 256` (TQC) and `hidden = 128` (PPG, Recurrent PPO, C51, QDagger, RND predictor).
+- **Local verification** (AMD Ryzen 7 PRO 7840U 8C/16T, release `mujoco,gemm`, seed 1):
+  - Default PPO HalfCheetah-v4 (500k steps, 16 envs, `--par`): **`1,919.6`** (peak `2,014.2`, `v_mse 0.0`) in **33.4s** (~15.0k env-steps/s).
+  - Default SAC HalfCheetah-v4 (50k steps, 4 envs, `--par`, `utd=1`): **`3,640.4`** (vs `3,274.1` ReLU `[128, 128]` in EXP-055).
+  - Default DQN CartPole (50k steps): peaked at **`401.8`** (final `245.1`) in **3.7s**.
+  - All workspace, `mujoco`, `exact-cpu,ppo-scratch`, and `gen-burn --features cpu,rl` tests + strict `clippy` passed. Roll back with `git revert <PE-63-commit>`.
