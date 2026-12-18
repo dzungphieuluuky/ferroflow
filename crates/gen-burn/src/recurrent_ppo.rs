@@ -32,14 +32,14 @@ impl Default for RecurrentPpoConfig {
         Self {
             seed: 1,
             total_steps: 50_000,
-            rollout_steps: 128,
+            rollout_steps: 32,
             hidden: 64,
             epochs: 4,
-            learning_rate: 3e-4,
+            learning_rate: 1e-3,
             gamma: 0.99,
             gae_lambda: 0.95,
             clip: 0.2,
-            value_weight: 0.5,
+            value_weight: 0.05,
             entropy_weight: 0.01,
         }
     }
@@ -172,7 +172,7 @@ impl BurnRecurrentPpo {
             update: Network::new(rng, &[gate, cfg.hidden], &d),
             candidate: Network::new(rng, &[gate, cfg.hidden], &d),
             actor: Network::new(rng, &[cfg.hidden, actions], &d),
-            critic: Network::new(rng, &[cfg.hidden, 1], &d),
+            critic: Network::new(rng, &[cfg.hidden, cfg.hidden, 1], &d),
         }
         .train();
         Self {
@@ -279,7 +279,52 @@ impl BurnRecurrentPpo {
             policy_value.is_finite() && critic_value.is_finite(),
             "nonfinite recurrent PPO loss"
         );
-        let gradients = GradientsParams::from_grads(loss.backward(), &self.model);
+        let mut gradients = GradientsParams::from_grads(loss.backward(), &self.model);
+        // Clip GRU+actor and critic separately so large CartPole value losses don't shrink policy updates.
+        for group in [
+            vec![
+                &self.model.reset,
+                &self.model.update,
+                &self.model.candidate,
+                &self.model.actor,
+            ],
+            vec![&self.model.critic],
+        ] {
+            let mut norm_sq = 0.0f32;
+            for net in &group {
+                for l in &net.layers {
+                    let w = l.weight.id;
+                    let b = l.bias.as_ref().unwrap().id;
+                    norm_sq += gradients
+                        .get::<2>(w)
+                        .unwrap()
+                        .square()
+                        .sum()
+                        .into_scalar::<f32>()
+                        + gradients
+                            .get::<1>(b)
+                            .unwrap()
+                            .square()
+                            .sum()
+                            .into_scalar::<f32>();
+                }
+            }
+            let norm = norm_sq.sqrt();
+            assert!(norm.is_finite(), "nonfinite recurrent PPO gradient");
+            if norm > 1.0 {
+                let scale = 1.0 / norm;
+                for net in &group {
+                    for l in &net.layers {
+                        let w = l.weight.id;
+                        let b = l.bias.as_ref().unwrap().id;
+                        let gw = gradients.remove::<2>(w).unwrap();
+                        let gb = gradients.remove::<1>(b).unwrap();
+                        gradients.register(w, gw * scale);
+                        gradients.register(b, gb * scale);
+                    }
+                }
+            }
+        }
         self.model = self.optimizer.step(
             self.config.learning_rate as f64,
             self.model.clone(),
@@ -381,6 +426,19 @@ pub fn run_burn_recurrent_ppo_cartpole_observed(
             .zip(old_values)
             .map(|(a, v)| a + v)
             .collect();
+        if batch.advantages.len() > 1 {
+            let mean = batch.advantages.iter().sum::<f32>() / batch.advantages.len() as f32;
+            let var = batch
+                .advantages
+                .iter()
+                .map(|a| (a - mean) * (a - mean))
+                .sum::<f32>()
+                / batch.advantages.len() as f32;
+            let std = var.sqrt() + 1e-8;
+            for a in &mut batch.advantages {
+                *a = (*a - mean) / std;
+            }
+        }
         for _ in 0..cfg.epochs {
             let health = learner.update(&batch);
             assert!(health.policy_loss.is_finite() && health.value_loss.is_finite());

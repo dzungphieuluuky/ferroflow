@@ -39,7 +39,7 @@ impl Default for PpgConfig {
             policy_epochs: 4,
             aux_every: 8,
             aux_epochs: 6,
-            lr: 3e-4,
+            lr: 5e-4,
             gamma: 0.99,
             gae_lambda: 0.95,
             clip: 0.2,
@@ -105,6 +105,47 @@ fn categorical(logits: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
     let shift = logits.clone() - logits.clone().detach().max_dim(1);
     let lp = shift.clone() - shift.clone().exp().sum_dim(1).log();
     (lp.clone(), lp.exp())
+}
+
+fn clip_net_grads(nets: &[&Network], g: &mut GradientsParams, max_norm: f32) {
+    let mut norm_sq = 0.0f32;
+    for net in nets {
+        for l in &net.layers {
+            if let Some(gw) = g.get::<2>(l.weight.id) {
+                norm_sq += gw.square().sum().into_scalar::<f32>();
+            }
+            if let Some(gb) = g.get::<1>(l.bias.as_ref().unwrap().id) {
+                norm_sq += gb.square().sum().into_scalar::<f32>();
+            }
+        }
+    }
+    let norm = norm_sq.sqrt();
+    assert!(norm.is_finite(), "nonfinite PPG gradient");
+    if norm > max_norm {
+        let scale = max_norm / norm;
+        for net in nets {
+            for l in &net.layers {
+                let w = l.weight.id;
+                let b = l.bias.as_ref().unwrap().id;
+                if let Some(gw) = g.remove::<2>(w) {
+                    g.register(w, gw * scale);
+                }
+                if let Some(gb) = g.remove::<1>(b) {
+                    g.register(b, gb * scale);
+                }
+            }
+        }
+    }
+}
+
+fn clip_ppg_grads(model: &PpgModel, g: &mut GradientsParams, max_norm: f32) {
+    // Clip actor/trunk/aux and critic separately so large critic errors never shrink policy gradients.
+    clip_net_grads(
+        &[&model.trunk, &model.policy, &model.auxiliary],
+        g,
+        max_norm,
+    );
+    clip_net_grads(&[&model.critic], g, max_norm);
 }
 
 #[derive(Clone)]
@@ -232,7 +273,8 @@ impl BurnPpg {
             pg + err * (0.5 * self.config.value_weight) - entropy * self.config.entropy_weight;
         let value = loss.clone().into_scalar::<f32>();
         assert!(value.is_finite(), "nonfinite PPG policy loss");
-        let g = GradientsParams::from_grads(loss.backward(), &self.model);
+        let mut g = GradientsParams::from_grads(loss.backward(), &self.model);
+        clip_ppg_grads(&self.model, &mut g, 1.0);
         self.model = self
             .optimizer
             .step(self.config.lr as f64, self.model.clone(), g);
@@ -260,7 +302,8 @@ impl BurnPpg {
         );
         let value = loss.clone().into_scalar::<f32>();
         assert!(value.is_finite(), "nonfinite PPG aux loss");
-        let g = GradientsParams::from_grads(loss.backward(), &self.model);
+        let mut g = GradientsParams::from_grads(loss.backward(), &self.model);
+        clip_ppg_grads(&self.model, &mut g, 1.0);
         self.model = self
             .optimizer
             .step(self.config.lr as f64, self.model.clone(), g);
@@ -354,6 +397,14 @@ pub fn run_burn_ppg_cartpole_observed(
             next_value = old_values[i];
         }
         let returns = adv.iter().zip(&old_values).map(|(a, v)| a + v).collect();
+        if adv.len() > 1 {
+            let mean = adv.iter().sum::<f32>() / adv.len() as f32;
+            let var = adv.iter().map(|a| (a - mean) * (a - mean)).sum::<f32>() / adv.len() as f32;
+            let std = var.sqrt() + 1e-8;
+            for a in &mut adv {
+                *a = (*a - mean) / std;
+            }
+        }
         let rollout = PpgBatch {
             observations: old_obs,
             actions,

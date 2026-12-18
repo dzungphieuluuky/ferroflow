@@ -253,3 +253,13 @@ Colab Standard CPU (Intel Xeon 2.20 GHz, 2 vCPU, Linux 6.6.159+ x86_64, hash-ver
 - **Burn RND-PPO (8,192 steps, Pendulum, seeds 11–13)**: 3/3 positive, median gain **`+5.87`** (vs `+3.14` in EXP-050).
 - **Burn A2C (32,768 steps, Pendulum, seeds 11–13)**: 256 updates (`8×16`) still update-starved (`+1.58`, `-3.12`, `+9.14`); shorter `n_steps` (e.g. `5`) needed for A2C.
 - **Tests**: 67 `ferroflow` + 62 `gen-burn` CPU RL + 26 `gen-reference` passed on Colab CPU, plus `fmt`, strict `clippy`, and local non-training crates. Artifacts under `artifacts/runs/pe59/`, `artifacts/runs/pe59-v2/`, `artifacts/runs/pe59-t23/`. Roll back with `git revert <PE-59-commit>`.
+
+### PE-60 Remaining algorithm stabilization (perf/PE-60-remaining-algos-debug)
+
+ACCEPT for learning and CPU correctness (EXP-056). Bprev `af2a9ff`. Fixed remaining weak learners directly on local workstation (AMD Ryzen 7 PRO 7840U, 8C/16T, capped to ~60% CPU):
+- **Burn PPG (`ppg_backend.rs`)**: added per-rollout advantage normalization and separate actor/trunk/aux vs critic gradient clipping (`max_norm=1.0`, `lr=5e-4`). CartPole (20,480 steps, seeds 11–13) jumped to **`230.44` / `295.44` / `129.94`** (mean **`218.6`**, vs `37–105` with combined grad clipping).
+- **Burn Recurrent PPO (`recurrent_ppo.rs`)**: added per-rollout advantage normalization, separate GRU+actor vs critic gradient clipping (`max_norm=1.0`), 2-layer critic head, `value_weight=0.05`, `lr=1e-3`, and 32-step truncated BPTT rollouts. CartPole (20,480 steps, seeds 11–13) improved on 3/3 seeds (`72.50`, `29.88`, `23.19`).
+- **Burn RND-PPO (`pe41_health.rs`)**: restored 128-step Pendulum rollout horizon (`8×128`, `minibatch=64`, `epochs=10`, `lr=5e-4`, `intrinsic_weight=0.01`). Solved Pendulum at 102,400 steps: **`-15.77`** (seed 11, `+107.13`) and **`-18.15`** (seed 12, `+99.66`).
+- **Native FPO++ (`fpo.rs`, `main.rs`)**: added `norm_obs` (`ObsNormalizer` including timeout obs) and `--norm-obs` CLI flag. HalfCheetah-v4 (204,800 steps, seed 1) jumped from **`-39.3`** to **`+474.9`**.
+- **Native HalfCheetah-v4 TD3** (100k steps, 4 envs, `utd=1`, `hidden=128`, `lr=1e-3`, `--features mujoco,gemm`): reached **`1,067.1`**.
+- **Tests**: `cargo fmt --check`, strict `clippy` (workspace + `gen-burn --features cpu,rl`), `cargo test --locked --workspace`, `cargo test --locked -p gen-burn --features cpu,rl --all-targets`, and `cargo test --locked -p ferroflow --features mujoco` (71/71) all passed. Roll back with `git revert <PE-60-commit>`.

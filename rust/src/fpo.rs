@@ -41,6 +41,7 @@ pub struct Config {
     pub neg_adv_clamp: f32,
     pub cfm_diff_clamp: f32,
     pub huber_delta: f32,
+    pub norm_obs: bool,
 }
 
 impl Default for Config {
@@ -70,6 +71,7 @@ impl Default for Config {
             neg_adv_clamp: 20.0,
             cfm_diff_clamp: 10.0,
             huber_delta: 0.0,
+            norm_obs: false,
         }
     }
 }
@@ -637,6 +639,11 @@ fn train_backend<B: FpoBackend>(
     );
 
     let (mut rollout, mut obs) = Collector::start(envs, &mut rng);
+    let mut obs_norm = cfg.norm_obs.then(|| crate::env::ObsNormalizer::new(od));
+    if let Some(norm) = &mut obs_norm {
+        norm.update(&obs);
+        obs = norm.normalize(&obs);
+    }
     let mut storage =
         TrajectoryStorage::new(RolloutShape::new(steps_per_env, n_envs, od, ad).unwrap());
     let mut updates = 0usize;
@@ -701,7 +708,20 @@ fn train_backend<B: FpoBackend>(
                 }
             }
             obs = rollout.step(&env_acts, &mut rng, None);
-            backend.bootstrap_timeouts(&rollout.timeouts, &mut rollout.rewards, cfg.gamma);
+            if let Some(norm) = &mut obs_norm {
+                if !rollout.timeouts.is_empty() {
+                    let norm_timeouts: Vec<(usize, Vec<f32>)> = rollout
+                        .timeouts
+                        .iter()
+                        .map(|(i, last)| (*i, norm.normalize(last)))
+                        .collect();
+                    backend.bootstrap_timeouts(&norm_timeouts, &mut rollout.rewards, cfg.gamma);
+                }
+                norm.update(&obs);
+                obs = norm.normalize(&obs);
+            } else {
+                backend.bootstrap_timeouts(&rollout.timeouts, &mut rollout.rewards, cfg.gamma);
+            }
             storage.rew[base..base + n_envs].copy_from_slice(&rollout.rewards);
             storage.done[base..base + n_envs].copy_from_slice(&rollout.dones);
         }

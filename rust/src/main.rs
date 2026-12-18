@@ -319,6 +319,9 @@ fn main() {
             fcfg.seed = option("--seed", fcfg.seed);
             fcfg.lr = option("--lr", fcfg.lr);
             fcfg.rollout_steps = option("--rollout", fcfg.rollout_steps);
+            if has_flag("--norm-obs") {
+                fcfg.norm_obs = true;
+            }
             train(
                 &env_name,
                 |env| ferroflow::fpo::run(&fcfg, env),

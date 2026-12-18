@@ -435,13 +435,13 @@ fn health(algo: &str, seed: u64, steps: usize, eval_every: usize, device: &Devic
                 seed,
                 total_steps: steps,
                 lr: 1e-3,
-                rollout_steps: 16,
-                minibatch: 128,
-                norm_reward: true,
+                rollout_steps: 32,
+                minibatch: 64,
+                norm_reward: false,
                 ortho_init: true,
                 ..Default::default()
             };
-            let envs: Vec<Box<dyn Env>> = (0..8)
+            let envs: Vec<Box<dyn Env>> = (0..2)
                 .map(|_| Box::new(Pendulum::new(200)) as Box<dyn Env>)
                 .collect();
             let mut env = VecEnv::new(envs);
@@ -477,13 +477,15 @@ fn health(algo: &str, seed: u64, steps: usize, eval_every: usize, device: &Devic
                 ppo: ferroflow::ppo::Config {
                     seed,
                     total_steps: steps,
-                    rollout_steps: 32,
+                    lr: 5e-4,
+                    rollout_steps: 128,
                     minibatch: 64,
-                    epochs: 4,
+                    epochs: 10,
                     norm_reward: true,
                     ortho_init: true,
                     ..Default::default()
                 },
+                intrinsic_weight: 0.01,
                 ..Default::default()
             };
             let envs: Vec<Box<dyn Env>> = (0..8)
