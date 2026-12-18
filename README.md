@@ -86,6 +86,10 @@ cargo xtask bench run --workload W0 --seed 42
 cargo run --release -p ferroflow-runtime --bin ferroflow-serve -- --requests 10000 --k-steps 8
 ```
 
+The serving benchmark measures back-to-back sampler calls. It uses fixed K by default. For a single lane, `--adaptive --deadline-us 40 --k-steps 8` selects K=4 using the 10 μs step estimate for cold start, warm-up and timed requests. This estimate does not guarantee a deadline.
+
+The [Kaggle CPU notebook](benchmarks/kaggle_cpu_rust_vs_python.ipynb) checks transition and optimizer budgets before comparing Rust and Stable-Baselines3 throughput.
+
 ## Optional features
 
 - `ferroflow` with `--features mujoco` enables Hopper, HalfCheetah, Walker2d, and Ant (see [rust/README.md](rust/README.md#build-and-run)).

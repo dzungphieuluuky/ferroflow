@@ -11,5 +11,6 @@ gemm = ["ferroflow/gemm"]
 gemm-threaded = ["gemm", "ferroflow/gemm-threaded"]
 
 [dependencies]
+serde_json = "1"
 ferroflow = { path = "../rust" }
 ferroflow-runtime = { path = "../crates/ferroflow-runtime" }

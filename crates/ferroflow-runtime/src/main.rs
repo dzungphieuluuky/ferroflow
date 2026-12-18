@@ -37,11 +37,27 @@ fn main() {
     let reqs = number(&args, "--requests", 10_000usize);
     let deadline_us = number(&args, "--deadline-us", 20_000u64);
     let seed = number(&args, "--seed", 42);
+    let adaptive = args.iter().any(|a| a == "--adaptive");
 
     assert!(
         od > 0 && cd > 0 && width > 0 && batch > 0 && k > 0 && reqs > 0,
         "dimensions, batch, sampling steps and request count must be positive"
     );
+    let deadline = DeadlineConfig {
+        min_k: k.min(2),
+        max_k: k,
+        budget_us: deadline_us,
+        step_estimate_us: 10,
+    };
+    let (k, mode) = if adaptive {
+        assert_eq!(batch, 1, "--adaptive requires --batch 1");
+        (
+            deadline.chosen_k().expect("invalid deadline configuration"),
+            format!(" (adaptive, max_k={k})"),
+        )
+    } else {
+        (k, String::new())
+    };
     let t_cold = Instant::now();
     let pol = if let Some(p) = arg_val(&args, "--load") {
         FlowInferencePolicy::load_checkpoint(Path::new(&p)).expect("load FFIF checkpoint")
@@ -59,44 +75,33 @@ fn main() {
     let obs = vec![0.25f32; batch * pol.obs_dim];
     let noise = vec![0.1f32; batch * pol.chunk_dim];
     let mut out = vec![0.0f32; batch * pol.chunk_dim];
-    pol.sample_batch_in_place(&obs, &noise, batch, k, &mut out, &mut sc);
+    let mut sample = || pol.sample_batch_in_place(&obs, &noise, batch, k, &mut out, &mut sc);
+    sample();
     let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
-
     for _ in 0..50 {
-        pol.sample_batch_in_place(&obs, &noise, batch, k, &mut out, &mut sc);
+        sample();
     }
 
     if batch == 1 {
         let mut lats = Vec::with_capacity(reqs);
         let mut misses = 0usize;
-        let dcfg = DeadlineConfig {
-            min_k: k.min(2),
-            max_k: k,
-            budget_us: deadline_us,
-            step_estimate_us: 10,
-        };
-        dcfg.validate().expect("invalid deadline configuration");
         for _ in 0..reqs {
-            let dec = pol
-                .sample_deadline_aware(&obs, &noise, dcfg, &mut out, &mut sc)
-                .expect("validated deadline configuration");
-            if dec.deadline_missed {
-                misses += 1;
-            }
-            lats.push(dec.elapsed_us as f64 / 1000.0);
+            let t0 = Instant::now();
+            sample();
+            let elapsed = t0.elapsed();
+            misses += usize::from(deadline.missed(elapsed));
+            lats.push(elapsed.as_secs_f64() * 1000.);
         }
-        lats.sort_by(|a, b| a.total_cmp(b));
+        lats.sort_by(f64::total_cmp);
         println!(
-            "ferroflow-serve B=1 K={k} N={reqs} cold={cold_ms:.3}ms p50={:.3}ms p99={:.3}ms worst={:.3}ms misses={misses} ({:.4}%)",
-            lats[reqs / 2],
-            lats[(reqs * 99) / 100],
-            lats[reqs - 1],
-            misses as f64 / reqs as f64 * 100.0
+            "ferroflow-serve B=1 K={k}{mode} N={reqs} cold={cold_ms:.3}ms p50={:.6}ms p99={:.6}ms worst={:.6}ms misses={misses} ({:.4}%)",
+            lats[reqs / 2], lats[reqs * 99 / 100], lats[reqs - 1],
+            misses as f64 / reqs as f64 * 100.
         );
     } else {
         let t0 = Instant::now();
         for _ in 0..reqs {
-            pol.sample_batch_in_place(&obs, &noise, batch, k, &mut out, &mut sc);
+            sample();
         }
         let secs = t0.elapsed().as_secs_f64();
         println!(

@@ -13,7 +13,7 @@ pub use ddim::Ddim;
 
 use std::io;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAGIC: &[u8; 4] = b"FFIF";
@@ -91,6 +91,17 @@ pub struct DeadlineConfig {
 }
 
 impl DeadlineConfig {
+    /// The step estimate and budget are constant for a fixed workload.
+    pub fn chosen_k(&self) -> Result<usize, EngineError> {
+        self.validate()?;
+        let affordable = (self.budget_us / self.step_estimate_us).min(usize::MAX as u64) as usize;
+        Ok(affordable.clamp(self.min_k, self.max_k))
+    }
+
+    pub fn missed(&self, elapsed: Duration) -> bool {
+        elapsed > Duration::from_micros(self.budget_us)
+    }
+
     /// Bounds must be ordered; never silently substitute a different sampler.
     pub fn validate(&self) -> Result<(), EngineError> {
         if self.min_k == 0
@@ -261,7 +272,8 @@ impl FlowInferencePolicy {
         out: &mut [f32],
         sc: &mut SamplerScratch,
     ) -> Result<InferenceDecision, EngineError> {
-        cfg.validate()?;
+        let t0 = Instant::now();
+        let chosen_k = cfg.chosen_k()?;
         validate_model(self, 1)?;
         let in_dim = self.chunk_dim + TIME_DIM + self.obs_dim;
         if obs.len() != self.obs_dim
@@ -273,15 +285,12 @@ impl FlowInferencePolicy {
         {
             return Err(EngineError::Layout);
         }
-        let t0 = Instant::now();
-        let affordable = (cfg.budget_us / cfg.step_estimate_us).min(usize::MAX as u64) as usize;
-        let chosen_k = affordable.clamp(cfg.min_k, cfg.max_k);
         self.sample_batch_in_place(obs, init_noise, 1, chosen_k, out, sc);
-        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let elapsed = t0.elapsed();
         Ok(InferenceDecision {
             chosen_k,
-            elapsed_us,
-            deadline_missed: elapsed_us > cfg.budget_us,
+            elapsed_us: elapsed.as_micros() as u64,
+            deadline_missed: cfg.missed(elapsed),
         })
     }
 
@@ -422,6 +431,23 @@ mod tests {
         std::fs::write(&bad, b"NOPE").unwrap();
         assert!(FlowInferencePolicy::load_checkpoint(&bad).is_err());
         let _ = std::fs::remove_file(&bad);
+    }
+
+    #[test]
+    fn deadline_boundary_preserves_fractional_microseconds() {
+        let mut cfg = DeadlineConfig {
+            min_k: 2,
+            max_k: 8,
+            budget_us: 40,
+            step_estimate_us: 10,
+        };
+        for ns in [39_999, 40_000, 40_001] {
+            assert_eq!(cfg.missed(Duration::from_nanos(ns)), ns > 40_000);
+        }
+        for (budget, expected) in [(1, 2), (39, 3), (40, 4), (80, 8), (81, 8)] {
+            cfg.budget_us = budget;
+            assert_eq!(cfg.chosen_k().unwrap(), expected);
+        }
     }
 
     #[test]

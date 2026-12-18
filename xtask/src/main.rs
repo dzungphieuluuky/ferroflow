@@ -1,4 +1,4 @@
-//! FerroFlow developer CLI (`cargo xtask ...`): minimal, fast, std-only
+//! FerroFlow developer CLI (`cargo xtask ...`): CPU
 //! workload runner (W0/W4) and paired bootstrap comparator (ROADMAP.md §2.3).
 
 mod learning;
@@ -99,17 +99,6 @@ fn hw_fingerprint() -> String {
     )
 }
 
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
 fn median(vals: &[f64]) -> f64 {
     let mut v = vals.to_vec();
     v.sort_by(|a, b| a.total_cmp(b));
@@ -119,7 +108,7 @@ fn median(vals: &[f64]) -> f64 {
     } else if n % 2 == 1 {
         v[n / 2]
     } else {
-        0.5 * (v[n / 2 - 1] + v[n / 2])
+        v[n / 2 - 1].midpoint(v[n / 2])
     }
 }
 
@@ -136,12 +125,21 @@ fn cv_pct(vals: &[f64]) -> f64 {
 }
 
 /// Paired bootstrap 95% CI on relative effect `(cand - base) / base * 100` (percent).
-fn paired_effect_ci(base: &[f64], cand: &[f64]) -> (f64, f64, f64) {
-    let n = base.len().min(cand.len());
+fn paired_effect_ci(base: &[f64], cand: &[f64]) -> Result<(f64, f64, f64), String> {
+    assert_eq!(base.len(), cand.len(), "mismatched sample counts");
+    let n = base.len();
     assert!(n > 0, "empty sample slice");
-    let diffs: Vec<f64> = (0..n)
-        .map(|i| (cand[i] - base[i]) / base[i].max(1e-12) * 100.0)
-        .collect();
+    let mut diffs = Vec::with_capacity(n);
+    for (&b, &c) in base.iter().zip(cand) {
+        if !b.is_finite() || b <= 0. || !c.is_finite() || c < 0. {
+            return Err("invalid benchmark sample".into());
+        }
+        let effect = (c - b) / b * 100.;
+        if !effect.is_finite() {
+            return Err("nonfinite benchmark effect".into());
+        }
+        diffs.push(effect);
+    }
     let point = median(&diffs);
     let mut rng = Rng::new(0x5EED_B007);
     let mut boots = Vec::with_capacity(2000);
@@ -153,7 +151,7 @@ fn paired_effect_ci(base: &[f64], cand: &[f64]) -> (f64, f64, f64) {
         boots.push(median(&pick));
     }
     boots.sort_by(|a, b| a.total_cmp(b));
-    (point, boots[50], boots[1950])
+    Ok((point, boots[50], boots[1950]))
 }
 
 /// Gate hierarchy (ROADMAP.md §1):
@@ -467,8 +465,13 @@ fn bench_w4(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
     (cold_ms, samples)
 }
 
-/// W6: End-to-end B=1 inference service (p99_ms over `requests`, 20 ms budget, zero-alloc fast path).
-fn bench_w6(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec<f64>) {
+/// W6 sampler microbench: back-to-back B=1 sampler calls (no arrival schedule or queue; not the ROADMAP W6 service gate).
+fn bench_w6(
+    cfg: &BTreeMap<String, String>,
+    seed: u64,
+    reps: usize,
+    reqs: usize,
+) -> (f64, Vec<f64>) {
     let od: usize = cfg
         .get("obs_dim")
         .and_then(|v| v.parse().ok())
@@ -482,10 +485,6 @@ fn bench_w6(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
         .and_then(|v| v.parse().ok())
         .unwrap_or(16);
     let k: usize = cfg.get("k_steps").and_then(|v| v.parse().ok()).unwrap_or(8);
-    let reqs: usize = cfg
-        .get("requests")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(10_000);
     let cd = ad * h;
 
     let t_cold = Instant::now();
@@ -519,7 +518,7 @@ fn bench_w6(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
         let p99 = lats[(reqs * 99) / 100];
         let worst = lats[reqs - 1];
         eprintln!(
-            "W6 rep (N={reqs}): p50={p50:.3}ms p99={p99:.3}ms worst={worst:.3}ms misses={misses} ({:.4}%)",
+            "W6 sampler microbench rep (N={reqs}): p50={p50:.3}ms p99={p99:.3}ms worst={worst:.3}ms misses={misses} ({:.4}%)",
             misses as f64 / reqs as f64 * 100.0
         );
         samples.push(p99);
@@ -527,26 +526,53 @@ fn bench_w6(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
     (cold_ms, samples)
 }
 
-fn json_str_field(json: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\": \"");
-    let rest = json.split(&pat).nth(1)?;
-    Some(rest.split('"').next()?.to_string())
-}
-
-fn json_bool_field(json: &str, key: &str) -> Option<bool> {
-    let pat = format!("\"{key}\": ");
-    let rest = json.split(&pat).nth(1)?;
-    Some(rest.starts_with("true"))
-}
-
-fn json_f64_array(json: &str, key: &str) -> Option<Vec<f64>> {
-    let pat = format!("\"{key}\": [");
-    let rest = json.split(&pat).nth(1)?;
-    let inner = rest.split(']').next()?;
-    inner
-        .split(',')
-        .map(|s| s.trim().parse::<f64>().ok())
-        .collect()
+fn compare_manifests(bj: &str, cj: &str) -> Result<(f64, f64, f64, &'static str), String> {
+    let parse = |s| serde_json::from_str::<serde_json::Value>(s).map_err(|e| e.to_string());
+    let b = parse(bj)?;
+    let c = parse(cj)?;
+    for field in [
+        "workload_id",
+        "hardware_fingerprint",
+        "config_hash",
+        "metric",
+    ] {
+        if b[field].as_str().is_none_or(|v| v.trim().is_empty()) || b[field] != c[field] {
+            return Err(format!("incompatible {field}"));
+        }
+    }
+    if b["seed"].as_u64().is_none() || b["seed"] != c["seed"] {
+        return Err("incompatible seed".into());
+    }
+    if b["status"] != "OK" || c["status"] != "OK" {
+        return Err("cannot compare non-OK manifests".into());
+    }
+    let hib = b["higher_is_better"]
+        .as_bool()
+        .ok_or("missing or invalid higher_is_better")?;
+    if c["higher_is_better"] != hib {
+        return Err("incompatible higher_is_better direction".into());
+    }
+    let samples = |m: &serde_json::Value| {
+        m["steady_samples"]
+            .as_array()?
+            .iter()
+            .map(serde_json::Value::as_f64)
+            .collect::<Option<Vec<_>>>()
+    };
+    let bs = samples(&b).ok_or("invalid baseline samples")?;
+    let cs = samples(&c).ok_or("invalid candidate samples")?;
+    if bs.is_empty() || cs.is_empty() {
+        return Err("empty steady_samples in manifest".into());
+    }
+    if bs.len() != cs.len() {
+        return Err(format!(
+            "unequal steady_samples count (baseline={}, candidate={})",
+            bs.len(),
+            cs.len()
+        ));
+    }
+    let (eff, lo, hi) = paired_effect_ci(&bs, &cs)?;
+    Ok((eff, lo, hi, classify_verdict(lo, hi, hib)))
 }
 
 fn cmd_bench(args: &[String]) -> ExitCode {
@@ -555,12 +581,24 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             let wl = flag_val(&args[1..], "--workload").unwrap_or_else(|| "W0".to_string());
             let cfg_path = flag_val(&args[1..], "--config")
                 .unwrap_or_else(|| format!("benchmarks/workloads/{}.toml", wl.to_lowercase()));
-            let seed: u64 = flag_val(&args[1..], "--seed")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(42);
-            let reps: usize = flag_val(&args[1..], "--reps")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(5);
+            let Ok(seed) = flag_val(&args[1..], "--seed")
+                .as_deref()
+                .unwrap_or("42")
+                .parse::<u64>()
+            else {
+                eprintln!("invalid --seed");
+                return ExitCode::FAILURE;
+            };
+            let Some(reps) = flag_val(&args[1..], "--reps")
+                .as_deref()
+                .unwrap_or("5")
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+            else {
+                eprintln!("--reps must be a positive integer");
+                return ExitCode::FAILURE;
+            };
             let cfg_raw = match fs::read_to_string(&cfg_path) {
                 Ok(raw) => raw,
                 Err(e) => {
@@ -578,7 +616,6 @@ fn cmd_bench(args: &[String]) -> ExitCode {
                 .get("higher_is_better")
                 .map(|v| v != "false")
                 .unwrap_or(true);
-            let run_id = format!("{}-{}-s{}", wl.to_lowercase(), now_unix(), seed);
 
             let (status, cold_ms, samples) = match wl.as_str() {
                 "W0" => {
@@ -606,7 +643,17 @@ fn cmd_bench(args: &[String]) -> ExitCode {
                     ("OK", c, s)
                 }
                 "W6" => {
-                    let (c, s) = bench_w6(&cfg, seed, reps);
+                    let Some(reqs) = cfg
+                        .get("requests")
+                        .map_or("10000", String::as_str)
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| n > 0)
+                    else {
+                        eprintln!("W6 requests must be a positive integer");
+                        return ExitCode::FAILURE;
+                    };
+                    let (c, s) = bench_w6(&cfg, seed, reps, reqs);
                     ("OK", c, s)
                 }
                 _ => ("BLOCKED", 0.0, vec![]),
@@ -614,17 +661,28 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             let med = median(&samples);
             let cv = cv_pct(&samples);
             let (rss_kb, peak_rss_kb) = proc_rss_kb();
-            let samp_str: Vec<String> = samples.iter().map(|v| format!("{v:.3}")).collect();
-            let dir = PathBuf::from("artifacts/runs").join(&run_id);
-            fs::create_dir_all(&dir).expect("mkdir artifacts");
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock before epoch");
+            let run_id = format!("{}-{}-s{}", wl.to_lowercase(), now.as_nanos(), seed);
+            let root = Path::new("artifacts/runs");
+            fs::create_dir_all(root).expect("mkdir artifacts");
+            let dir = root.join(&run_id);
+            if let Err(e) = fs::create_dir(&dir) {
+                eprintln!("cannot reserve run {run_id}: {e}");
+                return ExitCode::FAILURE;
+            }
             let mp = dir.join("manifest.json");
-            let body = format!(
-                "{{\n  \"schema_version\": 1,\n  \"run_id\": \"{}\",\n  \"timestamp_unix\": {},\n  \"git_sha\": \"{}\",\n  \"hardware_fingerprint\": \"{}\",\n  \"rustc\": \"{}\",\n  \"workload_id\": \"{}\",\n  \"config_path\": \"{}\",\n  \"config_hash\": \"{}\",\n  \"seed\": {},\n  \"metric\": \"{}\",\n  \"higher_is_better\": {},\n  \"status\": \"{}\",\n  \"cold_ms\": {:.4},\n  \"median\": {:.3},\n  \"cv_pct\": {:.3},\n  \"rss_kb\": {},\n  \"peak_rss_kb\": {},\n  \"steady_samples\": [{}]\n}}\n",
-                esc(&run_id), now_unix(), esc(&cmd_out("git", &["rev-parse", "--short", "HEAD"])),
-                esc(&hw_fingerprint()), esc(&cmd_out("rustc", &["--version"])),
-                esc(&wl), esc(&cfg_path), cfg_hash, seed, esc(&metric), hib, status, cold_ms, med, cv, rss_kb, peak_rss_kb, samp_str.join(", ")
-            );
-            fs::write(&mp, body).expect("write manifest");
+            let body = serde_json::json!({
+                "schema_version":1, "run_id":run_id, "timestamp_unix":now.as_secs(),
+                "git_sha":cmd_out("git", &["rev-parse", "--short", "HEAD"]),
+                "hardware_fingerprint":hw_fingerprint(), "rustc":cmd_out("rustc", &["--version"]),
+                "workload_id":wl, "config_path":cfg_path, "config_hash":cfg_hash,
+                "seed":seed, "metric":metric, "higher_is_better":hib, "status":status,
+                "cold_ms":cold_ms, "median":med, "cv_pct":cv, "rss_kb":rss_kb,
+                "peak_rss_kb":peak_rss_kb, "steady_samples":samples
+            });
+            fs::write(&mp, serde_json::to_vec_pretty(&body).unwrap()).expect("write manifest");
             println!("run_id={run_id} workload={wl} status={status} cold_ms={cold_ms:.3} median={med:.1} {metric} cv={cv:.2}% peak_rss_kb={peak_rss_kb} manifest={}", mp.display());
             if status == "OK" {
                 ExitCode::SUCCESS
@@ -652,28 +710,17 @@ fn cmd_bench(args: &[String]) -> ExitCode {
                     .join("manifest.json"),
             )
             .expect("read candidate");
-            for field in ["workload_id", "hardware_fingerprint", "config_hash"] {
-                if json_str_field(&bj, field) != json_str_field(&cj, field) {
-                    eprintln!("ERROR: incompatible {field} between {b} and {c}");
+            let (eff, lo, hi, verdict) = match compare_manifests(&bj, &cj) {
+                Ok(res) => res,
+                Err(msg) => {
+                    eprintln!("ERROR: {msg} ({b}, {c})");
                     return ExitCode::FAILURE;
                 }
-            }
-            if json_str_field(&bj, "status").as_deref() != Some("OK")
-                || json_str_field(&cj, "status").as_deref() != Some("OK")
-            {
-                eprintln!("ERROR: cannot compare non-OK/BLOCKED manifests ({b}, {c})");
-                return ExitCode::FAILURE;
-            }
-            let bs = json_f64_array(&bj, "steady_samples").unwrap_or_default();
-            let cs = json_f64_array(&cj, "steady_samples").unwrap_or_default();
-            if bs.is_empty() || cs.is_empty() {
-                eprintln!("ERROR: empty steady_samples in manifest ({b}, {c})");
-                return ExitCode::FAILURE;
-            }
-            let hib = json_bool_field(&bj, "higher_is_better").unwrap_or(true);
-            let (eff, lo, hi) = paired_effect_ci(&bs, &cs);
-            let verdict = classify_verdict(lo, hi, hib);
-            println!("{{\"baseline\":\"{b}\",\"candidate\":\"{c}\",\"effect_pct\":{eff:.2},\"ci95\":[{lo:.2},{hi:.2}],\"verdict\":\"{verdict}\"}}");
+            };
+            println!(
+                "{}",
+                serde_json::json!({"baseline":b,"candidate":c,"effect_pct":eff,"ci95":[lo,hi],"verdict":verdict})
+            );
             println!("compare {b} vs {c}: effect={eff:+.2}% ci95=[{lo:+.2}%, {hi:+.2}%] verdict={verdict}");
             if verdict == "FAIL" {
                 ExitCode::FAILURE
@@ -807,15 +854,15 @@ mod tests {
     fn comparator_classifies_pass_fail_inconclusive() {
         let base = [100.0, 100.0, 100.0, 100.0, 100.0];
         let good = [110.0, 111.0, 109.0, 112.0, 110.0];
-        let (_, lo, hi) = paired_effect_ci(&base, &good);
+        let (_, lo, hi) = paired_effect_ci(&base, &good).unwrap();
         assert_eq!(classify_verdict(lo, hi, true), "PASS");
 
         let bad = [90.0, 91.0, 89.0, 92.0, 90.0];
-        let (_, lo, hi) = paired_effect_ci(&base, &bad);
+        let (_, lo, hi) = paired_effect_ci(&base, &bad).unwrap();
         assert_eq!(classify_verdict(lo, hi, true), "FAIL");
 
         let noisy = [90.0, 102.0, 91.0, 101.0, 92.0];
-        let (_, lo, hi) = paired_effect_ci(&base, &noisy);
+        let (_, lo, hi) = paired_effect_ci(&base, &noisy).unwrap();
         assert_eq!(classify_verdict(lo, hi, true), "INCONCLUSIVE");
     }
 
@@ -826,5 +873,73 @@ mod tests {
         assert!(c0 >= 0.0 && s0.len() == 3 && s0.iter().all(|&x| x > 0.0));
         let (c4, s4) = bench_w4(&cfg, 42, 3);
         assert!(c4 >= 0.0 && s4.len() == 3 && s4.iter().all(|&x| x > 0.0));
+    }
+
+    fn sample_manifest(seed: u64, samples: &str) -> String {
+        format!(
+            "{{\n  \"workload_id\": \"W0\",\n  \"hardware_fingerprint\": \"cpu-x86\",\n  \"config_hash\": \"abc123\",\n  \"seed\": {seed},\n  \"metric\": \"steps_per_s\",\n  \"higher_is_better\": true,\n  \"status\": \"OK\",\n  \"steady_samples\": [{samples}]\n}}\n"
+        )
+    }
+
+    #[test]
+    fn comparator_rejects_unequal_sample_counts() {
+        let base = sample_manifest(42, "100.0, 100.0, 100.0");
+        let cand = sample_manifest(42, "100.0, 100.0, 100.0, 10.0, 10.0, 10.0");
+        let err = compare_manifests(&base, &cand).unwrap_err();
+        assert!(err.contains("unequal steady_samples count"), "{err}");
+    }
+
+    #[test]
+    fn comparator_rejects_mismatched_seeds() {
+        let base = sample_manifest(42, "100.0, 100.0, 100.0");
+        let cand = sample_manifest(43, "100.0, 100.0, 100.0");
+        let err = compare_manifests(&base, &cand).unwrap_err();
+        assert!(err.contains("incompatible seed"), "{err}");
+    }
+
+    #[test]
+    fn comparator_accepts_matching_manifests() {
+        let base = sample_manifest(42, "100.0, 100.0, 100.0");
+        let cand = sample_manifest(42, "110.0, 111.0, 109.0");
+        let (_, _, _, verdict) = compare_manifests(&base, &cand).unwrap();
+        assert_eq!(verdict, "PASS");
+    }
+
+    #[test]
+    #[should_panic(expected = "mismatched sample counts")]
+    fn paired_effect_ci_rejects_unequal_lengths() {
+        let _ = paired_effect_ci(&[100.0, 100.0], &[100.0, 100.0, 10.0]);
+    }
+    #[test]
+    fn comparator_requires_metric_and_direction() {
+        let base = sample_manifest(42, "100");
+        for bad in [
+            base.replace("steps_per_s", ""),
+            base.replace("steps_per_s", "   "),
+            base.replace("metric", "missing"),
+            base.replace("higher_is_better", "missing"),
+            base.replace("true", "null"),
+        ] {
+            assert!(compare_manifests(&bad, &bad).is_err(), "{bad}");
+        }
+        assert!(compare_manifests(&base, &base.replace("steps_per_s", "p99_ms")).is_err());
+        assert!(compare_manifests(&base, &base.replace("true", "false")).is_err());
+    }
+
+    #[test]
+    fn comparator_rejects_invalid_samples_and_overflow() {
+        for (a, b) in [
+            ("0", "1"),
+            ("-1", "1"),
+            ("1", "1e999"),
+            ("1", "NaN"),
+            ("1", "1e308"),
+            ("1e-300", "1e300"),
+        ] {
+            assert!(
+                compare_manifests(&sample_manifest(42, a), &sample_manifest(42, b)).is_err(),
+                "{a} {b}"
+            );
+        }
     }
 }

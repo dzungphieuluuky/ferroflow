@@ -1,10 +1,12 @@
 # Continuous batching for rollout collection
 
-PE-29 · EXP-021 · CPU and Radeon Vulkan · base `c10eabc0c6ed342156d89b4168c68cc5a242c9aa`
+PE-29 · EXP-021 · CPU and historical Radeon Vulkan · base `c10eabc0c6ed342156d89b4168c68cc5a242c9aa`
 
-**The mixed-length Vulkan throughput target passed.** The geometric mean gain was **102.65%** (paired bootstrap 95% interval +100.74% to +105.73%). CPU gain was +0.04% (−1.34% to +2.09%), inconclusive. On this machine the small CPU model still served more requests per second than Vulkan. For rollout collection at this model size, start with CPU. When using this Vulkan runner for mixed lengths, enable continuous admission.
+> **Historical note** — `c10eabc` is the baseline. Commit `5d68db5` introduced the [Vulkan runner](https://github.com/dzungphieuluuky/ferroflow/blob/5d68db5/crates/ferroflow-runtime/src/vulkan.rs) and continuous benchmark. EXP-021 did not record the exact candidate revision. The current standalone example runs on CPU.
 
-[Runtime usage and API](../crates/ferroflow-runtime/README.md) · [scheduler](../crates/ferroflow-runtime/src/batching.rs) · [Vulkan runner](../crates/ferroflow-runtime/src/vulkan.rs) · [benchmark](../crates/ferroflow-runtime/examples/continuous.rs)
+**The historical mixed-length Vulkan throughput target passed.** The geometric mean gain was **102.65%** (paired bootstrap 95% interval +100.74% to +105.73%). CPU gain was +0.04% (−1.34% to +2.09%), inconclusive. On this machine the small CPU model still served more requests per second than Vulkan. For rollout collection at this model size, start with CPU.
+
+[Runtime usage and API](../crates/ferroflow-runtime/README.md) · [scheduler](../crates/ferroflow-runtime/src/batching.rs) · [benchmark](../crates/ferroflow-runtime/examples/continuous.rs)
 
 ## What was measured
 
@@ -14,7 +16,7 @@ Both modes use the same FFIF Euler runner with a maximum of 16 active lanes. Sta
 
 The W4-shaped network uses 64 observation features, 16 × 16 action chunks, two 64-wide SiLU layers, seeded weights and FP32. Seed 42. One warm-up pair per case, nine alternating pairs for mixed lengths and three for each fixed-length control. Timing covers submission through final result copy, including packing, forward computation, synchronization, queueing and refills. Model construction, fixture preparation, allocation of the engine and parity checks are outside the timer. The tables show medians of requests/s and per-run p99 submission-to-consumption latency in milliseconds. Gains use the median paired rate ratio, so they can differ from ratios of the displayed medians. The aggregate weights the five environment counts equally. The interval uses 10,000 paired resamples stratified by count and measures within-run variation.
 
-## Mixed lengths
+## Mixed lengths (Vulkan numbers historical)
 
 | Environments | Vulkan static req/s | Vulkan continuous req/s | Paired gain | Static p99 ms | Continuous p99 ms |
 |---:|---:|---:|---:|---:|---:|
@@ -34,7 +36,7 @@ The W4-shaped network uses 64 observation features, 16 × 16 action chunks, two 
 
 CPU p99 increased at all five sizes. At saturation the Vulkan p99 exceeded 20 ms from 64 environments onward. This is a throughput experiment. The W6 deadline gate and W7 learning gate remain unevaluated.
 
-## Fixed-length controls
+## Fixed-length controls (historical Vulkan)
 
 When every lane finishes together there are no holes to refill. Paired changes on Vulkan were small or negative. With three pairs per cell, treat these as descriptive measurements.
 
@@ -52,20 +54,18 @@ Each backend completed 166,656 measured requests across both admission modes. Ev
 
 The [churn test](../crates/ferroflow-runtime/tests/continuous.rs) reused four slots over 100,000 accepted requests including cancellations. Every handle received one terminal event, numeric buffer capacity stayed constant, and all slots returned to the free list. Unread results occupy slots and produce backpressure. Separate tests cover failed model evaluation and retry, stale handles, invalid shapes and nonfinite rows. The numeric pool ranged from 57,872 bytes at 16 environments to 365,072 bytes at 256. Peak process RSS including the benchmark fixtures was 73,948 KiB on Vulkan and 11,548 KiB on CPU. Driver allocations are outside the pool. These are bounded stress runs, not a long-duration deployment soak.
 
-## Reproduce
+## Reproduce (CPU on current main)
 
-Linux x86_64, AMD Ryzen 7 PRO 7840U, single CPU thread, AMD Radeon 780M Graphics (RADV PHOENIX), Mesa 26.0.8-1ubuntu0.3, rustc 1.100.1. Run the two arms sequentially on an otherwise idle system. The GPU option requires a hardware Vulkan adapter.
+Historical hardware (PE-29): Linux x86_64, AMD Ryzen 7 PRO 7840U, single CPU thread, AMD Radeon 780M Graphics (RADV PHOENIX), Mesa 26.0.8-1ubuntu0.3, rustc 1.100.1. The Vulkan `--features gpu` runner was removed after PE-29; only the CPU continuous-batching benchmark is reproducible on current `main`:
 
 ```bash
-cargo build --locked --release -p ferroflow-runtime --features gpu --example continuous
+cargo build --locked --release -p ferroflow-runtime --example continuous
 run="artifacts/runs/pe29-$(date +%s)"
 mkdir -p "$run"
-/usr/bin/time -v target/release/examples/continuous --gpu > "$run/vulkan.csv" 2> "$run/vulkan.log"
 /usr/bin/time -v target/release/examples/continuous > "$run/cpu.csv" 2> "$run/cpu.log"
-cargo test --locked -p ferroflow-runtime --all-features --test continuous -- --include-ignored
+cargo test --locked -p ferroflow-runtime --test continuous
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy -p ferroflow-runtime --all-features --all-targets -- -D warnings
 cargo test --workspace
 ```
 

@@ -32,10 +32,10 @@ Last updated: 2026-12-13
 | ID | Task | Status | Notes |
 |---|---|---|---|
 | PE-20 | Versioned inference crate/CLI, separate no-autodiff runtime | **Done** | `crates/ferroflow-runtime` (`FlowInferencePolicy`, `FFIF` v1 checkpoint, zero trainer deps) |
-| PE-21 | Fixed-shape sampler scratch + schedule residency (`EXP-009`) | **Done** | `SamplerScratch` (0 heap allocations/decision), `W6` `p50=0.037ms`, `p99=0.060ms` (`peak_rss_kb=3416`) |
+| PE-21 | Fixed-shape sampler scratch + schedule residency (`EXP-009`) | **Done** | `SamplerScratch` (0 heap allocations/decision); W6 **sampler microbench** `p50=0.037ms`, `p99=0.060ms` (`peak_rss_kb=3416`, back-to-back `B=1` calls with no arrival schedule or queue) |
 | PE-22 | CUDA graph replay feasibility (`EXP-010`) | Blocked | No NVIDIA CUDA device on local host; portable CPU/wgpu fallback intact |
 | PE-23 | CPU vs GPU inference crossover | **Done** | Measured in `rust/README.md` (`WgpuBackend` crosses over AVX-512 CPU at `bs=512`: `1.46x`..`4.01x` at `bs=8192`) |
-| PE-24 | Adaptive sampling & deadline-aware mode (`EXP-011`) | **Done** | `sample_deadline_aware` + `W6` 10,000-req service bench: `p99=0.060ms <= 20ms`, `0.0000%` misses |
+| PE-24 | Adaptive sampling & deadline-aware mode (`EXP-011`) | **Partial** | `sample_deadline_aware` implemented; W6 **sampler microbench** (10,000 back-to-back calls, no arrival schedule or queue): `p99=0.060ms <= 20ms`, `0.0000%` misses. Open-loop `ROADMAP.md` W6 service gate remains **unverified** |
 
 ## Gate E (P10): Release
 - **PE-25:** Soak harness (`cargo xtask soak`) implemented (3s smoke `PASS`, 81.5k decisions, 0 NaNs); 60-minute soak pending.
@@ -226,3 +226,11 @@ EXP-052 **ACCEPT** for W2/W3/W5/W6/W7 CPU component correctness. Bprev f86cd995d
 Workspace 114, Burn CPU 57 plus two example tests, native exact-cpu,ppo-scratch 71 and gemm-threaded,gemm-diagnostics 72 passed. Formatting and strict Clippy passed. Colab CPU Intel Xeon 2.20 GHz Linux 6.6.159+ ran hash-verified training tests. Local AMD Ryzen 7 PRO 7840U Linux 7.0.0-48-generic ran CLI and nontraining checks. No speed or learning claim. GPU, MuJoCo and hosted workflow dispatch unverified.
 
 Reproduce on CPU with Rust 1.100.1 using the Colab CLI for training tests. Run `cargo test --workspace`, `cargo test -p gen-burn --features rl,cpu`, `cargo test -p gen-burn --features rl,cpu --example pe41_health` and `cargo test -p ferroflow --lib --features FEATURES` for each native pair above with `MATMUL_NUM_THREADS=4`. Logs, SHA-256 manifests and the Colab runner are under `artifacts/runs/pe55/`. Roll back with `git revert <PE-55 commit>`.
+
+### PE-57 Benchmark integrity (perf/PE-57-benchmark-integrity)
+
+EXP-053 **ACCEPT** for W0/W6/W7 component correctness. Bprev 26bef22753e920fda6a03a97583315fb4c5382e5 plus the working tree saved as `before.patch` and `initial.tgz` under `artifacts/runs/pe57/`. Strict comparisons, exclusive run directories, full precision deadlines and paired training budgets should eliminate the review failures. Target zero failing regressions, observed zero. The CLI rejected 11 invalid manifest pairs and retained three consecutive W0 runs. The adaptive sampler used K=2 for a 20 μs budget with a maximum of 16,777,216 steps. W6 remains a sampler microbenchmark.
+
+Formatting, strict workspace Clippy and 126 workspace tests passed. Colab CPU (Intel Xeon 2.20 GHz, Linux 6.6.159+) ran hash-verified training binaries. Local nontraining checks used AMD Ryzen 7 PRO 7840U, Linux 7.0.0-48-generic. The [notebook](benchmarks/kaggle_cpu_rust_vs_python.ipynb) workers completed 21 smoke trials plus eight trials with pinned packages. Each of 12 pairs matched transition and optimizer counts. DQN ran 1,200 steps and 20 updates, PPO 1,024 and 160, TD3 2,048 and 24 actor/48 critic, SAC 1,100 and 100 actor/100 critic. Seeds 1–2 used Colab Python packages and seed 3 used the pinned environment. The five separate Rust workloads ran on seed 1. The portable smoke executable and native-CPU build were checked separately. No full Kaggle run, speedup or learning claim.
+
+Reproduce with `cargo test --locked -p xtask -p ferroflow-runtime`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` using the Colab CPU runner for training. Raw logs, checksums, smoke programs and results are in `artifacts/runs/pe57/`. Roll back the PE-57 changes and reapply the saved working tree if needed. The removed untracked Python scaffold is backed up in `initial.tgz`.
