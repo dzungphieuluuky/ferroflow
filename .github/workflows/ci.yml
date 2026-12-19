@@ -2,11 +2,19 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   rust-cpu:
+    name: Rust CPU & Feature Matrix
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -14,21 +22,82 @@ jobs:
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rust-cpu
+
       - name: Check experiment identifiers
         run: |
           python3 - <<'PY'
           import json
           with open("experiments/index.jsonl") as rows:
-              ids = [json.loads(row)["experiment_id"] for row in rows]
+              ids = [json.loads(row)["experiment_id"] for row in rows if row.strip()]
           assert len(ids) == len(set(ids)), "Duplicate experiment ID"
+          print(f"Verified {len(ids)} unique experiment IDs")
           PY
-      - run: python3 benchmarks/test_cpu_notebook.py
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo clippy --locked --workspace --all-targets --features xtask/gemm-threaded -- -D warnings
-      - run: cargo test --locked --workspace --features xtask/gemm
-      - run: MATMUL_NUM_THREADS=4 cargo test --locked --workspace --features xtask/gemm-threaded
-      - run: cargo test --locked -p ferroflow --lib --features exact-cpu,ppo-scratch,gemm-diagnostics
-      - run: cargo test --locked -p ferroflow-runtime --features diffusion --test continuous
-      - run: cargo xtask bench run --workload W0 --seed 42
+
+      - name: Verify CPU benchmark notebook tests
+        run: python3 benchmarks/test_cpu_notebook.py
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Strict Clippy (workspace, no-default-features, gemm-threaded)
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p ferroflow --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets --features xtask/gemm-threaded -- -D warnings
+
+      - name: Workspace & feature-matrix tests
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked -p ferroflow --no-default-features --lib
+          cargo test --locked --workspace --features xtask/gemm
+          MATMUL_NUM_THREADS=4 cargo test --locked --workspace --features xtask/gemm-threaded
+          cargo test --locked -p ferroflow --lib --features exact-cpu,ppo-scratch,gemm-diagnostics
+          cargo test --locked -p ferroflow-runtime --features diffusion --test continuous
+
+      - name: Release CLI & W0 benchmark smoke
+        run: |
+          cargo build --locked --release -p ferroflow --features gemm --bin ferroflow
+          ./target/release/ferroflow --env pendulum --envs 16 --vec-bench-par 200 --seed 42
+          ./target/release/ferroflow --algo ppo --env pendulum --vec-train --envs 4 --par --rollout 64 --minibatch 64 --epochs 2 --steps 1024 --seed 1
+          ./target/release/ferroflow --algo sac --env pendulum --vec-train --envs 2 --par --steps 1200 --seed 1
+          ./target/release/ferroflow --algo dqn --steps 2000 --seed 1
+          cargo xtask bench run --workload W0 --seed 42
+
+  mujoco-cpu:
+    name: MuJoCo CPU & Locomotion Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mujoco-cpu
+      - uses: actions/cache@v4
+        with:
+          path: .mujoco-dl
+          key: mujoco-3.17.0-${{ runner.os }}
+
+      - name: Clippy & tests (mujoco, gemm)
+        env:
+          MUJOCO_DOWNLOAD_DIR: ${{ github.workspace }}/.mujoco-dl
+        run: |
+          cargo clippy --locked -p ferroflow --features mujoco,gemm --all-targets -- -D warnings
+          MUJOCO_LIB=$(find "$MUJOCO_DOWNLOAD_DIR" -maxdepth 3 -name "lib" -type d | head -n 1)
+          LD_LIBRARY_PATH="$MUJOCO_LIB" cargo test --locked -p ferroflow --features mujoco,gemm
+
+      - name: Release MuJoCo rollout & PPO/SAC smoke
+        env:
+          MUJOCO_DOWNLOAD_DIR: ${{ github.workspace }}/.mujoco-dl
+        run: |
+          cargo build --locked --release -p ferroflow --features mujoco,gemm --bin ferroflow
+          MUJOCO_LIB=$(find "$MUJOCO_DOWNLOAD_DIR" -maxdepth 3 -name "lib" -type d | head -n 1)
+          export LD_LIBRARY_PATH="$MUJOCO_LIB"
+          ./target/release/ferroflow --env halfcheetah --envs 4 --vec-bench-par 100 --seed 42
+          ./target/release/ferroflow --algo ppo --env halfcheetah --vec-train --envs 4 --par --rollout 64 --minibatch 64 --epochs 2 --steps 1024 --seed 1
+          ./target/release/ferroflow --algo sac --env halfcheetah --vec-train --envs 2 --par --steps 1200 --seed 1

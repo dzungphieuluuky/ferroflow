@@ -1,18 +1,20 @@
-name: Burn backends
+name: Burn Backends
 
 on:
-  workflow_dispatch:
+  push:
   pull_request:
-    paths:
-      - 'crates/gen-burn/**'
-      - 'crates/ferroflow-runtime/**'
-      - '.github/workflows/burn.yml'
-      - 'rust/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
+  workflow_dispatch:
+
+concurrency:
+  group: burn-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   burn-checks:
+    name: Burn CPU, RL & WGPU Checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,7 +22,10 @@ jobs:
         with:
           toolchain: 1.100.1
           components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: burn-checks
       - run: cargo clippy --locked -p gen-burn --features rl,cpu --all-targets -- -D warnings
-      - run: cargo test --locked -p gen-burn --features rl,cpu
+      - run: cargo test --locked -p gen-burn --features rl,cpu --all-targets
       - run: cargo run --locked -p gen-burn --features cpu --example burn_lab -- cpu
       - run: cargo check --locked -p gen-burn --features rl,cpu,wgpu,vulkan --all-targets
