@@ -208,6 +208,7 @@ fn learn<P: Policy>(
     );
     let mut target_actor = actor.clone();
     let mut rb = ReplayBuffer::new(cfg.buffer_size, od, ad);
+    let mut batch = crate::replay::ReplayBatch::with_capacity(cfg.batch_size, od, ad);
     let (mut rollout, mut obs) = Collector::start(envs, &mut rng);
     let start = Instant::now();
     let mut profile = if single {
@@ -243,7 +244,7 @@ fn learn<P: Policy>(
         if global >= cfg.learning_starts && (single || rb.len() >= cfg.batch_size) {
             for _ in 0..updates_per_iter {
                 let tick = profile.now();
-                let batch = rb.sample(cfg.batch_size, &mut rng);
+                rb.sample_into(cfg.batch_size, &mut rng, &mut batch);
                 let b = cfg.batch_size;
 
                 // Target policy smoothing

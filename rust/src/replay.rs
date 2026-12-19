@@ -24,6 +24,18 @@ pub struct ReplayBuffer {
     size: usize,
 }
 
+impl ReplayBatch {
+    pub fn with_capacity(batch_size: usize, obs_dim: usize, act_dim: usize) -> Self {
+        Self {
+            obs: vec![0.0; batch_size * obs_dim],
+            next_obs: vec![0.0; batch_size * obs_dim],
+            act: vec![0.0; batch_size * act_dim],
+            rew: vec![0.0; batch_size],
+            done: vec![0.0; batch_size],
+        }
+    }
+}
+
 impl ReplayBuffer {
     pub fn new(cap: usize, obs_dim: usize, act_dim: usize) -> Self {
         assert!(cap > 0);
@@ -90,29 +102,29 @@ impl ReplayBuffer {
     }
 
     pub fn sample(&self, batch_size: usize, rng: &mut Rng) -> ReplayBatch {
+        let mut out = ReplayBatch::with_capacity(batch_size, self.obs_dim, self.act_dim);
+        self.sample_into(batch_size, rng, &mut out);
+        out
+    }
+
+    /// Zero-allocation sampling into a preallocated `ReplayBatch`.
+    pub fn sample_into(&self, batch_size: usize, rng: &mut Rng, out: &mut ReplayBatch) {
         assert!(self.size > 0, "cannot sample from empty replay buffer");
         let od = self.obs_dim;
         let ad = self.act_dim;
-        let mut obs = vec![0.0f32; batch_size * od];
-        let mut next_obs = vec![0.0f32; batch_size * od];
-        let mut act = vec![0.0f32; batch_size * ad];
-        let mut rew = vec![0.0f32; batch_size];
-        let mut done = vec![0.0f32; batch_size];
+        debug_assert_eq!(out.obs.len(), batch_size * od);
+        debug_assert_eq!(out.next_obs.len(), batch_size * od);
+        debug_assert_eq!(out.act.len(), batch_size * ad);
+        debug_assert_eq!(out.rew.len(), batch_size);
+        debug_assert_eq!(out.done.len(), batch_size);
         for k in 0..batch_size {
             let idx = (rng.next_u64() as usize) % self.size;
-            obs[k * od..(k + 1) * od].copy_from_slice(&self.obs[idx * od..(idx + 1) * od]);
-            next_obs[k * od..(k + 1) * od]
+            out.obs[k * od..(k + 1) * od].copy_from_slice(&self.obs[idx * od..(idx + 1) * od]);
+            out.next_obs[k * od..(k + 1) * od]
                 .copy_from_slice(&self.next_obs[idx * od..(idx + 1) * od]);
-            act[k * ad..(k + 1) * ad].copy_from_slice(&self.act[idx * ad..(idx + 1) * ad]);
-            rew[k] = self.rew[idx];
-            done[k] = self.done[idx];
-        }
-        ReplayBatch {
-            obs,
-            next_obs,
-            act,
-            rew,
-            done,
+            out.act[k * ad..(k + 1) * ad].copy_from_slice(&self.act[idx * ad..(idx + 1) * ad]);
+            out.rew[k] = self.rew[idx];
+            out.done[k] = self.done[idx];
         }
     }
 }

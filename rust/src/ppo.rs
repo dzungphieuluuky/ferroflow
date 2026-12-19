@@ -469,44 +469,81 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
             order.clear();
             order.extend(0..batch);
         }
+        // Only use ping-pong when both halves stay >= 16 rows (keeps SGEMM active on both halves).
+        let pingpong_split = if !single && !asymmetric && intrinsic.is_none() {
+            rollout
+                .pingpong_split()
+                .filter(|&s| s >= 16 && n_envs - s >= 16)
+        } else {
+            None
+        };
         for step in 0..steps_per_env {
             // Scalar backends may implement act and act_batch differently.
             let actions;
-            if let Some(co) = &critic_obs {
-                if single {
-                    (actions, logps[0], _, vals[0]) = backend.act_asymmetric(rng, &obs, co);
-                } else {
-                    (actions, logps, vals) = backend.act_batch_asymmetric(rng, &obs, co, n_envs);
+            let mut next;
+            if let Some(split) = pingpong_split {
+                // Ping-pong: infer Half B, launch Half B physics asynchronously,
+                // overlap Half A policy inference with Half B physics, then step Half A + join.
+                let (act_b, logp_b, val_b) =
+                    backend.act_batch(rng, &obs[split * od..], n_envs - split);
+                rollout.begin_step_half_b(&act_b, rng);
+                let (mut act_a, mut logp_a, mut val_a) =
+                    backend.act_batch(rng, &obs[..split * od], split);
+                next = rollout.finish_step_pingpong(&act_a, rng);
+                act_a.extend_from_slice(&act_b);
+                logp_a.extend_from_slice(&logp_b);
+                val_a.extend_from_slice(&val_b);
+                actions = act_a;
+                logps = logp_a;
+                vals = val_a;
+                if CHECK_FINITE {
+                    assert!(
+                        obs.iter()
+                            .chain(&actions)
+                            .chain(&logps)
+                            .chain(&vals)
+                            .all(|v| v.is_finite()),
+                        "nonfinite policy rollout"
+                    );
                 }
-                let base = step * n_envs * cod;
-                critic_obs_storage[base..base + n_envs * cod].copy_from_slice(co);
-            } else if single {
-                (actions, logps[0], _, vals[0]) = backend.act(rng, &obs);
             } else {
-                (actions, logps, vals) = backend.act_batch(rng, &obs, n_envs);
+                if let Some(co) = &critic_obs {
+                    if single {
+                        (actions, logps[0], _, vals[0]) = backend.act_asymmetric(rng, &obs, co);
+                    } else {
+                        (actions, logps, vals) =
+                            backend.act_batch_asymmetric(rng, &obs, co, n_envs);
+                    }
+                    let base = step * n_envs * cod;
+                    critic_obs_storage[base..base + n_envs * cod].copy_from_slice(co);
+                } else if single {
+                    (actions, logps[0], _, vals[0]) = backend.act(rng, &obs);
+                } else {
+                    (actions, logps, vals) = backend.act_batch(rng, &obs, n_envs);
+                }
+                if CHECK_FINITE {
+                    assert!(
+                        obs.iter()
+                            .chain(&actions)
+                            .chain(&logps)
+                            .chain(&vals)
+                            .all(|v| v.is_finite()),
+                        "nonfinite policy rollout"
+                    );
+                }
+                // Evaluate novelty on the pre-step observation, never on the
+                // auto-reset observation returned after a terminal transition.
+                let bonuses = intrinsic.as_mut().map(|hook| hook(&obs, n_envs));
+                next = rollout.step(&actions, rng, None);
+                if let Some(bonuses) = bonuses {
+                    add_intrinsic_rewards(&mut rollout.rewards, &bonuses);
+                }
             }
-            if CHECK_FINITE {
-                assert!(
-                    obs.iter()
-                        .chain(&actions)
-                        .chain(&logps)
-                        .chain(&vals)
-                        .all(|v| v.is_finite()),
-                    "nonfinite policy rollout"
-                );
-            }
-            // Evaluate novelty on the pre-step observation, never on the
-            // auto-reset observation returned after a terminal transition.
-            let bonuses = intrinsic.as_mut().map(|hook| hook(&obs, n_envs));
-            let mut next = rollout.step(&actions, rng, None);
             if CHECK_FINITE {
                 assert!(
                     next.iter().chain(&rollout.rewards).all(|v| v.is_finite()),
                     "nonfinite environment rollout"
                 );
-            }
-            if let Some(bonuses) = bonuses {
-                add_intrinsic_rewards(&mut rollout.rewards, &bonuses);
             }
             if cfg.norm_reward {
                 for (i, r) in rollout.rewards.iter_mut().enumerate() {

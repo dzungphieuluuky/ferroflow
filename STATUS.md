@@ -316,3 +316,17 @@ ACCEPT for end-to-end CPU training speedup and correctness (EXP-060). Bprev `7bf
   - **PPO HalfCheetah-v4 200k steps** (`[256, 128, 64]` LN+ELU, 16 envs `--par`): `13.19s → 8.57s` (**1.54× faster**, **-35.0% wall time**, **23.3k end-to-end env-steps/s**).
   - **SAC HalfCheetah-v4 8k steps** (`[256, 256]` LN+ELU, 4 envs `--par`, `utd=1`): `51.73s → 32.72s` (**1.58× faster**, **-36.7% wall time**).
 - **Tests**: `fused_adam_and_polyak_match_unfused`, `layernorm_backward_matches_finite_differences`, `fmt`, strict `clippy`, `--workspace`, `mujoco`, `exact-cpu,ppo-scratch`, and `gen-burn --features cpu,rl` all passed. Roll back with `git revert <PE-64-commit>`.
+
+### PE-65 Async ping-pong rollouts, idle worker parking, zero-alloc replay sampling, and parallel TwinQ (perf/PE-65-async-pingpong-prefetch)
+
+ACCEPT for end-to-end CPU speedup and correctness (EXP-061). Bprev `3300caa`.
+- **Async ping-pong rollout sim ↔ policy inference** (`vec_env.rs`, `collector.rs`, `ppo.rs`):
+  - Added dual-group atomic epochs (`epoch[2]`, `done_count[2]`) with `begin_step_half_b` / `step_half_a_and_finish_b` on `VecEnvPool`, overlapping Half A policy inference with Half B MuJoCo physics when both halves stay `>= 16` rows (keeping SGEMM active on both halves, zero policy staleness, deterministic).
+  - Added `Condvar` idle parking after 4,000 spins so idle sim workers consume 0% CPU during PPO/SAC learner updates while keeping W1 back-to-back wakeup in the spin window (`pendulum N=256` **143.9M env-steps/s**, `halfcheetah N=16` **241.1k env-steps/s**).
+- **Zero-alloc replay sampling & parallel `TwinQ`** (`replay.rs`, `critics.rs`, `sac.rs`, `td3.rs`):
+  - Added `ReplayBatch::with_capacity` and `ReplayBuffer::sample_into` to eliminate per-step replay batch allocations in SAC and TD3.
+  - Parallelized independent `TwinQ` target evaluations, online forward/backward/Adam+Polyak updates, and SAC actor-step critic forward/backward passes via `std::thread::scope` (`hidden >= 128`, bit-identical weights).
+- **Paired CPU wall-time speedup** (AMD Ryzen 7 PRO 7840U 8C/16T, release `mujoco,gemm`, default LN+ELU, seed 1):
+  - **PPO HalfCheetah-v4 200k (`N=16`)**: `8.57s → 7.00s` (**1.22×** vs PE-64, **1.88×** vs PE-63, **28.6k end-to-end env-steps/s**, bit-identical return `578.1`); `N=32` ping-pong (`16+16`): `7.63s` (`761.0`).
+  - **SAC HalfCheetah-v4 8k (`N=4`, `utd=1`)**: `32.72s → 27.58s` (**1.19×** vs PE-64, **1.88×** vs PE-63, bit-identical return `-270.5`).
+- **Tests**: `pingpong_async_step_shapes_and_deterministic`, `fmt`, strict `clippy`, `--workspace`, `mujoco`, `exact-cpu,ppo-scratch`, and `gen-burn --features cpu,rl` all passed. Roll back with `git revert <PE-65-commit>`.

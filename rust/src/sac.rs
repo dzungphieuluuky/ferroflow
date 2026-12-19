@@ -184,6 +184,7 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
         (cfg.alpha.ln(), 0.0f32, 0.0f32, cfg.alpha)
     };
     let mut rb = ReplayBuffer::new(cfg.buffer_size, od, ad);
+    let mut batch = crate::replay::ReplayBatch::with_capacity(cfg.batch_size, od, ad);
     let (mut rollout, mut obs) = Collector::start(envs, &mut rng);
     let start = Instant::now();
     let mut profile = if single {
@@ -209,7 +210,7 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
         if global >= cfg.learning_starts && (single || rb.len() >= cfg.batch_size) {
             for _ in 0..updates_per_iter {
                 let tick = profile.now();
-                let batch = rb.sample(cfg.batch_size, &mut rng);
+                rb.sample_into(cfg.batch_size, &mut rng, &mut batch);
                 let b = cfg.batch_size;
 
                 // Critic update (fused with Polyak target blend when updating targets this step)
@@ -237,8 +238,16 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
                     let pi = sample_actor(&actor, &batch.obs, b, &bound, &mut rng);
                     let pi_sa = concat_obs_act(&batch.obs, &pi.action, b, od, ad);
                     let [qf1, qf2] = &mut critics.online;
-                    let (q1_pi, q1_c) = qf1.forward(&pi_sa, b);
-                    let (q2_pi, q2_c) = qf2.forward(&pi_sa, b);
+                    let parallel_q = cfg.hidden >= 128;
+                    let ((q1_pi, q1_c), (q2_pi, q2_c)) = if parallel_q {
+                        std::thread::scope(|s| {
+                            let h = s.spawn(|| qf2.forward(&pi_sa, b));
+                            let r1 = qf1.forward(&pi_sa, b);
+                            (r1, h.join().unwrap())
+                        })
+                    } else {
+                        (qf1.forward(&pi_sa, b), qf2.forward(&pi_sa, b))
+                    };
 
                     let mut mask1 = vec![0.0f32; b];
                     let mut mask2 = vec![0.0f32; b];
@@ -249,8 +258,18 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
                             mask2[k] = -1.0 / b as f32;
                         }
                     }
-                    let grad_sa1 = qf1.backward_input(&q1_c, b, &mask1);
-                    let grad_sa2 = qf2.backward_input(&q2_c, b, &mask2);
+                    let (grad_sa1, grad_sa2) = if parallel_q {
+                        std::thread::scope(|s| {
+                            let h = s.spawn(|| qf2.backward_input(&q2_c, b, &mask2));
+                            let r1 = qf1.backward_input(&q1_c, b, &mask1);
+                            (r1, h.join().unwrap())
+                        })
+                    } else {
+                        (
+                            qf1.backward_input(&q1_c, b, &mask1),
+                            qf2.backward_input(&q2_c, b, &mask2),
+                        )
+                    };
 
                     let mut grad_out = vec![0.0f32; b * 2 * ad];
                     let ls_scale = 0.5 * (LOG_STD_MAX - LOG_STD_MIN);

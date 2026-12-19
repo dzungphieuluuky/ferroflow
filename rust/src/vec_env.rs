@@ -77,9 +77,13 @@ struct SharedBuffers {
     trunc_obs: Vec<UnsafeCell<TruncList>>,
     trunc_crit: Vec<UnsafeCell<TruncList>>,
     has_crit: AtomicBool,
-    cmd: AtomicU8,
-    epoch: AtomicU64,
-    done_count: AtomicUsize,
+    cmd: [AtomicU8; 2],
+    epoch: [AtomicU64; 2],
+    done_count: [AtomicUsize; 2],
+    /// Parked-worker wakeup gates (only touched after spinning expires, e.g. during learner updates).
+    park_lock: [Mutex<u64>; 2],
+    park_cv: [std::sync::Condvar; 2],
+    parked: [AtomicUsize; 2],
     returned_envs: Mutex<EnvChunks>,
 }
 
@@ -97,7 +101,13 @@ struct VecEnvPool {
     /// Chunk 0 runs inline on the coordinator thread so no thread is wasted spinning.
     local_envs: Vec<Box<dyn Env>>,
     joins: Vec<JoinHandle<()>>,
-    epoch: u64,
+    /// Worker index separating Half A (`0..mid_w`, includes coordinator) and Half B (`mid_w..n_workers`, background-only).
+    mid_w: usize,
+    /// Env index separating Half A (`0..split_env`) and Half B (`split_env..n_envs`).
+    split_env: usize,
+    /// Number of background workers in Half A (`mid_w - 1`) and Half B (`n_workers - mid_w`).
+    bg_counts: [usize; 2],
+    epoch: [u64; 2],
 }
 
 /// Execute `CMD_RESET` or `CMD_STEP` for worker `w`'s disjoint `[start_env..start_env + envs.len())` slice.
@@ -193,6 +203,9 @@ impl VecEnvPool {
         }
         let n_workers = chunks.len();
         let n_bg = n_workers.saturating_sub(1);
+        let mid_w = (n_workers / 2).max(1);
+        let split_env = chunks.get(mid_w).map(|(start, _)| *start).unwrap_or(n);
+        let bg_counts = [mid_w.saturating_sub(1), n_workers.saturating_sub(mid_w)];
         let shared = Arc::new(SharedBuffers {
             n_workers,
             od,
@@ -211,9 +224,12 @@ impl VecEnvPool {
                 .map(|_| UnsafeCell::new(Vec::new()))
                 .collect(),
             has_crit: AtomicBool::new(false),
-            cmd: AtomicU8::new(0),
-            epoch: AtomicU64::new(0),
-            done_count: AtomicUsize::new(0),
+            cmd: [AtomicU8::new(0), AtomicU8::new(0)],
+            epoch: [AtomicU64::new(0), AtomicU64::new(0)],
+            done_count: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            park_lock: [Mutex::new(0), Mutex::new(0)],
+            park_cv: [std::sync::Condvar::new(), std::sync::Condvar::new()],
+            parked: [AtomicUsize::new(0), AtomicUsize::new(0)],
             returned_envs: Mutex::new((0..n_workers).map(|_| None).collect()),
         });
 
@@ -222,24 +238,33 @@ impl VecEnvPool {
         let mut joins = Vec::with_capacity(n_bg);
         for (w, (start_env, mut my_envs)) in chunk_iter {
             let sh = Arc::clone(&shared);
+            let group = usize::from(w >= mid_w);
             let join = std::thread::spawn(move || {
                 let mut local_epoch = 0u64;
                 loop {
                     let mut spins = 0u32;
                     let target = local_epoch + 1;
-                    while sh.epoch.load(Ordering::Acquire) < target {
-                        if spins < 2000 {
+                    while sh.epoch[group].load(Ordering::Acquire) < target {
+                        if spins < 4000 {
                             std::hint::spin_loop();
                             spins += 1;
                         } else {
-                            std::thread::yield_now();
+                            // Park cleanly so idle sim workers consume 0% CPU during learner updates.
+                            sh.parked[group].fetch_add(1, Ordering::SeqCst);
+                            let mut guard = sh.park_lock[group].lock().unwrap();
+                            while sh.epoch[group].load(Ordering::Acquire) < target {
+                                guard = sh.park_cv[group].wait(guard).unwrap();
+                            }
+                            drop(guard);
+                            sh.parked[group].fetch_sub(1, Ordering::Relaxed);
+                            break;
                         }
                     }
                     local_epoch = target;
-                    let cmd = sh.cmd.load(Ordering::Relaxed);
+                    let cmd = sh.cmd[group].load(Ordering::Relaxed);
                     if cmd == CMD_SHUTDOWN {
                         sh.returned_envs.lock().unwrap()[w] = Some(my_envs);
-                        sh.done_count.fetch_add(1, Ordering::Release);
+                        sh.done_count[group].fetch_add(1, Ordering::Release);
                         break;
                     }
                     // SAFETY: epoch Acquire establishes happens-before from coordinator writes;
@@ -247,7 +272,7 @@ impl VecEnvPool {
                     unsafe {
                         run_chunk(&sh, w, start_env, &mut my_envs, cmd);
                     }
-                    sh.done_count.fetch_add(1, Ordering::Release);
+                    sh.done_count[group].fetch_add(1, Ordering::Release);
                 }
             });
             joins.push(join);
@@ -256,7 +281,10 @@ impl VecEnvPool {
             shared,
             local_envs,
             joins,
-            epoch: 0,
+            mid_w,
+            split_env,
+            bg_counts,
+            epoch: [0, 0],
         }
     }
 
@@ -270,13 +298,18 @@ impl VecEnvPool {
                 }
             }
         }
-        let n_bg = self.joins.len();
         self.shared.has_crit.store(false, Ordering::Relaxed);
-        self.shared.cmd.store(cmd, Ordering::Relaxed);
-        self.shared.done_count.store(0, Ordering::Relaxed);
-        if n_bg > 0 {
-            self.epoch += 1;
-            self.shared.epoch.store(self.epoch, Ordering::Release);
+        for g in 0..2 {
+            self.shared.cmd[g].store(cmd, Ordering::Relaxed);
+            self.shared.done_count[g].store(0, Ordering::Relaxed);
+            if self.bg_counts[g] > 0 {
+                self.epoch[g] += 1;
+                self.shared.epoch[g].store(self.epoch[g], Ordering::SeqCst);
+                if self.shared.parked[g].load(Ordering::SeqCst) > 0 {
+                    let _g = self.shared.park_lock[g].lock().unwrap();
+                    self.shared.park_cv[g].notify_all();
+                }
+            }
         }
         if cmd != CMD_SHUTDOWN {
             // Run chunk 0 inline on the coordinator thread while background workers run chunks 1..
@@ -285,8 +318,101 @@ impl VecEnvPool {
                 run_chunk(&self.shared, 0, 0, &mut self.local_envs, cmd);
             }
         }
-        while self.shared.done_count.load(Ordering::Acquire) < n_bg {
-            std::hint::spin_loop();
+        for g in 0..2 {
+            while self.shared.done_count[g].load(Ordering::Acquire) < self.bg_counts[g] {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    /// Non-blocking launch of Half B (`split_env..n_envs`) on background workers while the
+    /// coordinator runs policy inference on Half A (`0..split_env`).
+    fn begin_step_half_b(&mut self, actions_b: &[f32], rng: &mut Rng) {
+        let ad = self.shared.ad;
+        let start = self.split_env * ad;
+        let end = start + actions_b.len();
+        // SAFETY: Half B workers are quiescent before epoch[1] is incremented.
+        unsafe {
+            self.shared
+                .actions
+                .range_mut(start, end)
+                .copy_from_slice(actions_b);
+            for s in self
+                .shared
+                .seeds
+                .range_mut(self.mid_w, self.shared.n_workers)
+            {
+                *s = rng.next_u64();
+            }
+        }
+        self.shared.has_crit.store(false, Ordering::Relaxed);
+        self.shared.cmd[1].store(CMD_STEP, Ordering::Relaxed);
+        self.shared.done_count[1].store(0, Ordering::Relaxed);
+        if self.bg_counts[1] > 0 {
+            self.epoch[1] += 1;
+            self.shared.epoch[1].store(self.epoch[1], Ordering::SeqCst);
+            if self.shared.parked[1].load(Ordering::SeqCst) > 0 {
+                let _g = self.shared.park_lock[1].lock().unwrap();
+                self.shared.park_cv[1].notify_all();
+            }
+        }
+    }
+
+    /// Launch Half A (`0..split_env`), run chunk 0 inline, wait for both Half A and Half B,
+    /// and collect the full-batch outputs.
+    fn step_half_a_and_finish_b(&mut self, actions_a: &[f32], rng: &mut Rng) -> StepBatchCritic {
+        let ad = self.shared.ad;
+        let end = self.split_env * ad;
+        // SAFETY: Half A workers are quiescent before epoch[0] is incremented; Half B touches only [split_env..n).
+        unsafe {
+            self.shared
+                .actions
+                .range_mut(0, end)
+                .copy_from_slice(actions_a);
+            for s in self.shared.seeds.range_mut(0, self.mid_w) {
+                *s = rng.next_u64();
+            }
+        }
+        self.shared.cmd[0].store(CMD_STEP, Ordering::Relaxed);
+        self.shared.done_count[0].store(0, Ordering::Relaxed);
+        if self.bg_counts[0] > 0 {
+            self.epoch[0] += 1;
+            self.shared.epoch[0].store(self.epoch[0], Ordering::SeqCst);
+            if self.shared.parked[0].load(Ordering::SeqCst) > 0 {
+                let _g = self.shared.park_lock[0].lock().unwrap();
+                self.shared.park_cv[0].notify_all();
+            }
+        }
+        // SAFETY: chunk 0 is disjoint from all other workers.
+        unsafe {
+            run_chunk(&self.shared, 0, 0, &mut self.local_envs, CMD_STEP);
+        }
+        for g in 0..2 {
+            while self.shared.done_count[g].load(Ordering::Acquire) < self.bg_counts[g] {
+                std::hint::spin_loop();
+            }
+        }
+        self.collect_step_outputs()
+    }
+
+    fn collect_step_outputs(&self) -> StepBatchCritic {
+        // SAFETY: all workers in both halves have completed and released their writes.
+        unsafe {
+            let next_obs = self.shared.next_obs.as_slice().to_vec();
+            let rewards = self.shared.rewards.as_slice().to_vec();
+            let dones = self.shared.dones.as_slice().to_vec();
+            let mut trunc_obs = Vec::new();
+            let mut trunc_crit = Vec::new();
+            for w in 0..self.shared.n_workers {
+                trunc_obs.extend_from_slice(&*self.shared.trunc_obs[w].get());
+                trunc_crit.extend_from_slice(&*self.shared.trunc_crit[w].get());
+            }
+            let next_crit = if self.shared.has_crit.load(Ordering::Relaxed) {
+                Some(self.shared.next_crit.as_slice().to_vec())
+            } else {
+                None
+            };
+            ((next_obs, rewards, dones, trunc_obs), next_crit, trunc_crit)
         }
     }
 
@@ -330,23 +456,7 @@ impl VecEnvPool {
             self.shared.actions.all_mut().copy_from_slice(actions);
         }
         self.dispatch(CMD_STEP, Some(rng));
-        unsafe {
-            let next_obs = self.shared.next_obs.as_slice().to_vec();
-            let rewards = self.shared.rewards.as_slice().to_vec();
-            let dones = self.shared.dones.as_slice().to_vec();
-            let mut trunc_obs = Vec::new();
-            let mut trunc_crit = Vec::new();
-            for w in 0..self.shared.n_workers {
-                trunc_obs.extend_from_slice(&*self.shared.trunc_obs[w].get());
-                trunc_crit.extend_from_slice(&*self.shared.trunc_crit[w].get());
-            }
-            let next_crit = if self.shared.has_crit.load(Ordering::Relaxed) {
-                Some(self.shared.next_crit.as_slice().to_vec())
-            } else {
-                None
-            };
-            ((next_obs, rewards, dones, trunc_obs), next_crit, trunc_crit)
-        }
+        self.collect_step_outputs()
     }
 
     fn into_envs(mut self) -> Vec<Box<dyn Env>> {
@@ -525,6 +635,44 @@ impl VecEnv {
 
     pub fn step_batch_par_ex(&mut self, actions: &[f32], rng: &mut Rng) -> StepBatchEx {
         self.step_batch_with_critic(actions, rng, true).0
+    }
+
+    /// Return the Half A / Half B env split index if async ping-pong stepping is supported.
+    pub fn pingpong_split(&mut self) -> Option<usize> {
+        self.ensure_pooled();
+        if let EnvStorage::Pooled(pool) = &self.storage {
+            if pool.bg_counts[1] > 0 && pool.split_env > 0 && pool.split_env < self.n_envs {
+                return Some(pool.split_env);
+            }
+        }
+        None
+    }
+
+    /// Launch Half B (`split_env..n_envs`) asynchronously on background workers.
+    pub fn begin_step_half_b(&mut self, actions_b: &[f32], rng: &mut Rng) {
+        if let EnvStorage::Pooled(pool) = &mut self.storage {
+            assert_eq!(
+                actions_b.len(),
+                (self.n_envs - pool.split_env) * self.act_dim
+            );
+            pool.begin_step_half_b(actions_b, rng);
+        } else {
+            panic!("begin_step_half_b requires pooled VecEnv");
+        }
+    }
+
+    /// Step Half A (`0..split_env`), wait for both halves, and return full-batch outputs.
+    pub fn step_half_a_and_finish_b(
+        &mut self,
+        actions_a: &[f32],
+        rng: &mut Rng,
+    ) -> StepBatchCritic {
+        if let EnvStorage::Pooled(pool) = &mut self.storage {
+            assert_eq!(actions_a.len(), pool.split_env * self.act_dim);
+            pool.step_half_a_and_finish_b(actions_a, rng)
+        } else {
+            panic!("step_half_a_and_finish_b requires pooled VecEnv");
+        }
     }
 
     pub fn step_batch_with_critic(
@@ -763,5 +911,33 @@ mod tests {
         let (sps, ms) = bench_batch_par(pendulums(4, 200), 20, 5);
         assert!(sps > 0.0);
         assert!(ms > 0.0);
+    }
+
+    #[test]
+    fn pingpong_async_step_shapes_and_deterministic() {
+        let run = || {
+            let mut ve = VecEnv::new(pendulums(8, 200));
+            let mut rng = Rng::new(77);
+            let _ = ve.reset_all(&mut rng);
+            let split = ve.pingpong_split().expect("8 envs should support pingpong");
+            let mut out = Vec::new();
+            for step in 0..10 {
+                let act_b: Vec<f32> = (split..8)
+                    .map(|i| ((i + step) as f32 * 0.1).sin())
+                    .collect();
+                let act_a: Vec<f32> = (0..split)
+                    .map(|i| ((i + step) as f32 * 0.1).cos())
+                    .collect();
+                ve.begin_step_half_b(&act_b, &mut rng);
+                let ((obs, rew, dones, _), _, _) = ve.step_half_a_and_finish_b(&act_a, &mut rng);
+                assert_eq!(obs.len(), 8 * 3);
+                assert_eq!(rew.len(), 8);
+                assert_eq!(dones.len(), 8);
+                out.extend_from_slice(&obs);
+                out.extend_from_slice(&rew);
+            }
+            out
+        };
+        assert_eq!(run(), run());
     }
 }
