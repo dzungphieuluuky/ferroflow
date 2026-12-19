@@ -395,3 +395,7 @@ ACCEPT for codebase simplification with zero correctness or performance regressi
   - Removed `rust/src/{vrpi,qf3}.rs`, `rust/examples/native_{health,screen}.rs`, and `exact-cpu` / `gemm-diagnostics` ablation scaffolding; collapsed repetitive AVX-512F / AVX2+FMA dispatch wrappers in `rust/src/mlp.rs` via a single `dispatch_simd!` macro with identical runtime target-feature codegen.
   - Updated `.github/workflows/{ci,burn}.yml` to match the lean workspace and smoke `burn_rl_bench flex ppo`.
 - **Verification**: All strict `clippy -D warnings` configs, `cargo fmt --check`, full `--workspace` / `--no-default-features` / `gemm` / `gemm-threaded` / `ferroflow-runtime --features diffusion` / `mujoco,gemm` (74 tests) / `gen-burn --features rl,cpu` (30 tests), and `xtask bench run --workload W0` passed. Paired release benchmarks confirmed bit-identical returns (`SAC -218.4`, `TD3 280.8`, `DQN 285.4`, Burn `PPO -112.64`, Burn `TQC loss 0.0375`) and intact throughput (`Burn PPO flex 53.5k SPS`, `wgpu 14.7k SPS`, `W1 Pendulum 136M env-steps/s`, `W1 HalfCheetah 178k env-steps/s`). Roll back with `git revert <PE-70-commit>`.
+
+### PE-71 — Changelog
+
+Done against d7379af. Documentation only, W0–W7 unaffected. Checked CHANGELOG.md against Git history and workspace files. No removed trainers listed as current. `git diff --check` passed.
