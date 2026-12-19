@@ -31,3 +31,71 @@ fn invalid_training_options_fail() {
         "unknown flag should fail"
     );
 }
+
+#[test]
+fn valid_flags_and_short_runs_succeed() {
+    for args in [
+        concat!(
+            "--algo ppo --vec-train --envs 2 --par --rollout 32 ",
+            "--minibatch 32 --epochs 1 --steps 64 --desired-kl 0.01"
+        ),
+        "--algo td3 --steps 128",
+        "--algo fpo++ --rollout 32 --minibatch 32 --epochs 1 --steps 64",
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ferroflow"))
+            .args(["--env", "pendulum", "--seed", "1"])
+            .args(args.split_whitespace())
+            .output()
+            .unwrap();
+        let log = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success()
+                && !log
+                    .split(|c: char| !c.is_ascii_alphabetic())
+                    .any(|s| s.parse::<f32>().is_ok_and(|x| !x.is_finite())),
+            "{args}: {log}"
+        );
+    }
+}
+
+#[test]
+fn invalid_desired_kl_and_numeric_flags_fail() {
+    for flag in ["--desired-kl", "--lr"] {
+        for value in ["0", "-1", "NaN", "abc"] {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_ferroflow"))
+                .args([flag, value, "--bench", "1"])
+                .output()
+                .unwrap();
+            assert!(
+                !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(flag),
+                "{flag} {value}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fpo_pp_rejects_zero_update_budgets() {
+    for flag in ["--epochs", "--minibatch"] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ferroflow"))
+            .args([
+                "--algo",
+                "fpo++",
+                "--env",
+                "pendulum",
+                "--steps",
+                "8",
+                "--rollout",
+                "8",
+                flag,
+                "0",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{flag} ignored");
+    }
+}

@@ -399,3 +399,9 @@ ACCEPT for codebase simplification with zero correctness or performance regressi
 ### PE-71 — Changelog
 
 Done against d7379af. Documentation only, W0–W7 unaffected. Checked CHANGELOG.md against Git history and workspace files. No removed trainers listed as current. `git diff --check` passed.
+
+### PE-72 — Regression coverage (done)
+
+Bprev d7379af, W0–W7. Seeded parity and learning checks should catch regressions across native and optional builds. Require zero matrix failures, unit tests under 1 s and debug learning suite under 5 s. Verify each phase with fmt, strict Clippy and workspace tests, then cargo xtask check.
+
+Added 22 tests. Both `cargo xtask check` and `cargo xtask check --full` passed on Linux x86_64, Ryzen 7 PRO 7840U. The local debug bandit suite took 0.56 s in the native run. All four failed with inverted rewards. Regression tests reproduced terminal replay divergence, invalid learning rate acceptance and ignored FPO update flags before correction. Logs in `artifacts/runs/pe72/`. Roll back the PE-72 diff independently of PE-71.

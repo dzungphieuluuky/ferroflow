@@ -131,9 +131,6 @@ impl<'a> Collector<'a> {
         let next = match &mut self.envs {
             Envs::Single(env) => {
                 let (last, r, terminated, truncated) = env.step_ex(actions);
-                if let Some((rb, obs)) = replay {
-                    rb.push(obs, actions, r, &last, terminated);
-                }
                 self.rewards[0] = r;
                 self.dones[0] = if terminated || truncated { 1. } else { 0. };
                 self.timeouts.clear();
@@ -149,6 +146,11 @@ impl<'a> Collector<'a> {
                 } else {
                     last
                 };
+                if let Some((rb, obs)) = replay {
+                    // Match VecEnv auto-reset. Only timeouts bootstrap from the final state.
+                    let next = self.timeouts.first().map_or(&next_o, |(_, last)| last);
+                    rb.push(obs, actions, r, next, terminated);
+                }
                 self.critic_obs = env.critic_obs();
                 next_o
             }
@@ -177,5 +179,64 @@ impl<'a> Collector<'a> {
             }
         }
         next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vec_env::tests::Asymmetric;
+
+    #[test]
+    fn single_vs_batch_one_lane_parity_on_termination_and_truncation() {
+        let mut env = Asymmetric::default();
+        let mut vec = VecEnv::new(vec![Box::<Asymmetric>::default()]);
+        let (mut ra, mut rb) = (Rng::new(3), Rng::new(3));
+        let (mut a, mut x) = Collector::start(Envs::Single(&mut env), &mut ra);
+        let (mut b, mut y) = Collector::start(Envs::Batch(&mut vec, false), &mut rb);
+        let (mut left, mut right) = (ReplayBuffer::new(1, 1, 1), ReplayBuffer::new(1, 1, 1));
+        for step in 1..=4 {
+            x = a.step(&[0.5], &mut ra, Some((&mut left, &x)));
+            y = b.step(&[0.5], &mut rb, Some((&mut right, &y)));
+            assert_eq!(x, y);
+            assert_eq!(a.rewards, b.rewards);
+            assert_eq!(a.dones, b.dones);
+            assert_eq!(a.timeouts, b.timeouts);
+            assert_eq!(a.critic_obs, b.critic_obs);
+            assert_eq!(a.critic_timeouts, b.critic_timeouts);
+            assert_eq!(a.average(), b.average());
+            let l = left.sample(1, &mut ra);
+            let r = right.sample(1, &mut rb);
+            assert_eq!(l.obs, r.obs);
+            assert_eq!(l.act, r.act);
+            assert_eq!(l.rew, r.rew);
+            assert_eq!(l.done, r.done);
+            assert_eq!(l.done, [if step == 2 { 1. } else { 0. }]);
+            assert_eq!(l.next_obs, r.next_obs);
+            if step == 4 {
+                assert_eq!(l.next_obs, [4.5]);
+                assert_eq!(a.critic_timeouts, [(0, vec![4.5, 4.])]);
+                assert_eq!(a.average(), 6.);
+            }
+        }
+    }
+    #[test]
+    fn complete_batches_counts_whole_batches() {
+        assert_eq!(complete_batches(16, 4), 4);
+    }
+    #[test]
+    #[should_panic(expected = "total_steps must be positive")]
+    fn complete_batches_rejects_zero_batch() {
+        complete_batches(16, 0);
+    }
+    #[test]
+    #[should_panic(expected = "total_steps must be positive")]
+    fn complete_batches_rejects_zero_steps() {
+        complete_batches(0, 4);
+    }
+    #[test]
+    #[should_panic(expected = "total_steps must be positive")]
+    fn complete_batches_rejects_indivisible() {
+        complete_batches(15, 4);
     }
 }

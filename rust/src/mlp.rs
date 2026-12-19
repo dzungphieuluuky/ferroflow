@@ -2205,6 +2205,31 @@ mod grad_tests {
 
 #[cfg(all(test, feature = "gemm"))]
 mod gemm_parity_tests {
+    #[test]
+    fn sgemm_avx512_or_fallback_matches_naive_on_mult32_widths() {
+        for n in [32, 64, 96, 128] {
+            for m in [1, 3, 4, 5, 16, 17] {
+                // Bypass the layer's batch >= 16 dispatch threshold for short tiles.
+                let k = 17;
+                let a = fixture(m * k, 1);
+                let b = fixture(k * n, 2);
+                let bt: Vec<_> = (0..k * n).map(|i| b[i % k * n + i / k]).collect();
+                let mut expected = vec![0.; m * n];
+                for i in 0..m {
+                    for j in 0..n {
+                        for t in 0..k {
+                            expected[i * n + j] += a[i * k + t] * b[t * n + j];
+                        }
+                    }
+                }
+                for (rhs, transpose) in [(&b, false), (&bt, true)] {
+                    let mut out = vec![f32::NAN; m * n];
+                    checked_sgemm(m, k, n, &a, false, rhs, transpose, 0., &mut out);
+                    close("sgemm", &out, &expected);
+                }
+            }
+        }
+    }
     use super::*;
 
     fn fixture(n: usize, offset: usize) -> Vec<f32> {
@@ -2395,6 +2420,119 @@ mod pe35_finite_state_tests {
                         );
                     }
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Net {
+    pub(crate) fn test_params(&self) -> impl Iterator<Item = &f32> {
+        self.layers
+            .iter()
+            .flat_map(|l| l.w.iter().chain(&l.b))
+            .chain(self.layer_norms.iter().flat_map(|l| l.g.iter().chain(&l.b)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const WIDTHS: [usize; 12] = [1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64, 65];
+
+    fn close(a: f32, b: f32) {
+        assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+    }
+
+    #[test]
+    fn layernorm_activation_forward_backward_tail_widths() {
+        let mut rng = Rng::new(42);
+        for act in [Activation::Tanh, Activation::ReLU, Activation::ELU] {
+            for d in WIDTHS {
+                for batch in [1, 3, 4, 5, 16, 17] {
+                    let mut ln = LayerNorm::new(d);
+                    ln.g.fill_with(|| rng.uniform(0.5, 1.5));
+                    ln.b.fill_with(|| rng.uniform(-0.2, 0.2));
+                    let x: Vec<_> = (0..batch * d).map(|_| rng.uniform(-2., 2.)).collect();
+                    let mut inplace = x.clone();
+                    let mut pre = x.clone();
+                    let mut post = vec![0.; x.len()];
+                    let mut hat = post.clone();
+                    let mut inv = vec![0.; batch];
+                    let mut grad: Vec<_> = (0..x.len()).map(|_| rng.uniform(-0.25, 0.25)).collect();
+                    let upstream = grad.clone();
+                    ln.forward_act_inplace(&mut inplace, act, batch);
+                    ln.forward_act_cached(&mut pre, &mut post, &mut hat, &mut inv, act, batch);
+                    ln.backward_act_inplace::<true>(&mut grad, &pre, &post, &hat, &inv, act, batch);
+                    let mut gg = vec![0.; d];
+                    let mut gb = vec![0.; d];
+                    for (row, s) in x.chunks_exact(d).enumerate() {
+                        let mean = s.iter().sum::<f32>() / d as f32;
+                        let var = s.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / d as f32;
+                        let r = (var + LN_EPS).sqrt().recip();
+                        close(inv[row], r);
+                        let h: Vec<_> = s.iter().map(|v| (v - mean) * r).collect();
+                        let mut dh = vec![0.; d];
+                        for j in 0..d {
+                            let i = row * d + j;
+                            let z = h[j] * ln.g[j] + ln.b[j];
+                            let (y, dy) = match act {
+                                Activation::Tanh => (z.tanh(), 1. - z.tanh().powi(2)),
+                                Activation::ReLU => (z.max(0.), if z > 0. { 1. } else { 0. }),
+                                Activation::ELU if z < 0. => (z.exp_m1(), z.exp()),
+                                Activation::ELU => (z, 1.),
+                                Activation::SiLU => unreachable!(),
+                            };
+                            close(hat[i], h[j]);
+                            close(pre[i], z);
+                            close(post[i], y);
+                            close(inplace[i], y);
+                            let dz = upstream[i] * dy;
+                            gg[j] += dz * h[j];
+                            gb[j] += dz;
+                            dh[j] = dz * ln.g[j];
+                        }
+                        let sum = dh.iter().sum::<f32>();
+                        let dot = dh.iter().zip(&h).map(|(v, w)| v * w).sum::<f32>();
+                        for j in 0..d {
+                            close(
+                                grad[row * d + j],
+                                r * (dh[j] - (sum + h[j] * dot) / d as f32),
+                            );
+                        }
+                    }
+                    for j in 0..d {
+                        close(ln.gg[j], gg[j]);
+                        close(ln.gb[j], gb[j]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_clip_adam_zero_matches_unfused() {
+        let mut rng = Rng::new(3);
+        for d in WIDTHS {
+            let mut a =
+                Net::new_with_act(&mut rng, &[3, d, 2], Activation::ELU).with_layer_norm(true);
+            for l in &mut a.layers {
+                l.gw.fill(2.);
+                l.gb.fill(-3.);
+            }
+            for l in &mut a.layer_norms {
+                l.gg.fill(-4.);
+                l.gb.fill(5.);
+            }
+            let mut b = a.clone();
+            assert!(a.clip_grad_norm(0.5) > 0.5);
+            a.adam_zero(0.001, 1.);
+            b.clip_adam_zero(0.5, 0.001, 1.);
+            for n in [&a, &b] {
+                assert_eq!(n.grad_norm_sq(), 0.);
+            }
+            for (x, y) in a.test_params().zip(b.test_params()) {
+                assert!((x - y).abs() < 1e-6);
             }
         }
     }

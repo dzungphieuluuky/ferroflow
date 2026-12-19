@@ -1,0 +1,129 @@
+use ferroflow::{
+    env::{Env, Rng},
+    fpo, ppo, sac, td3,
+};
+
+#[derive(Default)]
+struct Bandit {
+    sign: f32,
+    scores: Vec<f32>,
+}
+impl Env for Bandit {
+    fn obs_dim(&self) -> usize {
+        2
+    }
+    fn act_dim(&self) -> usize {
+        1
+    }
+    fn act_bound(&self) -> Vec<f32> {
+        vec![1.]
+    }
+    fn reset(&mut self, _: &mut Rng) -> Vec<f32> {
+        self.sign = if self.scores.len().is_multiple_of(2) {
+            1.
+        } else {
+            -1.
+        };
+        vec![self.sign, 1.]
+    }
+    fn step(&mut self, a: &[f32]) -> (Vec<f32>, f32, bool) {
+        let score = -(a[0] - 0.6 * self.sign).powi(2);
+        self.scores.push(score);
+        (vec![self.sign, 1.], score, true)
+    }
+}
+fn check(train: impl FnOnce(&mut Bandit) -> f32) {
+    let mut env = Bandit::default();
+    train(&mut env);
+    let mean = |s: &[f32]| s.iter().sum::<f32>() / s.len() as f32;
+    let initial = mean(&env.scores[..64]);
+    let final_ret = mean(env.scores.last_chunk::<64>().unwrap());
+    eprintln!("{initial} -> {final_ret}");
+    assert!(
+        final_ret > -0.25 && final_ret > initial + 0.15,
+        "{initial} -> {final_ret}"
+    );
+}
+
+#[test]
+fn ppo_improves_return_on_quadratic_bandit() {
+    check(|env| {
+        ppo::run(
+            &ppo::Config {
+                seed: 1,
+                total_steps: 2048,
+                rollout_steps: 64,
+                minibatch: 32,
+                epochs: 4,
+                actor_hidden: vec![8],
+                critic_hidden: vec![8],
+                layer_norm: false,
+                lr: 0.01,
+                ..Default::default()
+            },
+            env,
+        )
+    })
+}
+#[test]
+fn sac_improves_return_on_quadratic_bandit() {
+    check(|env| {
+        sac::run(
+            &sac::Config {
+                seed: 1,
+                total_steps: 512,
+                learning_starts: 64,
+                batch_size: 16,
+                buffer_size: 512,
+                hidden: 16,
+                layer_norm: false,
+                policy_lr: 0.003,
+                q_lr: 0.005,
+                alpha: 0.05,
+                autotune: false,
+                ..Default::default()
+            },
+            env,
+        )
+    })
+}
+#[test]
+fn td3_improves_return_on_quadratic_bandit() {
+    check(|env| {
+        td3::run(
+            &td3::Config {
+                seed: 1,
+                total_steps: 512,
+                learning_starts: 64,
+                batch_size: 16,
+                buffer_size: 512,
+                hidden: 16,
+                layer_norm: false,
+                lr: 0.005,
+                ..Default::default()
+            },
+            env,
+        )
+    })
+}
+#[test]
+fn fpo_pp_improves_return_on_quadratic_bandit() {
+    check(|env| {
+        fpo::run(
+            &fpo::Config {
+                seed: 1,
+                total_steps: 1536,
+                rollout_steps: 64,
+                minibatch: 32,
+                epochs: 3,
+                hidden_dim: 8,
+                integration_steps: 4,
+                num_mc: 2,
+                lr: 0.005,
+                fpo_pp: true,
+                ..Default::default()
+            },
+            env,
+        )
+    })
+}

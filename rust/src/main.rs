@@ -172,6 +172,10 @@ fn main() {
     cfg.total_steps = option("--steps", cfg.total_steps);
     cfg.seed = option("--seed", cfg.seed);
     cfg.lr = option("--lr", cfg.lr);
+    assert!(
+        cfg.lr.is_finite() && cfg.lr > 0.,
+        "--lr requires a finite positive value"
+    );
     cfg.gamma = option("--gamma", cfg.gamma);
     cfg.rollout_steps = option("--rollout", cfg.rollout_steps);
     cfg.epochs = option("--epochs", cfg.epochs);
@@ -311,6 +315,8 @@ fn main() {
             fcfg.seed = option("--seed", fcfg.seed);
             fcfg.lr = option("--lr", fcfg.lr);
             fcfg.rollout_steps = option("--rollout", fcfg.rollout_steps);
+            fcfg.epochs = option("--epochs", fcfg.epochs);
+            fcfg.minibatch = option("--minibatch", fcfg.minibatch);
             if has_flag("--norm-obs") {
                 fcfg.norm_obs = true;
             }

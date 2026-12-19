@@ -896,7 +896,7 @@ fn bench(envs: Vec<Box<dyn Env>>, batch_steps: usize, seed: u64, parallel: bool)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::env::Pendulum;
 
@@ -1029,5 +1029,91 @@ mod tests {
             out
         };
         assert_eq!(run(), run());
+    }
+    #[derive(Default)]
+    pub(crate) struct Asymmetric {
+        step: usize,
+        obs: f32,
+    }
+
+    impl Env for Asymmetric {
+        fn obs_dim(&self) -> usize {
+            1
+        }
+        fn act_dim(&self) -> usize {
+            1
+        }
+        fn act_bound(&self) -> Vec<f32> {
+            vec![1.]
+        }
+        fn critic_obs_dim(&self) -> usize {
+            2
+        }
+        fn critic_obs(&self) -> Option<Vec<f32>> {
+            Some(vec![self.obs, self.step as f32])
+        }
+        fn reset(&mut self, _: &mut Rng) -> Vec<f32> {
+            self.obs = 0.;
+            vec![self.obs]
+        }
+        fn step(&mut self, a: &[f32]) -> (Vec<f32>, f32, bool) {
+            let (o, r, t, u) = self.step_ex(a);
+            (o, r, t || u)
+        }
+        fn step_ex(&mut self, a: &[f32]) -> (Vec<f32>, f32, bool, bool) {
+            self.step += 1;
+            self.obs = self.step as f32 + a[0];
+            (
+                vec![self.obs],
+                self.obs,
+                self.step % 4 == 2,
+                self.step.is_multiple_of(4),
+            )
+        }
+    }
+
+    fn parity(pingpong: bool) {
+        let make = || {
+            VecEnv::new(
+                (0..8)
+                    .map(|_| Box::<Asymmetric>::default() as Box<dyn Env>)
+                    .collect(),
+            )
+        };
+        let (mut a, mut b) = (make(), make());
+        let (mut ra, mut rb) = (Rng::new(4), Rng::new(4));
+        assert_eq!(
+            a.reset_all_with_critic(&mut ra),
+            b.reset_all_with_critic(&mut rb)
+        );
+        let split = pingpong.then(|| b.pingpong_split().unwrap());
+        for step in 0..20 {
+            let actions: [f32; 8] = std::array::from_fn(|i| (i + step) as f32 / 32.);
+            let expected = a.step_batch_with_critic(&actions, &mut ra, pingpong);
+            let actual = if let Some(n) = split {
+                b.begin_step_half_b(&actions[n..], &mut rb);
+                b.step_half_a_and_finish_b(&actions[..n], &mut rb)
+            } else {
+                b.step_batch_with_critic(&actions, &mut rb, true)
+            };
+            assert_eq!(actual, expected, "step {step}");
+        }
+    }
+    #[test]
+    fn step_batch_par_matches_sequential_across_timeouts_and_critic_obs() {
+        parity(false)
+    }
+    #[test]
+    fn pingpong_matches_sync_par_across_timeouts_and_critic_obs() {
+        parity(true)
+    }
+    #[test]
+    fn worker_pool_park_wake_stress() {
+        let mut env = VecEnv::new(pendulums(8, 200));
+        let mut rng = Rng::new(7);
+        env.reset_all(&mut rng);
+        env.step_batch_par(&[0.; 8], &mut rng);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert_eq!(env.step_batch_par(&[0.; 8], &mut rng).0.len(), 24);
     }
 }

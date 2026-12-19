@@ -25,7 +25,7 @@ fn usage() {
   cargo xtask score-ppo --actors <directory> --burn-results <directory> --runs <directory>
   cargo xtask validate --suite <numerical|learning> [--runs <directory>]
   cargo xtask profile --workload <W0..W7> --tool <perf|nsys|ncu|flamegraph>
-  cargo xtask check"
+  cargo xtask check [--full]  (include threaded GEMM with --full)"
     );
 }
 
@@ -743,6 +743,49 @@ fn run_cmd(prog: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+fn cmd_check(args: &[String]) -> ExitCode {
+    let full = match args {
+        [] => false,
+        [flag] if flag == "--full" => true,
+        _ => {
+            usage();
+            return ExitCode::FAILURE;
+        }
+    };
+    for command in [
+        "fmt --all -- --check",
+        "clippy --locked --workspace --all-targets -- -D warnings",
+        "test --locked --workspace",
+        "test --locked -p ferroflow --no-default-features --lib",
+        "test --locked -p ferroflow --features gemm --lib mlp::gemm_parity_tests",
+        "test --locked -p ferroflow-runtime --features diffusion --test continuous",
+        "test --locked -p gen-burn --features rl,cpu --all-targets",
+    ] {
+        if !run_cmd("cargo", &command.split_whitespace().collect::<Vec<_>>()) {
+            return ExitCode::FAILURE;
+        }
+    }
+    if full {
+        let flags = [
+            "test",
+            "--locked",
+            "--workspace",
+            "--features",
+            "xtask/gemm-threaded",
+        ];
+        println!("+ MATMUL_NUM_THREADS=4 cargo {}", flags.join(" "));
+        if !Command::new("cargo")
+            .env("MATMUL_NUM_THREADS", "4")
+            .args(flags)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn cmd_soak(args: &[String]) -> ExitCode {
     let secs: u64 = flag_val(args, "--seconds")
         .and_then(|s| s.parse().ok())
@@ -818,26 +861,7 @@ fn main() -> ExitCode {
             println!("{}: profiler '{}'", if ok { "OK" } else { "BLOCKED" }, tool);
             ExitCode::SUCCESS
         }
-        Some("check") => {
-            let ok = run_cmd("cargo", &["fmt", "--all", "--", "--check"])
-                && run_cmd(
-                    "cargo",
-                    &[
-                        "clippy",
-                        "--workspace",
-                        "--all-targets",
-                        "--",
-                        "-D",
-                        "warnings",
-                    ],
-                )
-                && run_cmd("cargo", &["test", "--workspace"]);
-            if ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
-        }
+        Some("check") => cmd_check(&args[1..]),
         _ => {
             usage();
             ExitCode::FAILURE

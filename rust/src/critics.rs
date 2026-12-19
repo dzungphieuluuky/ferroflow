@@ -316,3 +316,89 @@ pub(crate) fn concat_obs_act(
     concat_obs_act_into(obs, act, &mut out, batch, od, ad);
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn pair_runner_join_and_stress() {
+        let mut runner = PairRunner::new();
+        for i in 0..500 {
+            let v = vec![i as f32; 16];
+            let (sum, mut copy) = runner.join(|| v.iter().sum::<f32>(), || v.clone());
+            assert_eq!(sum, (16 * i) as f32);
+            assert_eq!(copy.pop(), Some(i as f32));
+            assert_eq!(copy, v[..15]);
+        }
+    }
+
+    #[test]
+    fn pair_runner_parks_wakes_and_drops_cleanly() {
+        let mut runner = PairRunner::new();
+        for i in 0..2 {
+            assert_eq!(runner.join(|| i, || i + 1), (i, i + 1));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        drop(runner);
+    }
+
+    #[test]
+    fn pair_runner_wait_guard_survives_caller_panic() {
+        let mut runner = PairRunner::new();
+        let mut finished = false;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runner.join(
+                || panic!("caller panic"),
+                || {
+                    std::thread::sleep(Duration::from_millis(5));
+                    finished = true;
+                    42usize
+                },
+            );
+        }));
+        assert!(result.is_err());
+        assert!(finished);
+        drop(runner);
+    }
+
+    #[test]
+    fn twinq_parallel_matches_serial_exact() {
+        let make = || TwinQ::new_with_arch(&mut Rng::new(1), 6, 128, Activation::ELU, true);
+        let (mut serial, mut parallel) = (make(), make());
+        serial.runner = None;
+        assert!(parallel.runner.is_some());
+        let mut batch = ReplayBatch::with_capacity(32, 4, 2);
+        let mut rng = Rng::new(2);
+        for field in [
+            &mut batch.obs,
+            &mut batch.act,
+            &mut batch.next_obs,
+            &mut batch.rew,
+        ] {
+            field.fill_with(|| rng.normal());
+        }
+        concat_obs_act_into(&batch.obs, &batch.act, &mut batch.sa, 32, 4, 2);
+        let compare = |a: &TwinQ, b: &TwinQ| {
+            for (x, y) in a
+                .online
+                .iter()
+                .chain(&a.targets)
+                .zip(b.online.iter().chain(&b.targets))
+            {
+                assert!(x.test_params().eq(y.test_params()));
+            }
+        };
+        for _ in 0..5 {
+            for q in [&mut serial, &mut parallel] {
+                q.update(&batch, &batch.act, 0.99, 0.001, |_, v| v);
+            }
+            compare(&serial, &parallel);
+            for q in [&mut serial, &mut parallel] {
+                q.update_and_polyak(&batch, &batch.act, 0.99, 0.001, 0.05, |_, v| v);
+            }
+            compare(&serial, &parallel);
+        }
+    }
+}
