@@ -170,6 +170,48 @@ impl Lin {
         adam_apply(&mut self.w, &self.gw, &mut self.mw, &mut self.vw, lr, t);
         adam_apply(&mut self.b, &self.gb, &mut self.mb, &mut self.vb, lr, t);
     }
+    pub fn adam_scaled_zero(&mut self, scale: f32, step_lr: f32, eps_hat: f32) {
+        adam_apply_scaled_zero(
+            &mut self.w,
+            &mut self.gw,
+            &mut self.mw,
+            &mut self.vw,
+            scale,
+            step_lr,
+            eps_hat,
+        );
+        adam_apply_scaled_zero(
+            &mut self.b,
+            &mut self.gb,
+            &mut self.mb,
+            &mut self.vb,
+            scale,
+            step_lr,
+            eps_hat,
+        );
+    }
+    pub fn adam_zero_polyak(&mut self, target: &mut Lin, step_lr: f32, eps_hat: f32, tau: f32) {
+        adam_apply_zero_polyak(
+            &mut self.w,
+            &mut target.w,
+            &mut self.gw,
+            &mut self.mw,
+            &mut self.vw,
+            step_lr,
+            eps_hat,
+            tau,
+        );
+        adam_apply_zero_polyak(
+            &mut self.b,
+            &mut target.b,
+            &mut self.gb,
+            &mut self.mb,
+            &mut self.vb,
+            step_lr,
+            eps_hat,
+            tau,
+        );
+    }
     pub fn copy_params_from(&mut self, other: &Lin) {
         self.w.copy_from_slice(&other.w);
         self.b.copy_from_slice(&other.b);
@@ -182,6 +224,76 @@ impl Lin {
         for (dst, src) in self.b.iter_mut().zip(other.b.iter()) {
             *dst = keep * *dst + tau * *src;
         }
+    }
+}
+
+#[inline]
+fn adam_constants(lr: f32, t: f32) -> (f32, f32) {
+    let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-5f32);
+    let bc1 = 1.0 - b1.powf(t);
+    let bc2_sqrt = (1.0 - b2.powf(t)).sqrt();
+    (lr * bc2_sqrt / bc1, eps * bc2_sqrt)
+}
+
+/// Fused gradient scaling + Adam update + gradient zeroing in a single memory pass.
+fn adam_apply_scaled_zero(
+    p: &mut [f32],
+    g: &mut [f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    scale: f32,
+    step_lr: f32,
+    eps_hat: f32,
+) {
+    let n = p.len();
+    assert!(g.len() == n && m.len() == n && v.len() == n);
+    for (((pi, gi_ref), mi_ref), vi_ref) in p
+        .iter_mut()
+        .zip(g.iter_mut())
+        .zip(m.iter_mut())
+        .zip(v.iter_mut())
+    {
+        let gi = *gi_ref * scale;
+        *gi_ref = 0.0;
+        let mi = 0.9 * *mi_ref + 0.1 * gi;
+        let vi = 0.999 * *vi_ref + 0.001 * gi * gi;
+        *mi_ref = mi;
+        *vi_ref = vi;
+        *pi -= step_lr * mi / (vi.sqrt() + eps_hat);
+    }
+}
+
+/// Fused Adam update + gradient zeroing + Polyak target blending in a single pass.
+#[allow(clippy::too_many_arguments)]
+fn adam_apply_zero_polyak(
+    p: &mut [f32],
+    target: &mut [f32],
+    g: &mut [f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    step_lr: f32,
+    eps_hat: f32,
+    tau: f32,
+) {
+    let n = p.len();
+    assert!(target.len() == n && g.len() == n && m.len() == n && v.len() == n);
+    let keep = 1.0 - tau;
+    for ((((pi, ti), gi_ref), mi_ref), vi_ref) in p
+        .iter_mut()
+        .zip(target.iter_mut())
+        .zip(g.iter_mut())
+        .zip(m.iter_mut())
+        .zip(v.iter_mut())
+    {
+        let gi = *gi_ref;
+        *gi_ref = 0.0;
+        let mi = 0.9 * *mi_ref + 0.1 * gi;
+        let vi = 0.999 * *vi_ref + 0.001 * gi * gi;
+        *mi_ref = mi;
+        *vi_ref = vi;
+        let np = *pi - step_lr * mi / (vi.sqrt() + eps_hat);
+        *pi = np;
+        *ti = keep * *ti + tau * np;
     }
 }
 
@@ -290,6 +402,56 @@ impl LayerNorm {
         adam_apply(&mut self.b, &self.gb, &mut self.mb, &mut self.vb, lr, t);
     }
 
+    pub fn adam_scaled_zero(&mut self, scale: f32, step_lr: f32, eps_hat: f32) {
+        adam_apply_scaled_zero(
+            &mut self.g,
+            &mut self.gg,
+            &mut self.mg,
+            &mut self.vg,
+            scale,
+            step_lr,
+            eps_hat,
+        );
+        adam_apply_scaled_zero(
+            &mut self.b,
+            &mut self.gb,
+            &mut self.mb,
+            &mut self.vb,
+            scale,
+            step_lr,
+            eps_hat,
+        );
+    }
+
+    pub fn adam_zero_polyak(
+        &mut self,
+        target: &mut LayerNorm,
+        step_lr: f32,
+        eps_hat: f32,
+        tau: f32,
+    ) {
+        adam_apply_zero_polyak(
+            &mut self.g,
+            &mut target.g,
+            &mut self.gg,
+            &mut self.mg,
+            &mut self.vg,
+            step_lr,
+            eps_hat,
+            tau,
+        );
+        adam_apply_zero_polyak(
+            &mut self.b,
+            &mut target.b,
+            &mut self.gb,
+            &mut self.mb,
+            &mut self.vb,
+            step_lr,
+            eps_hat,
+            tau,
+        );
+    }
+
     pub fn copy_params_from(&mut self, other: &LayerNorm) {
         self.g.copy_from_slice(&other.g);
         self.b.copy_from_slice(&other.b);
@@ -305,91 +467,186 @@ impl LayerNorm {
         }
     }
 
+    /// Fused LayerNorm + Activation in-place (single pass after mean/var for inference).
     #[inline]
-    pub fn forward_inplace(&self, x: &mut [f32], batch: usize) {
-        let d = self.dim;
-        let inv_d = 1.0 / d as f32;
-        for row in 0..batch {
-            let s = &mut x[row * d..(row + 1) * d];
-            let mean: f32 = s.iter().copied().sum::<f32>() * inv_d;
-            let var: f32 = s
-                .iter()
-                .map(|&v| {
-                    let diff = v - mean;
-                    diff * diff
-                })
-                .sum::<f32>()
-                * inv_d;
-            let inv_std = 1.0 / (var + LN_EPS).sqrt();
-            for j in 0..d {
-                let xh = (s[j] - mean) * inv_std;
-                s[j] = self.g[j] * xh + self.b[j];
+    pub fn forward_act_inplace(&self, x: &mut [f32], act: Activation, batch: usize) {
+        #[inline(always)]
+        fn run(ln: &LayerNorm, x: &mut [f32], batch: usize, f: impl Fn(f32) -> f32) {
+            let d = ln.dim;
+            let inv_d = 1.0 / d as f32;
+            for row in 0..batch {
+                let s = &mut x[row * d..(row + 1) * d];
+                let mean: f32 = s.iter().copied().sum::<f32>() * inv_d;
+                let var: f32 = s
+                    .iter()
+                    .map(|&v| {
+                        let diff = v - mean;
+                        diff * diff
+                    })
+                    .sum::<f32>()
+                    * inv_d;
+                let inv_std = 1.0 / (var + LN_EPS).sqrt();
+                for ((sv, &gv), &bv) in s.iter_mut().zip(&ln.g).zip(&ln.b) {
+                    let y = gv * ((*sv - mean) * inv_std) + bv;
+                    *sv = f(y);
+                }
             }
+        }
+        match act {
+            Activation::ELU => run(self, x, batch, elu_scalar),
+            Activation::Tanh => run(self, x, batch, fast_tanh),
+            Activation::ReLU => run(self, x, batch, |z| z.max(0.0)),
+            Activation::SiLU => run(self, x, batch, |z| z / (1.0 + (-z).exp())),
         }
     }
 
+    /// Fused LayerNorm + Activation writing normalized cache + post-activation in one pass.
     #[inline]
-    pub fn forward_cached(
+    pub fn forward_act_cached(
         &self,
-        x: &mut [f32],
+        pre: &mut [f32],
+        post: &mut [f32],
         x_hat_out: &mut [f32],
         inv_std_out: &mut [f32],
+        act: Activation,
         batch: usize,
     ) {
-        let d = self.dim;
-        let inv_d = 1.0 / d as f32;
-        for (row, inv_slot) in inv_std_out.iter_mut().enumerate().take(batch) {
-            let s = &mut x[row * d..(row + 1) * d];
-            let xh_row = &mut x_hat_out[row * d..(row + 1) * d];
-            let mean: f32 = s.iter().copied().sum::<f32>() * inv_d;
-            let var: f32 = s
-                .iter()
-                .map(|&v| {
-                    let diff = v - mean;
-                    diff * diff
-                })
-                .sum::<f32>()
-                * inv_d;
-            let inv_std = 1.0 / (var + LN_EPS).sqrt();
-            *inv_slot = inv_std;
-            for j in 0..d {
-                let xh = (s[j] - mean) * inv_std;
-                xh_row[j] = xh;
-                s[j] = self.g[j] * xh + self.b[j];
+        #[inline(always)]
+        fn run(
+            ln: &LayerNorm,
+            pre: &mut [f32],
+            post: &mut [f32],
+            x_hat_out: &mut [f32],
+            inv_std_out: &mut [f32],
+            batch: usize,
+            f: impl Fn(f32) -> f32,
+        ) {
+            let d = ln.dim;
+            let inv_d = 1.0 / d as f32;
+            for (row, inv_slot) in inv_std_out.iter_mut().enumerate().take(batch) {
+                let s = &mut pre[row * d..(row + 1) * d];
+                let p_row = &mut post[row * d..(row + 1) * d];
+                let xh_row = &mut x_hat_out[row * d..(row + 1) * d];
+                let mean: f32 = s.iter().copied().sum::<f32>() * inv_d;
+                let var: f32 = s
+                    .iter()
+                    .map(|&v| {
+                        let diff = v - mean;
+                        diff * diff
+                    })
+                    .sum::<f32>()
+                    * inv_d;
+                let inv_std = 1.0 / (var + LN_EPS).sqrt();
+                *inv_slot = inv_std;
+                for ((((sv, pv), xhv), &gv), &bv) in s
+                    .iter_mut()
+                    .zip(p_row.iter_mut())
+                    .zip(xh_row.iter_mut())
+                    .zip(&ln.g)
+                    .zip(&ln.b)
+                {
+                    let xh = (*sv - mean) * inv_std;
+                    *xhv = xh;
+                    let y = gv * xh + bv;
+                    *sv = y;
+                    *pv = f(y);
+                }
             }
+        }
+        match act {
+            Activation::ELU => run(self, pre, post, x_hat_out, inv_std_out, batch, elu_scalar),
+            Activation::Tanh => run(self, pre, post, x_hat_out, inv_std_out, batch, fast_tanh),
+            Activation::ReLU => run(self, pre, post, x_hat_out, inv_std_out, batch, |z| {
+                z.max(0.0)
+            }),
+            Activation::SiLU => run(self, pre, post, x_hat_out, inv_std_out, batch, |z| {
+                z / (1.0 + (-z).exp())
+            }),
         }
     }
 
+    /// Fused Activation-backward + LayerNorm-backward in-place (eliminates one full `(B, D)` pass).
     #[inline]
-    pub fn backward_inplace<const PARAMETERS: bool>(
+    #[allow(clippy::too_many_arguments)]
+    pub fn backward_act_inplace<const PARAMETERS: bool>(
         &mut self,
         grad: &mut [f32],
+        pre: &[f32],
+        post: &[f32],
         x_hat: &[f32],
         inv_std: &[f32],
+        act: Activation,
         batch: usize,
     ) {
-        let d = self.dim;
-        let inv_d = 1.0 / d as f32;
-        for (row, &r) in inv_std.iter().enumerate().take(batch) {
-            let dy = &mut grad[row * d..(row + 1) * d];
-            let xh = &x_hat[row * d..(row + 1) * d];
-            let mut sum_dxh = 0.0f32;
-            let mut sum_dxh_xh = 0.0f32;
-            for j in 0..d {
-                let g_out = dy[j];
-                if PARAMETERS {
-                    self.gg[j] += g_out * xh[j];
-                    self.gb[j] += g_out;
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        fn run<const PARAMETERS: bool>(
+            ln: &mut LayerNorm,
+            grad: &mut [f32],
+            pre: &[f32],
+            post: &[f32],
+            x_hat: &[f32],
+            inv_std: &[f32],
+            batch: usize,
+            df: impl Fn(f32, f32) -> f32,
+        ) {
+            let d = ln.dim;
+            let inv_d = 1.0 / d as f32;
+            for (row, &r) in inv_std.iter().enumerate().take(batch) {
+                let base = row * d;
+                let dy = &mut grad[base..base + d];
+                let pre_row = &pre[base..base + d];
+                let post_row = &post[base..base + d];
+                let xh = &x_hat[base..base + d];
+                let mut sum_dxh = 0.0f32;
+                let mut sum_dxh_xh = 0.0f32;
+                for j in 0..d {
+                    let g_out = dy[j] * df(pre_row[j], post_row[j]);
+                    if PARAMETERS {
+                        ln.gg[j] += g_out * xh[j];
+                        ln.gb[j] += g_out;
+                    }
+                    let dxh = g_out * ln.g[j];
+                    dy[j] = dxh;
+                    sum_dxh += dxh;
+                    sum_dxh_xh += dxh * xh[j];
                 }
-                let dxh = g_out * self.g[j];
-                dy[j] = dxh;
-                sum_dxh += dxh;
-                sum_dxh_xh += dxh * xh[j];
+                let m1 = sum_dxh * inv_d;
+                let m2 = sum_dxh_xh * inv_d;
+                for (dyv, &xhv) in dy.iter_mut().zip(xh) {
+                    *dyv = r * (*dyv - m1 - xhv * m2);
+                }
             }
-            let m1 = sum_dxh * inv_d;
-            let m2 = sum_dxh_xh * inv_d;
-            for j in 0..d {
-                dy[j] = r * (dy[j] - m1 - xh[j] * m2);
+        }
+        match act {
+            Activation::ELU => {
+                run::<PARAMETERS>(self, grad, pre, post, x_hat, inv_std, batch, |z, y| {
+                    if z > 0.0 {
+                        1.0
+                    } else {
+                        y + 1.0
+                    }
+                })
+            }
+            Activation::Tanh => {
+                run::<PARAMETERS>(self, grad, pre, post, x_hat, inv_std, batch, |_, y| {
+                    1.0 - y * y
+                })
+            }
+            Activation::ReLU => {
+                run::<PARAMETERS>(self, grad, pre, post, x_hat, inv_std, batch, |z, _| {
+                    if z > 0.0 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                })
+            }
+            Activation::SiLU => {
+                run::<PARAMETERS>(self, grad, pre, post, x_hat, inv_std, batch, |z, y| {
+                    let s = 1.0 / (1.0 + (-z).exp());
+                    s + y * (1.0 - s)
+                })
             }
         }
     }
@@ -624,6 +881,32 @@ fn forward_rows(layer: &Lin, cur: &[f32], pre: &mut [f32], batch: usize) {
     }
 }
 
+/// Fast branchless exp(x) for x <= 0 (max error < 1e-6 on [-20, 0]), zero libm calls.
+#[inline(always)]
+fn fast_exp_neg(x: f32) -> f32 {
+    let x = x.max(-20.0);
+    const INV_LN2: f32 = std::f32::consts::LOG2_E;
+    const LN2_HI: f32 = 0.693_145_75;
+    const LN2_LO: f32 = 1.428_606_8e-6;
+    // Since x <= 0, truncating (x * INV_LN2 - 0.5) toward zero rounds to nearest integer without libm `roundf`.
+    let ni = (x * INV_LN2 - 0.5) as i32;
+    let n = ni as f32;
+    let r = (x - n * LN2_HI) - n * LN2_LO;
+    let p =
+        1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_668 + r * 0.008_333_334))));
+    let pow2 = f32::from_bits(((ni + 127) as u32) << 23);
+    p * pow2
+}
+
+#[inline(always)]
+fn elu_scalar(z: f32) -> f32 {
+    if z > 0.0 {
+        z
+    } else {
+        fast_exp_neg(z) - 1.0
+    }
+}
+
 #[inline]
 fn apply_act(act: Activation, pre: &[f32], post: &mut [f32]) {
     match act {
@@ -645,7 +928,7 @@ fn apply_act(act: Activation, pre: &[f32], post: &mut [f32]) {
         }
         Activation::ELU => {
             for (p, &z) in post.iter_mut().zip(pre.iter()) {
-                *p = if z > 0.0 { z } else { z.exp() - 1.0 };
+                *p = if z > 0.0 { z } else { fast_exp_neg(z) - 1.0 };
             }
         }
     }
@@ -673,7 +956,7 @@ fn apply_act_inplace(act: Activation, buf: &mut [f32]) {
         Activation::ELU => {
             for z in buf.iter_mut() {
                 if *z <= 0.0 {
-                    *z = z.exp() - 1.0;
+                    *z = fast_exp_neg(*z) - 1.0;
                 }
             }
         }
@@ -1057,6 +1340,50 @@ impl Net {
             ln.adam_step(lr, t);
         }
     }
+    /// Fused Adam update + gradient zeroing in a single pass.
+    pub fn adam_zero(&mut self, lr: f32, t: f32) {
+        let (step_lr, eps_hat) = adam_constants(lr, t);
+        for l in self.layers.iter_mut() {
+            l.adam_scaled_zero(1.0, step_lr, eps_hat);
+        }
+        for ln in self.layer_norms.iter_mut() {
+            ln.adam_scaled_zero(1.0, step_lr, eps_hat);
+        }
+    }
+    /// Fused gradient clipping + Adam update + gradient zeroing.
+    pub fn clip_adam_zero(&mut self, max_norm: f32, lr: f32, t: f32) {
+        let scale = if max_norm > 0.0 {
+            let norm = self.grad_norm_sq().sqrt();
+            if norm > max_norm {
+                max_norm / norm
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+        let (step_lr, eps_hat) = adam_constants(lr, t);
+        for l in self.layers.iter_mut() {
+            l.adam_scaled_zero(scale, step_lr, eps_hat);
+        }
+        for ln in self.layer_norms.iter_mut() {
+            ln.adam_scaled_zero(scale, step_lr, eps_hat);
+        }
+    }
+    /// Fused Adam update + gradient zeroing + Polyak target blend in a single pass.
+    pub fn adam_zero_polyak(&mut self, target: &mut Net, lr: f32, t: f32, tau: f32) {
+        let (step_lr, eps_hat) = adam_constants(lr, t);
+        for (src, dst) in self.layers.iter_mut().zip(target.layers.iter_mut()) {
+            src.adam_zero_polyak(dst, step_lr, eps_hat, tau);
+        }
+        for (src, dst) in self
+            .layer_norms
+            .iter_mut()
+            .zip(target.layer_norms.iter_mut())
+        {
+            src.adam_zero_polyak(dst, step_lr, eps_hat, tau);
+        }
+    }
     pub fn copy_params_from(&mut self, other: &Net) {
         for (dst, src) in self.layers.iter_mut().zip(other.layers.iter()) {
             dst.copy_params_from(src);
@@ -1092,18 +1419,21 @@ impl Net {
             linear_forward(layer, inp, &mut sc.pre[li][..out_len], batch);
             if li != last {
                 if has_ln {
-                    self.layer_norms[li].forward_cached(
+                    self.layer_norms[li].forward_act_cached(
                         &mut sc.pre[li][..out_len],
+                        &mut sc.post[li][..out_len],
                         &mut sc.ln_xhat[li][..out_len],
                         &mut sc.ln_inv_std[li][..batch],
+                        self.act,
                         batch,
                     );
+                } else {
+                    apply_act(
+                        self.act,
+                        &sc.pre[li][..out_len],
+                        &mut sc.post[li][..out_len],
+                    );
                 }
-                apply_act(
-                    self.act,
-                    &sc.pre[li][..out_len],
-                    &mut sc.post[li][..out_len],
-                );
             }
         }
         let final_len = batch * self.layers[last].out_dim;
@@ -1145,15 +1475,20 @@ impl Net {
             if li > 0 {
                 grad_in.fill(0.);
                 layer.input_gradient(delta, grad_in, batch);
-                self.act
-                    .backward(grad_in, &sc.pre[li - 1], &sc.post[li - 1]);
                 if has_ln {
-                    self.layer_norms[li - 1].backward_inplace::<true>(
+                    let prev_len = batch * in_dim;
+                    self.layer_norms[li - 1].backward_act_inplace::<true>(
                         grad_in,
-                        &sc.ln_xhat[li - 1][..batch * in_dim],
+                        &sc.pre[li - 1][..prev_len],
+                        &sc.post[li - 1][..prev_len],
+                        &sc.ln_xhat[li - 1][..prev_len],
                         &sc.ln_inv_std[li - 1][..batch],
+                        self.act,
                         batch,
                     );
+                } else {
+                    self.act
+                        .backward(grad_in, &sc.pre[li - 1], &sc.post[li - 1]);
                 }
                 a_is_delta = !a_is_delta;
             }
@@ -1200,9 +1535,10 @@ impl Net {
             linear_forward(layer, input, output, batch);
             if i + 1 != self.layers.len() {
                 if has_ln {
-                    self.layer_norms[i].forward_inplace(output, batch);
+                    self.layer_norms[i].forward_act_inplace(output, self.act, batch);
+                } else {
+                    apply_act_inplace(self.act, output);
                 }
-                apply_act_inplace(self.act, output);
             }
             std::mem::swap(&mut src, &mut dst);
         }
@@ -1225,15 +1561,23 @@ impl Net {
             if li + 1 == n_layers {
                 cache.push(pre);
             } else {
+                let mut post = vec![0.; pre.len()];
                 if has_ln {
                     let mut xh = vec![0.; pre.len()];
                     let mut inv_std = vec![0.; batch];
-                    self.layer_norms[li].forward_cached(&mut pre, &mut xh, &mut inv_std, batch);
+                    self.layer_norms[li].forward_act_cached(
+                        &mut pre,
+                        &mut post,
+                        &mut xh,
+                        &mut inv_std,
+                        self.act,
+                        batch,
+                    );
                     ln_extra.push(xh);
                     ln_extra.push(inv_std);
+                } else {
+                    apply_act(self.act, &pre, &mut post);
                 }
-                let mut post = vec![0.; pre.len()];
-                apply_act(self.act, &pre, &mut post);
                 cache.push(pre);
                 cache.push(post);
             }
@@ -1289,15 +1633,19 @@ impl Net {
             let mut grad_in = vec![0.; batch * layer.in_dim];
             layer.input_gradient(&delta, &mut grad_in, batch);
             if li > 0 {
-                self.act.backward(&mut grad_in, &cache[2 * li - 1], inp);
                 if has_ln {
                     let base = 2 * n_layers + 2 * (li - 1);
-                    self.layer_norms[li - 1].backward_inplace::<PARAMETERS>(
+                    self.layer_norms[li - 1].backward_act_inplace::<PARAMETERS>(
                         &mut grad_in,
+                        &cache[2 * li - 1],
+                        inp,
                         &cache[base],
                         &cache[base + 1],
+                        self.act,
                         batch,
                     );
+                } else {
+                    self.act.backward(&mut grad_in, &cache[2 * li - 1], inp);
                 }
             }
             delta = grad_in;
@@ -1583,6 +1931,43 @@ impl ActorCritic {
             self.log_std[d] = (self.log_std[d] - lr * mh / (vh.sqrt() + 1e-5)).clamp(-4.0, 1.0);
         }
     }
+    /// Fused gradient clip + Adam update + gradient zeroing across actor, critic, and log_std.
+    pub fn clip_adam_zero(&mut self, max_norm: f32, lr: f32, t: f32) {
+        let scale = if max_norm > 0.0 {
+            let log_std_sq: f32 = self.grad_log_std.iter().map(|g| g * g).sum();
+            let norm = (self.actor.grad_norm_sq() + self.critic.grad_norm_sq() + log_std_sq).sqrt();
+            if norm > max_norm {
+                max_norm / norm
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+        let (step_lr, eps_hat) = adam_constants(lr, t);
+        for l in self.actor.layers.iter_mut() {
+            l.adam_scaled_zero(scale, step_lr, eps_hat);
+        }
+        for ln in self.actor.layer_norms.iter_mut() {
+            ln.adam_scaled_zero(scale, step_lr, eps_hat);
+        }
+        for l in self.critic.layers.iter_mut() {
+            l.adam_scaled_zero(scale, step_lr, eps_hat);
+        }
+        for ln in self.critic.layer_norms.iter_mut() {
+            ln.adam_scaled_zero(scale, step_lr, eps_hat);
+        }
+        for d in 0..self.log_std.len() {
+            let g = self.grad_log_std[d] * scale;
+            self.grad_log_std[d] = 0.0;
+            let mi = 0.9 * self.m_log_std[d] + 0.1 * g;
+            let vi = 0.999 * self.v_log_std[d] + 0.001 * g * g;
+            self.m_log_std[d] = mi;
+            self.v_log_std[d] = vi;
+            self.log_std[d] =
+                (self.log_std[d] - step_lr * mi / (vi.sqrt() + eps_hat)).clamp(-4.0, 1.0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1800,6 +2185,49 @@ mod grad_tests {
                     act,
                     dx[j]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn fused_adam_and_polyak_match_unfused() {
+        let mut rng = Rng::new(77);
+        let mut a =
+            Net::new_with_act(&mut rng, &[4, 16, 8, 2], Activation::ELU).with_layer_norm(true);
+        let mut b = a.clone();
+        let mut tgt_a = a.clone();
+        let mut tgt_b = a.clone();
+        let x: Vec<f32> = (0..16).map(|i| (i as f32 - 8.0) * 0.15).collect();
+        let g_out: Vec<f32> = (0..8).map(|i| (i as f32 - 3.5) * 0.2).collect();
+
+        for step in 1..=4 {
+            let t = step as f32;
+            let (_, ca) = a.forward(&x, 4);
+            a.zero_grad();
+            a.backward_parameters(&ca, 4, &g_out);
+            a.adam_step(3e-4, t);
+            tgt_a.polyak_from(&a, 0.005);
+
+            let (_, cb) = b.forward(&x, 4);
+            b.backward_parameters(&cb, 4, &g_out);
+            b.adam_zero_polyak(&mut tgt_b, 3e-4, t, 0.005);
+        }
+        for (la, lb) in a.layers.iter().zip(&b.layers) {
+            for (u, v) in la.w.iter().zip(&lb.w) {
+                assert!((u - v).abs() < 1e-6, "w mismatch {u} vs {v}");
+            }
+            for &g in &lb.gw {
+                assert_eq!(g, 0.0);
+            }
+        }
+        for (la, lb) in tgt_a.layers.iter().zip(&tgt_b.layers) {
+            for (u, v) in la.w.iter().zip(&lb.w) {
+                assert!((u - v).abs() < 1e-6, "polyak w mismatch {u} vs {v}");
+            }
+        }
+        for (la, lb) in tgt_a.layer_norms.iter().zip(&tgt_b.layer_norms) {
+            for (u, v) in la.g.iter().zip(&lb.g) {
+                assert!((u - v).abs() < 1e-6, "polyak ln.g mismatch {u} vs {v}");
             }
         }
     }

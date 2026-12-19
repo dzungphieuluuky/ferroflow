@@ -309,7 +309,7 @@ impl PolicyBackend for StdBackend {
         let _gemm_scope = crate::mlp::GemmScope::new(self.gemm_update);
         let b = batch.batch_size;
         let ad = self.act_dim();
-        self.net.zero_grad();
+        // `clip_adam_zero` zeroes gradients at the end of every update; keep initial state clean.
 
         let stds = self.net.std_devs();
         let log_stds = self.net.log_std.clone();
@@ -420,10 +420,8 @@ impl PolicyBackend for StdBackend {
             .critic
             .backward_with_scratch(batch.critic_obs, b, grad_v, &mut scratch.critic);
 
-        if params.max_grad_norm > 0.0 {
-            self.net.clip_grad_norm(params.max_grad_norm);
-        }
-        self.net.adam_step(params.lr, self.adam_t);
+        self.net
+            .clip_adam_zero(params.max_grad_norm, params.lr, self.adam_t);
         self.adam_t += 1.0;
 
         UpdateStats {

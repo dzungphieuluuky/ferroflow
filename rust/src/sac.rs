@@ -212,11 +212,23 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
                 let batch = rb.sample(cfg.batch_size, &mut rng);
                 let b = cfg.batch_size;
 
-                // Critic update
+                // Critic update (fused with Polyak target blend when updating targets this step)
                 let next_pi = sample_actor(&actor, &batch.next_obs, b, &bound, &mut rng);
-                critics.update(&batch, &next_pi.action, cfg.gamma, cfg.q_lr, |i, q| {
-                    q - alpha * next_pi.log_prob[i]
-                });
+                let do_polyak = grad_step.is_multiple_of(cfg.target_network_frequency);
+                if do_polyak {
+                    critics.update_and_polyak(
+                        &batch,
+                        &next_pi.action,
+                        cfg.gamma,
+                        cfg.q_lr,
+                        cfg.tau,
+                        |i, q| q - alpha * next_pi.log_prob[i],
+                    );
+                } else {
+                    critics.update(&batch, &next_pi.action, cfg.gamma, cfg.q_lr, |i, q| {
+                        q - alpha * next_pi.log_prob[i]
+                    });
+                }
                 profile.critic(tick);
 
                 // Delayed policy + alpha update
@@ -263,9 +275,8 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
                             grad_out[k * 2 * ad + ad + d] = dl_draw_ls;
                         }
                     }
-                    actor.zero_grad();
                     actor.backward_parameters(&pi.cache, b, &grad_out);
-                    actor.adam_step(cfg.policy_lr, a_adam_t);
+                    actor.adam_zero(cfg.policy_lr, a_adam_t);
 
                     if cfg.autotune {
                         let g_la: f32 = -pi
@@ -286,9 +297,6 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
                     profile.actor(tick);
                 }
 
-                if grad_step.is_multiple_of(cfg.target_network_frequency) {
-                    critics.polyak(cfg.tau);
-                }
                 grad_step += 1;
             }
         }

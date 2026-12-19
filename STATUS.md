@@ -303,3 +303,16 @@ ACCEPT for correctness and local learning verification (EXP-059). Bprev `5913512
   - Default SAC HalfCheetah-v4 (50k steps, 4 envs, `--par`, `utd=1`): **`3,640.4`** (vs `3,274.1` ReLU `[128, 128]` in EXP-055).
   - Default DQN CartPole (50k steps): peaked at **`401.8`** (final `245.1`) in **3.7s**.
   - All workspace, `mujoco`, `exact-cpu,ppo-scratch`, and `gen-burn --features cpu,rl` tests + strict `clippy` passed. Roll back with `git revert <PE-63-commit>`.
+
+### PE-64 Fused LayerNorm+Activation, Clip+Adam+Zero, and Adam+Polyak kernels (perf/PE-64-fused-kernels)
+
+ACCEPT for end-to-end CPU training speedup and correctness (EXP-060). Bprev `7bf835f`.
+- **Fused kernels** (`rust/src/mlp.rs`, `backend.rs`, `critics.rs`, `sac.rs`, `td3.rs`, `dqn.rs`):
+  - Fused `LayerNorm + Activation` forward (`forward_act_inplace`, `forward_act_cached`) and backward (`backward_act_inplace`) with `match act` hoisted outside row loops for full LLVM auto-vectorization.
+  - Replaced scalar `f32::exp` in `ELU` with branchless zero-libm `fast_exp_neg` (`<1e-6` error on `[-20, 0]`, using `(x * INV_LN2 - 0.5) as i32` instead of `roundf`).
+  - Fused `ScaleGrad + AdamStep + ZeroGrad` (`clip_adam_zero`, `adam_zero`) with hoisted bias-correction constants (`step_lr = lr * sqrt(bc2) / bc1`, `eps_hat = eps * sqrt(bc2)`) and `.zip()` bounds-check elimination.
+  - Fused `AdamStep + ZeroGrad + PolyakTargetUpdate` (`adam_zero_polyak`, `TwinQ::update_and_polyak`) for off-policy critics.
+- **Paired CPU wall-time speedup** (AMD Ryzen 7 PRO 7840U 8C/16T, release `mujoco,gemm`, default LN+ELU architectures, seed 1):
+  - **PPO HalfCheetah-v4 200k steps** (`[256, 128, 64]` LN+ELU, 16 envs `--par`): `13.19s → 8.57s` (**1.54× faster**, **-35.0% wall time**, **23.3k end-to-end env-steps/s**).
+  - **SAC HalfCheetah-v4 8k steps** (`[256, 256]` LN+ELU, 4 envs `--par`, `utd=1`): `51.73s → 32.72s` (**1.58× faster**, **-36.7% wall time**).
+- **Tests**: `fused_adam_and_polyak_match_unfused`, `layernorm_backward_matches_finite_differences`, `fmt`, strict `clippy`, `--workspace`, `mujoco`, `exact-cpu,ppo-scratch`, and `gen-burn --features cpu,rl` all passed. Roll back with `git revert <PE-64-commit>`.

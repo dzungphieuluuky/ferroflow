@@ -52,9 +52,40 @@ impl TwinQ {
             for (g, t) in grad.iter_mut().zip(&targets) {
                 *g = 2. * (*g - *t) / b as f32;
             }
-            net.zero_grad();
             net.backward_parameters(&cache, b, &grad);
-            net.adam_step(lr, self.adam_t);
+            net.adam_zero(lr, self.adam_t);
+        }
+        self.adam_t += 1.;
+    }
+    /// Fused Q-network update + Polyak target update in a single parameter pass.
+    pub fn update_and_polyak(
+        &mut self,
+        batch: &ReplayBatch,
+        next: &[f32],
+        gamma: f32,
+        lr: f32,
+        tau: f32,
+        adjust: impl Fn(usize, f32) -> f32,
+    ) {
+        let b = batch.rew.len();
+        let od = batch.obs.len() / b;
+        let ad = batch.act.len() / b;
+        let next_sa = concat_obs_act(&batch.next_obs, next, b, od, ad);
+        let [mut targets, other] = self
+            .targets
+            .each_ref()
+            .map(|net| net.forward_eval(&next_sa, b));
+        for (i, t) in targets.iter_mut().enumerate() {
+            *t = batch.rew[i] + gamma * (1. - batch.done[i]) * adjust(i, t.min(other[i]));
+        }
+        let sa = concat_obs_act(&batch.obs, &batch.act, b, od, ad);
+        for (net, tgt) in self.online.iter_mut().zip(&mut self.targets) {
+            let (mut grad, cache) = net.forward(&sa, b);
+            for (g, t) in grad.iter_mut().zip(&targets) {
+                *g = 2. * (*g - *t) / b as f32;
+            }
+            net.backward_parameters(&cache, b, &grad);
+            net.adam_zero_polyak(tgt, lr, self.adam_t, tau);
         }
         self.adam_t += 1.;
     }

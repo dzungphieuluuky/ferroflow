@@ -158,10 +158,8 @@ pub fn run_cartpole_observed(cfg: &Config, mut observe: impl FnMut(&Net, usize))
                 let diff = cur_q[k * n_act + a_idx] - td_target;
                 grad_q[k * n_act + a_idx] = 2.0 * diff / b as f32;
             }
-            q_net.zero_grad();
             q_net.backward_parameters(&cache, b, &grad_q);
-            q_net.clip_grad_norm(10.0);
-            q_net.adam_step(cfg.lr, adam_t);
+            q_net.clip_adam_zero(10.0, cfg.lr, adam_t);
             adam_t += 1.0;
         }
 

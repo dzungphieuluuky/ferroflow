@@ -134,9 +134,8 @@ impl Policy for Net {
         for ((g, x), s) in grad.iter_mut().zip(raw).zip(bound.iter().cycle()) {
             *g *= *s * (1. - x * x);
         }
-        self.zero_grad();
         self.backward_parameters(&cache, b, &grad);
-        self.adam_step(lr, t);
+        self.adam_zero(lr, t);
     }
     fn polyak_from(&mut self, src: &Self, tau: f32) {
         Net::polyak_from(self, src, tau);
