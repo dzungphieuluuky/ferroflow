@@ -238,16 +238,12 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
                     let pi = sample_actor(&actor, &batch.obs, b, &bound, &mut rng);
                     let pi_sa = concat_obs_act(&batch.obs, &pi.action, b, od, ad);
                     let [qf1, qf2] = &mut critics.online;
-                    let parallel_q = cfg.hidden >= 128;
-                    let ((q1_pi, q1_c), (q2_pi, q2_c)) = if parallel_q {
-                        std::thread::scope(|s| {
-                            let h = s.spawn(|| qf2.forward(&pi_sa, b));
-                            let r1 = qf1.forward(&pi_sa, b);
-                            (r1, h.join().unwrap())
-                        })
-                    } else {
-                        (qf1.forward(&pi_sa, b), qf2.forward(&pi_sa, b))
-                    };
+                    let ((q1_pi, q1_c), (q2_pi, q2_c)) =
+                        if let Some(runner) = critics.runner.as_mut() {
+                            runner.join(|| qf1.forward(&pi_sa, b), || qf2.forward(&pi_sa, b))
+                        } else {
+                            (qf1.forward(&pi_sa, b), qf2.forward(&pi_sa, b))
+                        };
 
                     let mut mask1 = vec![0.0f32; b];
                     let mut mask2 = vec![0.0f32; b];
@@ -258,12 +254,11 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
                             mask2[k] = -1.0 / b as f32;
                         }
                     }
-                    let (grad_sa1, grad_sa2) = if parallel_q {
-                        std::thread::scope(|s| {
-                            let h = s.spawn(|| qf2.backward_input(&q2_c, b, &mask2));
-                            let r1 = qf1.backward_input(&q1_c, b, &mask1);
-                            (r1, h.join().unwrap())
-                        })
+                    let (grad_sa1, grad_sa2) = if let Some(runner) = critics.runner.as_mut() {
+                        runner.join(
+                            || qf1.backward_input(&q1_c, b, &mask1),
+                            || qf2.backward_input(&q2_c, b, &mask2),
+                        )
                     } else {
                         (
                             qf1.backward_input(&q1_c, b, &mask1),

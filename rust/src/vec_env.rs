@@ -22,6 +22,66 @@ const CMD_RESET: u8 = 1;
 const CMD_STEP: u8 = 2;
 const CMD_SHUTDOWN: u8 = 3;
 
+/// Discover one logical CPU ID per distinct physical core on Linux (skipping SMT siblings).
+#[cfg(target_os = "linux")]
+fn physical_core_ids() -> Vec<usize> {
+    let mut cores = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") else {
+        return cores;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Some(rest) = s.strip_prefix("cpu") else {
+            continue;
+        };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let topo = entry.path().join("topology/thread_siblings_list");
+        let Ok(list) = std::fs::read_to_string(topo) else {
+            continue;
+        };
+        // First integer in e.g. "0-1" or "0,8" is the primary thread of that physical core.
+        if let Some(first) = list
+            .trim()
+            .split([',', '-'])
+            .next()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            if seen.insert(first) {
+                cores.push(first);
+            }
+        }
+    }
+    cores.sort_unstable();
+    cores
+}
+
+/// Pin the calling thread to a specific logical CPU ID on Linux (best-effort no-op on error).
+#[cfg(target_os = "linux")]
+fn pin_current_thread(cpu: usize) {
+    if cpu >= 1024 || std::env::var_os("FERROFLOW_NO_PIN").is_some() {
+        return;
+    }
+    extern "C" {
+        fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const [u64; 16]) -> i32;
+    }
+    let mut mask = [0u64; 16];
+    mask[cpu / 64] = 1u64 << (cpu % 64);
+    // SAFETY: `pid = 0` targets the calling thread; `mask` is a valid 128-byte `cpu_set_t`.
+    let _ = unsafe { sched_setaffinity(0, std::mem::size_of::<[u64; 16]>(), &mask) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn physical_core_ids() -> Vec<usize> {
+    Vec::new()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin_current_thread(_cpu: usize) {}
+
 /// Fixed-length buffer backed by `Vec<UnsafeCell<T>>` so disjoint worker slices
 /// can be mutably borrowed concurrently without creating aliasing `&mut Vec<T>`.
 struct SyncBuf<T>(Vec<UnsafeCell<T>>);
@@ -252,11 +312,20 @@ impl VecEnvPool {
 
         let mut chunk_iter = chunks.into_iter().enumerate();
         let (_, (_, local_envs)) = chunk_iter.next().expect("VecEnvPool requires >= 1 chunk");
+        let phys_cores = physical_core_ids();
         let mut joins = Vec::with_capacity(n_bg);
         for (w, (start_env, mut my_envs)) in chunk_iter {
             let sh = Arc::clone(&shared);
             let group = usize::from(w >= mid_w);
+            let pin_cpu = if !phys_cores.is_empty() {
+                Some(phys_cores[w % phys_cores.len()])
+            } else {
+                None
+            };
             let join = std::thread::spawn(move || {
+                if let Some(cpu) = pin_cpu {
+                    pin_current_thread(cpu);
+                }
                 let mut local_epoch = 0u64;
                 loop {
                     let mut spins = 0u32;

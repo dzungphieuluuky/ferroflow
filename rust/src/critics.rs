@@ -4,6 +4,164 @@ use crate::{
     mlp::{Activation, Net, NetScratch},
     replay::ReplayBatch,
 };
+use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+
+#[repr(align(64))]
+struct PairShared {
+    epoch: AtomicU64,
+    done: AtomicU64,
+    shutdown: AtomicBool,
+    parked: AtomicUsize,
+    park_lock: Mutex<()>,
+    park_cv: Condvar,
+    task_fn: UnsafeCell<Option<fn(*mut u8)>>,
+    task_arg: UnsafeCell<*mut u8>,
+}
+
+// SAFETY: Strict single-producer epoch protocol: caller writes `task_fn`/`task_arg` only while
+// worker is quiescent (`done == epoch`), publishes via `epoch.store(Release)`, and waits for
+// `done.load(Acquire) == epoch` (even on unwind via `WaitGuard`) before touching stack state.
+unsafe impl Send for PairShared {}
+unsafe impl Sync for PairShared {}
+
+/// Persistent 1-worker lock-free pair executor eliminating per-step `std::thread::scope` spawns.
+pub(crate) struct PairRunner {
+    shared: Arc<PairShared>,
+    join: Option<JoinHandle<()>>,
+    epoch: u64,
+}
+
+impl PairRunner {
+    pub fn new() -> Self {
+        let shared = Arc::new(PairShared {
+            epoch: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+            shutdown: AtomicBool::new(false),
+            parked: AtomicUsize::new(0),
+            park_lock: Mutex::new(()),
+            park_cv: Condvar::new(),
+            task_fn: UnsafeCell::new(None),
+            task_arg: UnsafeCell::new(std::ptr::null_mut()),
+        });
+        let sh = Arc::clone(&shared);
+        let join = std::thread::spawn(move || {
+            let mut local_epoch = 0u64;
+            loop {
+                let target = local_epoch + 1;
+                let mut spins = 0u32;
+                while sh.epoch.load(Ordering::Acquire) < target {
+                    if spins < 4000 {
+                        std::hint::spin_loop();
+                        spins += 1;
+                    } else {
+                        sh.parked.fetch_add(1, Ordering::SeqCst);
+                        let mut g = sh.park_lock.lock().unwrap();
+                        while sh.epoch.load(Ordering::Acquire) < target {
+                            g = sh.park_cv.wait(g).unwrap();
+                        }
+                        drop(g);
+                        sh.parked.fetch_sub(1, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                local_epoch = target;
+                if sh.shutdown.load(Ordering::Relaxed) {
+                    sh.done.store(local_epoch, Ordering::Release);
+                    break;
+                }
+                // SAFETY: caller published valid function pointer + stack pointer and will wait for `done`.
+                unsafe {
+                    if let Some(f) = *sh.task_fn.get() {
+                        f(*sh.task_arg.get());
+                    }
+                }
+                sh.done.store(local_epoch, Ordering::Release);
+            }
+        });
+        Self {
+            shared,
+            join: Some(join),
+            epoch: 0,
+        }
+    }
+
+    /// Run `fa` on the calling thread concurrently with `fb` on the persistent worker thread.
+    pub fn join<A, B, FA, FB>(&mut self, fa: FA, fb: FB) -> (A, B)
+    where
+        FA: FnOnce() -> A,
+        FB: FnOnce() -> B + Send,
+        B: Send,
+    {
+        struct Task<FB, B> {
+            f: Option<FB>,
+            out: MaybeUninit<B>,
+        }
+        fn trampoline<FB: FnOnce() -> B, B>(ptr: *mut u8) {
+            // SAFETY: `ptr` points to a live `Task<FB, B>` on the caller's stack for the duration of the epoch.
+            unsafe {
+                let task = &mut *(ptr as *mut Task<FB, B>);
+                let f = task.f.take().unwrap();
+                task.out.write(f());
+            }
+        }
+        struct WaitGuard<'a> {
+            shared: &'a PairShared,
+            target: u64,
+        }
+        impl Drop for WaitGuard<'_> {
+            fn drop(&mut self) {
+                while self.shared.done.load(Ordering::Acquire) < self.target {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+
+        let mut task = Task {
+            f: Some(fb),
+            out: MaybeUninit::uninit(),
+        };
+        let next = self.epoch + 1;
+        // SAFETY: worker is quiescent (`done == self.epoch`); `WaitGuard` guarantees we wait before `task` drops.
+        unsafe {
+            *self.shared.task_fn.get() = Some(trampoline::<FB, B>);
+            *self.shared.task_arg.get() = (&mut task as *mut Task<FB, B>).cast::<u8>();
+        }
+        self.epoch = next;
+        self.shared.epoch.store(next, Ordering::SeqCst);
+        if self.shared.parked.load(Ordering::SeqCst) > 0 {
+            let _g = self.shared.park_lock.lock().unwrap();
+            self.shared.park_cv.notify_one();
+        }
+        let guard = WaitGuard {
+            shared: &self.shared,
+            target: next,
+        };
+        let a = fa();
+        drop(guard);
+        // SAFETY: `guard` observed `done == next` (Acquire), so `task.out` is initialized.
+        let b = unsafe { task.out.assume_init() };
+        (a, b)
+    }
+}
+
+impl Drop for PairRunner {
+    fn drop(&mut self) {
+        if let Some(j) = self.join.take() {
+            self.shared.shutdown.store(true, Ordering::Relaxed);
+            self.epoch += 1;
+            self.shared.epoch.store(self.epoch, Ordering::SeqCst);
+            if self.shared.parked.load(Ordering::SeqCst) > 0 {
+                let _g = self.shared.park_lock.lock().unwrap();
+                self.shared.park_cv.notify_one();
+            }
+            let _ = j.join();
+        }
+    }
+}
 
 pub(crate) struct TwinQ {
     pub online: [Net; 2],
@@ -12,6 +170,7 @@ pub(crate) struct TwinQ {
     scratch_batch: usize,
     next_sa: Vec<f32>,
     grads: [Vec<f32>; 2],
+    pub runner: Option<PairRunner>,
     adam_t: f32,
 }
 impl TwinQ {
@@ -32,6 +191,7 @@ impl TwinQ {
             scratch_batch: 0,
             next_sa: Vec::new(),
             grads: [Vec::new(), Vec::new()],
+            runner: (hidden >= 128).then(PairRunner::new),
             adam_t: 1.,
         }
     }
@@ -82,19 +242,14 @@ impl TwinQ {
         self.next_sa.resize(b * sad, 0.0);
         concat_obs_act_into(&batch.next_obs, next, &mut self.next_sa, b, od, ad);
         let next_sa = &self.next_sa[..b * sad];
-        let parallel = self.online[0].layers[0].out_dim >= 128;
-        let (mut targets, other) = if parallel {
-            let [t0, t1] = &self.targets;
-            std::thread::scope(|s| {
-                let h = s.spawn(|| t1.forward_eval(next_sa, b));
-                let r0 = t0.forward_eval(next_sa, b);
-                (r0, h.join().unwrap())
-            })
-        } else {
-            (
-                self.targets[0].forward_eval(next_sa, b),
-                self.targets[1].forward_eval(next_sa, b),
+        let [t0, t1] = &self.targets;
+        let (mut targets, other) = if let Some(runner) = self.runner.as_mut() {
+            runner.join(
+                || t0.forward_eval(next_sa, b),
+                || t1.forward_eval(next_sa, b),
             )
+        } else {
+            (t0.forward_eval(next_sa, b), t1.forward_eval(next_sa, b))
         };
         for (i, t) in targets.iter_mut().enumerate() {
             *t = batch.rew[i] + gamma * (1. - batch.done[i]) * adjust(i, t.min(other[i]));
@@ -118,11 +273,11 @@ impl TwinQ {
         let [t0, t1] = &mut self.targets;
         let [sc0, sc1] = self.scratch.as_mut().unwrap();
         let [g0, g1] = &mut self.grads;
-        if parallel {
-            std::thread::scope(|s| {
-                s.spawn(|| step_one(o1, t1, sc1, &mut g1[..b]));
-                step_one(o0, t0, sc0, &mut g0[..b]);
-            });
+        if let Some(runner) = self.runner.as_mut() {
+            runner.join(
+                || step_one(o0, t0, sc0, &mut g0[..b]),
+                || step_one(o1, t1, sc1, &mut g1[..b]),
+            );
         } else {
             step_one(o0, t0, sc0, &mut g0[..b]);
             step_one(o1, t1, sc1, &mut g1[..b]);

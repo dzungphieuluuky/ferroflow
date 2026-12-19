@@ -356,3 +356,16 @@ ACCEPT for multi-algorithm end-to-end CPU speedup and correctness (EXP-063). Bpr
   - **TD3 Hopper-v4 12k**: `35.55s → 29.45s` (**1.21×**).
   - **DQN CartPole 50k**: `3.30s → 2.33s` (**1.42×**, **21.5k env-steps/s**).
 - **Tests**: `gemm_forward_backward_adam_parity`, `layernorm_backward_matches_finite_differences`, `fused_adam_and_polyak_match_unfused`, `fmt`, strict `clippy`, `--workspace`, `mujoco`, `exact-cpu`, and `gen-burn --features cpu,rl` all passed. Roll back with `git revert <PE-67-commit>`.
+
+### PE-68 Linux physical-core CPU affinity pinning & lock-free persistent PairRunner for TwinQ (perf/PE-68-affinity-lockfree-twinq)
+
+ACCEPT for off-policy speedup, W1 pinned throughput, and correctness (EXP-064). Bprev `9d5f57f` (code baseline `6c699e0`).
+- **Physical-core CPU affinity (`sched_setaffinity`)** (`rust/src/vec_env.rs`):
+  - Parses Linux `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list` (zero external crates, opt-out via `FERROFLOW_NO_PIN=1`) and pins each `VecEnvPool` worker thread to a distinct physical core (skipping SMT siblings).
+  - W1 `pendulum N=256` reached **`170.4M env-steps/s`** (`0.0015 ms`/batch-step); paired thermal-steady `halfcheetah N=16` improved **+9.8%** (`183.8k → 201.8k env-steps/s`).
+- **Lock-free persistent `PairRunner` worker** (`rust/src/critics.rs`, `rust/src/sac.rs`):
+  - Replaced per-step `std::thread::scope` spawns in `TwinQ` and `sac.rs` with a single 64-byte aligned atomic-epoch persistent worker (`PairRunner`, spin + `Condvar` idle park, unwind-safe `WaitGuard`).
+  - **SAC HalfCheetah-v4 8k** (`[256, 256]` LN+ELU): `23.20s → 16.77s` (**1.38×** vs PE-67, **3.08×** vs PE-63's `51.73s`, bit-identical return `-218.4`).
+  - **TD3 Hopper-v4 12k** (`[256, 256]` LN+ELU): `29.45s → 25.20s` (**1.17×** vs PE-67, **1.41×** vs PE-66's `35.55s`, bit-identical return `280.8`).
+  - **PPO HalfCheetah 200k**: `6.67s` (bit-identical `1255.8`), **PPO Hopper 200k**: `8.59s` (`1100.9`), **DQN CartPole 50k**: `2.46s` (`285.4`).
+- **Tests**: `fmt`, strict `clippy`, `--workspace`, `ferroflow --features mujoco,gemm`, and `gen-burn --features cpu,rl` all passed. Roll back with `git revert <PE-68-commit>`.
