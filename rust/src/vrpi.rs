@@ -541,6 +541,7 @@ mod tests {
             obs: vec![0.],
             next_obs: vec![0.],
             act: vec![0., 0.],
+            sa: vec![0., 0., 0.],
             rew: vec![0.],
             done: vec![1.],
         };

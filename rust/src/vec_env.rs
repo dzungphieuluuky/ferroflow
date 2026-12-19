@@ -61,8 +61,36 @@ impl<T: Copy> SyncBuf<T> {
     }
 }
 
+/// 64-byte cache-line aligned wrapper to prevent false sharing between concurrent worker groups.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+/// Per-group synchronization state isolated on its own 64-byte cache line(s).
+#[repr(align(64))]
+struct GroupSync {
+    cmd: AtomicU8,
+    epoch: AtomicU64,
+    done_count: AtomicUsize,
+    parked: AtomicUsize,
+    park_lock: Mutex<u64>,
+    park_cv: std::sync::Condvar,
+}
+
+impl GroupSync {
+    fn new() -> Self {
+        Self {
+            cmd: AtomicU8::new(0),
+            epoch: AtomicU64::new(0),
+            done_count: AtomicUsize::new(0),
+            parked: AtomicUsize::new(0),
+            park_lock: Mutex::new(0),
+            park_cv: std::sync::Condvar::new(),
+        }
+    }
+}
+
 /// Lock-free shared buffers for persistent worker threads.
-/// Disjoint per-worker index ranges guarantee zero data races without per-step allocations.
+/// Disjoint per-worker index ranges and 64-byte alignment prevent data races and false sharing.
 struct SharedBuffers {
     n_workers: usize,
     od: usize,
@@ -74,16 +102,10 @@ struct SharedBuffers {
     dones: SyncBuf<f32>,
     next_crit: SyncBuf<f32>,
     seeds: SyncBuf<u64>,
-    trunc_obs: Vec<UnsafeCell<TruncList>>,
-    trunc_crit: Vec<UnsafeCell<TruncList>>,
+    trunc_obs: Vec<CachePadded<UnsafeCell<TruncList>>>,
+    trunc_crit: Vec<CachePadded<UnsafeCell<TruncList>>>,
     has_crit: AtomicBool,
-    cmd: [AtomicU8; 2],
-    epoch: [AtomicU64; 2],
-    done_count: [AtomicUsize; 2],
-    /// Parked-worker wakeup gates (only touched after spinning expires, e.g. during learner updates).
-    park_lock: [Mutex<u64>; 2],
-    park_cv: [std::sync::Condvar; 2],
-    parked: [AtomicUsize; 2],
+    groups: [GroupSync; 2],
     returned_envs: Mutex<EnvChunks>,
 }
 
@@ -146,8 +168,8 @@ unsafe fn run_chunk(
             let act_all = sh.actions.as_slice();
             let rew_chunk = sh.rewards.range_mut(start_env, end_env);
             let done_chunk = sh.dones.range_mut(start_env, end_env);
-            let t_obs = &mut *sh.trunc_obs[w].get();
-            let t_crit = &mut *sh.trunc_crit[w].get();
+            let t_obs = &mut *sh.trunc_obs[w].0.get();
+            let t_crit = &mut *sh.trunc_crit[w].0.get();
             t_obs.clear();
             t_crit.clear();
             for (i, e) in envs.iter_mut().enumerate() {
@@ -218,18 +240,13 @@ impl VecEnvPool {
             next_crit: SyncBuf::new(0.0, if cod != od { n * cod } else { 0 }),
             seeds: SyncBuf::new(0, n_workers),
             trunc_obs: (0..n_workers)
-                .map(|_| UnsafeCell::new(Vec::new()))
+                .map(|_| CachePadded(UnsafeCell::new(Vec::new())))
                 .collect(),
             trunc_crit: (0..n_workers)
-                .map(|_| UnsafeCell::new(Vec::new()))
+                .map(|_| CachePadded(UnsafeCell::new(Vec::new())))
                 .collect(),
             has_crit: AtomicBool::new(false),
-            cmd: [AtomicU8::new(0), AtomicU8::new(0)],
-            epoch: [AtomicU64::new(0), AtomicU64::new(0)],
-            done_count: [AtomicUsize::new(0), AtomicUsize::new(0)],
-            park_lock: [Mutex::new(0), Mutex::new(0)],
-            park_cv: [std::sync::Condvar::new(), std::sync::Condvar::new()],
-            parked: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            groups: [GroupSync::new(), GroupSync::new()],
             returned_envs: Mutex::new((0..n_workers).map(|_| None).collect()),
         });
 
@@ -244,27 +261,28 @@ impl VecEnvPool {
                 loop {
                     let mut spins = 0u32;
                     let target = local_epoch + 1;
-                    while sh.epoch[group].load(Ordering::Acquire) < target {
+                    let gs = &sh.groups[group];
+                    while gs.epoch.load(Ordering::Acquire) < target {
                         if spins < 4000 {
                             std::hint::spin_loop();
                             spins += 1;
                         } else {
                             // Park cleanly so idle sim workers consume 0% CPU during learner updates.
-                            sh.parked[group].fetch_add(1, Ordering::SeqCst);
-                            let mut guard = sh.park_lock[group].lock().unwrap();
-                            while sh.epoch[group].load(Ordering::Acquire) < target {
-                                guard = sh.park_cv[group].wait(guard).unwrap();
+                            gs.parked.fetch_add(1, Ordering::SeqCst);
+                            let mut guard = gs.park_lock.lock().unwrap();
+                            while gs.epoch.load(Ordering::Acquire) < target {
+                                guard = gs.park_cv.wait(guard).unwrap();
                             }
                             drop(guard);
-                            sh.parked[group].fetch_sub(1, Ordering::Relaxed);
+                            gs.parked.fetch_sub(1, Ordering::Relaxed);
                             break;
                         }
                     }
                     local_epoch = target;
-                    let cmd = sh.cmd[group].load(Ordering::Relaxed);
+                    let cmd = gs.cmd.load(Ordering::Relaxed);
                     if cmd == CMD_SHUTDOWN {
                         sh.returned_envs.lock().unwrap()[w] = Some(my_envs);
-                        sh.done_count[group].fetch_add(1, Ordering::Release);
+                        gs.done_count.fetch_add(1, Ordering::Release);
                         break;
                     }
                     // SAFETY: epoch Acquire establishes happens-before from coordinator writes;
@@ -272,7 +290,7 @@ impl VecEnvPool {
                     unsafe {
                         run_chunk(&sh, w, start_env, &mut my_envs, cmd);
                     }
-                    sh.done_count[group].fetch_add(1, Ordering::Release);
+                    gs.done_count.fetch_add(1, Ordering::Release);
                 }
             });
             joins.push(join);
@@ -300,14 +318,15 @@ impl VecEnvPool {
         }
         self.shared.has_crit.store(false, Ordering::Relaxed);
         for g in 0..2 {
-            self.shared.cmd[g].store(cmd, Ordering::Relaxed);
-            self.shared.done_count[g].store(0, Ordering::Relaxed);
+            let gs = &self.shared.groups[g];
+            gs.cmd.store(cmd, Ordering::Relaxed);
+            gs.done_count.store(0, Ordering::Relaxed);
             if self.bg_counts[g] > 0 {
                 self.epoch[g] += 1;
-                self.shared.epoch[g].store(self.epoch[g], Ordering::SeqCst);
-                if self.shared.parked[g].load(Ordering::SeqCst) > 0 {
-                    let _g = self.shared.park_lock[g].lock().unwrap();
-                    self.shared.park_cv[g].notify_all();
+                gs.epoch.store(self.epoch[g], Ordering::SeqCst);
+                if gs.parked.load(Ordering::SeqCst) > 0 {
+                    let _g = gs.park_lock.lock().unwrap();
+                    gs.park_cv.notify_all();
                 }
             }
         }
@@ -319,7 +338,7 @@ impl VecEnvPool {
             }
         }
         for g in 0..2 {
-            while self.shared.done_count[g].load(Ordering::Acquire) < self.bg_counts[g] {
+            while self.shared.groups[g].done_count.load(Ordering::Acquire) < self.bg_counts[g] {
                 std::hint::spin_loop();
             }
         }
@@ -346,14 +365,15 @@ impl VecEnvPool {
             }
         }
         self.shared.has_crit.store(false, Ordering::Relaxed);
-        self.shared.cmd[1].store(CMD_STEP, Ordering::Relaxed);
-        self.shared.done_count[1].store(0, Ordering::Relaxed);
+        let gs = &self.shared.groups[1];
+        gs.cmd.store(CMD_STEP, Ordering::Relaxed);
+        gs.done_count.store(0, Ordering::Relaxed);
         if self.bg_counts[1] > 0 {
             self.epoch[1] += 1;
-            self.shared.epoch[1].store(self.epoch[1], Ordering::SeqCst);
-            if self.shared.parked[1].load(Ordering::SeqCst) > 0 {
-                let _g = self.shared.park_lock[1].lock().unwrap();
-                self.shared.park_cv[1].notify_all();
+            gs.epoch.store(self.epoch[1], Ordering::SeqCst);
+            if gs.parked.load(Ordering::SeqCst) > 0 {
+                let _g = gs.park_lock.lock().unwrap();
+                gs.park_cv.notify_all();
             }
         }
     }
@@ -373,14 +393,15 @@ impl VecEnvPool {
                 *s = rng.next_u64();
             }
         }
-        self.shared.cmd[0].store(CMD_STEP, Ordering::Relaxed);
-        self.shared.done_count[0].store(0, Ordering::Relaxed);
+        let gs0 = &self.shared.groups[0];
+        gs0.cmd.store(CMD_STEP, Ordering::Relaxed);
+        gs0.done_count.store(0, Ordering::Relaxed);
         if self.bg_counts[0] > 0 {
             self.epoch[0] += 1;
-            self.shared.epoch[0].store(self.epoch[0], Ordering::SeqCst);
-            if self.shared.parked[0].load(Ordering::SeqCst) > 0 {
-                let _g = self.shared.park_lock[0].lock().unwrap();
-                self.shared.park_cv[0].notify_all();
+            gs0.epoch.store(self.epoch[0], Ordering::SeqCst);
+            if gs0.parked.load(Ordering::SeqCst) > 0 {
+                let _g = gs0.park_lock.lock().unwrap();
+                gs0.park_cv.notify_all();
             }
         }
         // SAFETY: chunk 0 is disjoint from all other workers.
@@ -388,7 +409,7 @@ impl VecEnvPool {
             run_chunk(&self.shared, 0, 0, &mut self.local_envs, CMD_STEP);
         }
         for g in 0..2 {
-            while self.shared.done_count[g].load(Ordering::Acquire) < self.bg_counts[g] {
+            while self.shared.groups[g].done_count.load(Ordering::Acquire) < self.bg_counts[g] {
                 std::hint::spin_loop();
             }
         }
@@ -404,8 +425,8 @@ impl VecEnvPool {
             let mut trunc_obs = Vec::new();
             let mut trunc_crit = Vec::new();
             for w in 0..self.shared.n_workers {
-                trunc_obs.extend_from_slice(&*self.shared.trunc_obs[w].get());
-                trunc_crit.extend_from_slice(&*self.shared.trunc_crit[w].get());
+                trunc_obs.extend_from_slice(&*self.shared.trunc_obs[w].0.get());
+                trunc_crit.extend_from_slice(&*self.shared.trunc_crit[w].0.get());
             }
             let next_crit = if self.shared.has_crit.load(Ordering::Relaxed) {
                 Some(self.shared.next_crit.as_slice().to_vec())

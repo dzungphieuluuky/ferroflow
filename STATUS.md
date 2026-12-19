@@ -330,3 +330,14 @@ ACCEPT for end-to-end CPU speedup and correctness (EXP-061). Bprev `3300caa`.
   - **PPO HalfCheetah-v4 200k (`N=16`)**: `8.57s → 7.00s` (**1.22×** vs PE-64, **1.88×** vs PE-63, **28.6k end-to-end env-steps/s**, bit-identical return `578.1`); `N=32` ping-pong (`16+16`): `7.63s` (`761.0`).
   - **SAC HalfCheetah-v4 8k (`N=4`, `utd=1`)**: `32.72s → 27.58s` (**1.19×** vs PE-64, **1.88×** vs PE-63, bit-identical return `-270.5`).
 - **Tests**: `pingpong_async_step_shapes_and_deterministic`, `fmt`, strict `clippy`, `--workspace`, `mujoco`, `exact-cpu,ppo-scratch`, and `gen-burn --features cpu,rl` all passed. Roll back with `git revert <PE-65-commit>`.
+
+### PE-66 Cache-line alignment, default-on PpoScratch, and zero-alloc TwinQ + pre-packed ReplayBatch (perf/PE-66-cache-zeroalloc-scratch)
+
+ACCEPT for W1 cache-line speedup, zero-alloc scratch memory pooling, and correctness (EXP-062). Bprev `8324a10`.
+- **64-byte cache-line alignment (`CachePadded` / `GroupSync`)** (`rust/src/vec_env.rs`):
+  - Isolated per-group sync atomics (`cmd`, `epoch`, `done_count`, `parked`, `park_lock`, `park_cv`) and per-worker `trunc_obs`/`trunc_crit` slots on separate 64-byte cache lines (`#[repr(align(64))]`) to eliminate cross-group/cross-worker false sharing.
+  - W1 `pendulum N=256` jumped from `143.9M → 167.6M env-steps/s` (**+16.5%**, `0.0015 ms`/batch-step); `halfcheetah N=16` `229.9k env-steps/s`.
+- **Zero-copy & memory pooling** (`rust/Cargo.toml`, `replay.rs`, `critics.rs`):
+  - Enabled `ppo-scratch` in `default` features (`default = ["ppo-scratch"]`, keeping `--no-default-features` green) so PPO minibatches run zero-alloc by default (`200k` HalfCheetah `7.26s`, bit-identical return `578.1`).
+  - Added pre-packed `ReplayBatch::sa` (`[obs | act]`) populated directly inside `ReplayBuffer::sample_into`, and persistent `[NetScratch; 2]` + `next_sa` + `grads` buffers inside `TwinQ` (`SAC 8k` HalfCheetah `27.58s → 27.36s`, bit-identical return `-270.5`; SGEMM now dominates >90% of wall time).
+- **Tests**: `fmt`, strict `clippy` (default, `mujoco,gemm`, `--no-default-features`), `--workspace`, `mujoco` (79/79), and `gen-burn --features cpu,rl` all passed. Roll back with `git revert <PE-66-commit>`.

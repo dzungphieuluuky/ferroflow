@@ -452,6 +452,7 @@ mod tests {
             obs: vec![0.2, 0.3, -0.3, 0.4, 0.5, -0.2],
             next_obs: vec![0.1, 0.4, 0.4, -0.5, -0.3, 0.6],
             act: vec![0.2, -0.2, 0.5],
+            sa: Vec::new(),
             rew: vec![1., 0.3, -0.5],
             done: vec![0., 0., 1.],
         };
@@ -488,6 +489,7 @@ mod tests {
             obs: vec![0.2, 0.3, -0.3, 0.4, 0.5, -0.2],
             next_obs: vec![0.1, 0.4, 0.4, -0.5, -0.3, 0.6],
             act: vec![0.2, -0.2, 0.5],
+            sa: Vec::new(),
             rew: vec![1., 0.3, -0.5],
             done: vec![0., 0., 1.],
         };
@@ -518,6 +520,7 @@ mod tests {
             obs: vec![0.2, -0.3, -0.4, 0.2],
             next_obs: vec![0.1, 0.2, 0.4, -0.1],
             act: vec![0.1, -0.2],
+            sa: Vec::new(),
             rew: vec![1., -0.5],
             done: vec![0., 1.],
         };
@@ -578,6 +581,7 @@ mod tests {
             obs: vec![f32::NAN, 0.0],
             next_obs: vec![0.0, 0.0],
             act: vec![0.0],
+            sa: Vec::new(),
             rew: vec![0.0],
             done: vec![0.0],
         };

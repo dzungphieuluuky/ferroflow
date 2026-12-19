@@ -307,6 +307,7 @@ mod tests {
             obs: vec![0.1, -0.8, 0.2, 0.3],
             next_obs: vec![0.4, 0.2, -0.2, -0.1],
             act: vec![0., 1.],
+            sa: Vec::new(),
             rew: vec![1., 0.],
             done: vec![0., 1.],
         };

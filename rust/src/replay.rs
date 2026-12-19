@@ -7,6 +7,8 @@ pub struct ReplayBatch {
     pub obs: Vec<f32>,
     pub next_obs: Vec<f32>,
     pub act: Vec<f32>,
+    /// Pre-packed `[obs | act]` rows for zero-copy Q-network input.
+    pub sa: Vec<f32>,
     pub rew: Vec<f32>,
     pub done: Vec<f32>,
 }
@@ -30,6 +32,7 @@ impl ReplayBatch {
             obs: vec![0.0; batch_size * obs_dim],
             next_obs: vec![0.0; batch_size * obs_dim],
             act: vec![0.0; batch_size * act_dim],
+            sa: vec![0.0; batch_size * (obs_dim + act_dim)],
             rew: vec![0.0; batch_size],
             done: vec![0.0; batch_size],
         }
@@ -112,17 +115,24 @@ impl ReplayBuffer {
         assert!(self.size > 0, "cannot sample from empty replay buffer");
         let od = self.obs_dim;
         let ad = self.act_dim;
+        let sad = od + ad;
         debug_assert_eq!(out.obs.len(), batch_size * od);
         debug_assert_eq!(out.next_obs.len(), batch_size * od);
         debug_assert_eq!(out.act.len(), batch_size * ad);
+        debug_assert_eq!(out.sa.len(), batch_size * sad);
         debug_assert_eq!(out.rew.len(), batch_size);
         debug_assert_eq!(out.done.len(), batch_size);
         for k in 0..batch_size {
             let idx = (rng.next_u64() as usize) % self.size;
-            out.obs[k * od..(k + 1) * od].copy_from_slice(&self.obs[idx * od..(idx + 1) * od]);
+            let obs_src = &self.obs[idx * od..(idx + 1) * od];
+            let act_src = &self.act[idx * ad..(idx + 1) * ad];
+            out.obs[k * od..(k + 1) * od].copy_from_slice(obs_src);
             out.next_obs[k * od..(k + 1) * od]
                 .copy_from_slice(&self.next_obs[idx * od..(idx + 1) * od]);
-            out.act[k * ad..(k + 1) * ad].copy_from_slice(&self.act[idx * ad..(idx + 1) * ad]);
+            out.act[k * ad..(k + 1) * ad].copy_from_slice(act_src);
+            let sa_base = k * sad;
+            out.sa[sa_base..sa_base + od].copy_from_slice(obs_src);
+            out.sa[sa_base + od..sa_base + sad].copy_from_slice(act_src);
             out.rew[k] = self.rew[idx];
             out.done[k] = self.done[idx];
         }

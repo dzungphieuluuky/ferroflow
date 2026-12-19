@@ -314,6 +314,7 @@ mod tests {
             obs: vec![0.3, -0.2, -0.2, 0.5],
             next_obs: vec![-0.1, 0.7, 0.4, 0.2],
             act: vec![0., 1.],
+            sa: Vec::new(),
             rew: vec![1., -1.],
             done: vec![0., 1.],
         };
