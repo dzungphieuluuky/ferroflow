@@ -2656,7 +2656,6 @@ name = "ferroflow-runtime"
 version = "0.0.1"
 dependencies = [
  "ferroflow-kernels",
- "gen-samplers",
 ]
 
 [[package]]
@@ -2907,75 +2906,6 @@ dependencies = [
  "burn",
  "ferroflow",
  "ferroflow-runtime",
-]
-
-[[package]]
-name = "gen-control"
-version = "0.1.0"
-dependencies = [
- "gen-core",
-]
-
-[[package]]
-name = "gen-core"
-version = "0.1.0"
-
-[[package]]
-name = "gen-data"
-version = "0.1.0"
-dependencies = [
- "gen-core",
-]
-
-[[package]]
-name = "gen-distill"
-version = "0.1.0"
-dependencies = [
- "gen-core",
- "gen-objectives",
-]
-
-[[package]]
-name = "gen-eval"
-version = "0.1.0"
-dependencies = [
- "gen-core",
-]
-
-[[package]]
-name = "gen-guidance"
-version = "0.1.0"
-dependencies = [
- "gen-core",
-]
-
-[[package]]
-name = "gen-objectives"
-version = "0.1.0"
-dependencies = [
- "gen-core",
-]
-
-[[package]]
-name = "gen-reference"
-version = "0.1.0"
-dependencies = [
- "ferroflow",
- "gen-control",
- "gen-core",
- "gen-data",
- "gen-distill",
- "gen-eval",
- "gen-guidance",
- "gen-objectives",
- "gen-samplers",
-]
-
-[[package]]
-name = "gen-samplers"
-version = "0.1.0"
-dependencies = [
- "gen-core",
 ]
 
 [[package]]

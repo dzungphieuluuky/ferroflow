@@ -1,6 +1,30 @@
 //! Deterministic DDIM with respaced training levels and epsilon predictions.
 use crate::{EngineError, SamplingRule};
 
+/// Cumulative alpha at current and destination noise levels. `eta = 0` is deterministic.
+pub fn ddim_step(
+    x: &mut [f32],
+    eps: &[f32],
+    alpha: f32,
+    prev: f32,
+    eta: f32,
+    z: &[f32],
+) -> Result<(), EngineError> {
+    if x.len() != eps.len()
+        || x.len() != z.len()
+        || !(0. < alpha && alpha < prev && prev <= 1. && (0.0..=1.).contains(&eta))
+    {
+        return Err(EngineError::InvalidRequest);
+    }
+    let sigma = eta * ((1. - prev) / (1. - alpha) * (1. - alpha / prev)).sqrt();
+    let a = (prev / alpha).sqrt();
+    let b = (1. - prev - sigma * sigma).max(0.).sqrt() - a * (1. - alpha).sqrt();
+    for i in 0..x.len() {
+        x[i] = a * x[i] + b * eps[i] + sigma * z[i];
+    }
+    Ok(())
+}
+
 /// Alpha bars in training order (cleanest first). The model must predict epsilon
 /// using normalized training index i/N, regardless of the requested inference K.
 pub struct Ddim<'a> {
@@ -41,7 +65,7 @@ impl SamplingRule for Ddim<'_> {
             self.alpha_bars[self.level(index + 1, steps)]
         };
         // Eta zero consumes no random stream. Reuse the prediction slice for z.
-        gen_samplers::ddim_step(state, prediction, a, prev, 0., prediction)
+        ddim_step(state, prediction, a, prev, 0., prediction)
             .expect("validated schedule and equal-width engine buffers");
     }
 }

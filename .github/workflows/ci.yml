@@ -54,7 +54,6 @@ jobs:
           cargo test --locked -p ferroflow --no-default-features --lib
           cargo test --locked --workspace --features xtask/gemm
           MATMUL_NUM_THREADS=4 cargo test --locked --workspace --features xtask/gemm-threaded
-          cargo test --locked -p ferroflow --lib --features exact-cpu,ppo-scratch,gemm-diagnostics
           cargo test --locked -p ferroflow-runtime --features diffusion --test continuous
 
       - name: Release CLI & W0 benchmark smoke

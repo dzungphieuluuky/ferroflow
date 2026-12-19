@@ -1,9 +1,0 @@
-[package]
-name = "gen-distill"
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
-
-[dependencies]
-gen-core = { path = "../gen-core" }
-gen-objectives = { path = "../gen-objectives" }

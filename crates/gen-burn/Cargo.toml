@@ -24,29 +24,5 @@ burn = { version = "=0.22.0", optional = true, default-features = false, feature
 ferroflow-runtime = { path = "../ferroflow-runtime", optional = true }
 
 [[example]]
-name = "burn_lab"
-required-features = ["training"]
-
-[[example]]
-name = "fpo_gpu_learning"
-required-features = ["rl", "cpu"]
-
-[[example]]
-name = "learning_health"
-required-features = ["rl", "cpu"]
-
-[[example]]
-name = "pe41_baselines"
-required-features = ["rl", "cpu"]
-
-[[example]]
-name = "pe41_health"
-required-features = ["rl", "cpu"]
-
-[[example]]
-name = "fpo_resident_profile"
-required-features = ["rl", "cpu"]
-
-[[example]]
 name = "burn_rl_bench"
 required-features = ["rl", "cpu"]

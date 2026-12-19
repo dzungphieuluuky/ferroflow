@@ -18,13 +18,11 @@ pub mod gen_policy;
 pub mod hopper;
 pub mod mlp;
 pub mod ppo;
-pub mod qf3;
 pub mod replay;
 pub mod sac;
 pub mod storage;
 pub mod td3;
 pub mod telemetry;
 pub mod vec_env;
-pub mod vrpi;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

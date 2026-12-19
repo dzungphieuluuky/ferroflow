@@ -104,8 +104,6 @@ fn boxed_env(name: &str) -> Box<dyn Env> {
 const BOOL_FLAGS: &[&str] = &[
     "--bench-suite",
     "--clip-vloss",
-    "--eval-only",
-    "--keep-decoder",
     "--norm-obs",
     "--layer-norm",
     "--no-layer-norm",
@@ -120,7 +118,6 @@ const VALUE_FLAGS: &[&str] = &[
     "--activation",
     "--algo",
     "--bench",
-    "--cfm-weight",
     "--desired-kl",
     "--ent-coef",
     "--env",
@@ -129,23 +126,18 @@ const VALUE_FLAGS: &[&str] = &[
     "--gamma",
     "--hidden",
     "--hidden-dims",
-    "--integration-steps",
     "--load",
     "--lr",
     "--minibatch",
-    "--qf3-alpha",
-    "--reward-scale",
     "--rollout",
     "--save",
     "--seed",
     "--seeds",
     "--steps",
-    "--success-metric",
     "--target-kl",
     "--utd",
     "--vec-bench",
     "--vec-bench-par",
-    "--vrpi-alpha",
     "--xml",
 ];
 
@@ -266,58 +258,6 @@ fn main() {
     };
     assert!(valid_env, "invalid --env {env_name} for --algo {algo}");
     match algo.as_str() {
-        "vrpi" => {
-            use ferroflow::{fpo::VelocityNet, vrpi};
-            assert!(
-                !has_flag("--vec-train"),
-                "VRPI uses single-environment verification windows"
-            );
-            let mut env = boxed_env(&env_name);
-            let mut c = vrpi::Config {
-                seed: cfg.seed,
-                ..Default::default()
-            };
-            if let Some(v) = arg_value("--steps") {
-                c.steps = v.parse().expect("invalid steps");
-            }
-            if let Some(v) = arg_value("--lr") {
-                c.lr = v.parse().expect("invalid lr");
-            }
-            if let Some(v) = arg_value("--vrpi-alpha") {
-                c.alpha = v.parse().expect("invalid clip");
-            }
-            if let Some(v) = arg_value("--reward-scale") {
-                c.reward_scale = v.parse().expect("invalid reward scale");
-            }
-            c.allow_decoder_switch = !has_flag("--keep-decoder");
-            c.success_metric = has_flag("--success-metric");
-            let (base, scale) = if let Some(path) = cfg.load_checkpoint {
-                VelocityNet::load_flow(std::path::Path::new(&path), env.obs_dim(), env.act_dim())
-                    .expect("load pretrained flow")
-            } else {
-                let mut warm = ferroflow::qf3::Config::default();
-                warm.td3.seed = c.seed;
-                warm.td3.total_steps = 8192;
-                println!("Pretraining QF3 for 8192 additional steps");
-                (ferroflow::qf3::train_flow(&warm, &mut *env).1, 1.)
-            };
-            c.initial_scale = scale;
-            let before = vrpi::evaluate(&c, &mut *env, &base, scale, 32);
-            if has_flag("--eval-only") {
-                println!("vrpi heldout {before:.3} scale {scale}");
-                return;
-            }
-            let result = vrpi::train(&c, &mut *env, &base);
-            let after = vrpi::evaluate(&c, &mut *env, &result.flow, result.noise_scale, 32);
-            println!("vrpi steps {} heldout before {before:.3} after {after:.3} gain {:.3} accepts {} restarts {} scale {}",c.steps,after-before,result.accepts,result.restarts,result.noise_scale);
-            if let Some(path) = cfg.save_checkpoint {
-                result
-                    .flow
-                    .save_flow(std::path::Path::new(&path), result.noise_scale)
-                    .expect("save deployment");
-            }
-            return;
-        }
         "dqn" => {
             let mut dcfg = ferroflow::dqn::Config::default();
             dcfg.total_steps = option("--steps", dcfg.total_steps);
@@ -331,7 +271,7 @@ fn main() {
             println!("final avg episodic return: {:.1}", ret);
             return;
         }
-        "td3" | "qf3" => {
+        "td3" => {
             let mut tcfg = ferroflow::td3::Config::default();
             tcfg.total_steps = option("--steps", tcfg.total_steps);
             tcfg.seed = option("--seed", tcfg.seed);
@@ -341,41 +281,10 @@ fn main() {
             if has_flag("--no-layer-norm") {
                 tcfg.layer_norm = false;
             }
-            let flow = (algo == "qf3").then(|| {
-                let mut q = ferroflow::qf3::Config {
-                    td3: tcfg.clone(),
-                    ..Default::default()
-                };
-                if let Some(v) = arg_value("--qf3-alpha") {
-                    q.alpha = v.parse().expect("invalid --qf3-alpha");
-                }
-                if let Some(v) = arg_value("--cfm-weight") {
-                    q.cfm_weight = v.parse().expect("invalid --cfm-weight");
-                }
-                if let Some(v) = arg_value("--integration-steps") {
-                    q.integration_steps = v.parse().expect("invalid --integration-steps");
-                }
-                q
-            });
             train(
                 &env_name,
-                |env| {
-                    if let Some(q) = &flow {
-                        let (score, policy) = ferroflow::qf3::train_flow(q, env);
-                        if let Some(path) = arg_value("--save") {
-                            policy
-                                .save_flow(std::path::Path::new(&path), 1.)
-                                .expect("save QF3 flow");
-                        }
-                        score
-                    } else {
-                        ferroflow::td3::run(&tcfg, env)
-                    }
-                },
-                |env, par| match &flow {
-                    Some(q) => ferroflow::qf3::run_vec(q, env, par),
-                    None => ferroflow::td3::run_vec(&tcfg, env, par),
-                },
+                |env| ferroflow::td3::run(&tcfg, env),
+                |env, par| ferroflow::td3::run_vec(&tcfg, env, par),
             );
             return;
         }
@@ -419,7 +328,7 @@ fn main() {
         let steps: usize = option("--steps", 16_384);
         let seeds: usize = option("--seeds", 3);
         println!("algo,env,seed,steps,return,elapsed_s,steps_per_s");
-        for algo_name in ["ppo", "td3", "sac", "qf3", "fpo", "fpo++"] {
+        for algo_name in ["ppo", "td3", "sac", "fpo", "fpo++"] {
             for s in 1..=(seeds as u64) {
                 let t0 = std::time::Instant::now();
                 let ret = match algo_name {
@@ -443,17 +352,6 @@ fn main() {
                         };
                         let mut env = boxed_env(&env_name);
                         ferroflow::td3::run(&c, &mut *env)
-                    }
-                    "qf3" => {
-                        let c = ferroflow::qf3::Config {
-                            td3: ferroflow::td3::Config {
-                                seed: s,
-                                total_steps: steps,
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        };
-                        ferroflow::qf3::run(&c, &mut *boxed_env(&env_name))
                     }
                     "sac" => {
                         let c = ferroflow::sac::Config {

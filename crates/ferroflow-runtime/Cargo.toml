@@ -14,8 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 ferroflow-kernels = { path = "../ferroflow-kernels" }
-gen-samplers = { path = "../gen-samplers", optional = true }
 
 [features]
 default = []
-diffusion = ["dep:gen-samplers"]
+diffusion = []

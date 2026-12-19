@@ -385,3 +385,13 @@ ACCEPT for Burn Flex CPU and WGPU Radeon 780M speedup and numerical parity (EXP-
   - **TQC `wgpu`**: `93.3 → 117.0–119.1 UPS` (**+27.7%**); **TQC `flex`**: `195.4 → 211.6–214.1 UPS`, `p99 9.97 ms → 5.05 ms` (**1.98× lower p99**).
   - **FPO++ `wgpu`**: `4,438.6 → 6,139.7–6,172.4 SPS` (**+39.1%**); **FPO++ `flex`**: `10,903.3 → 11,811.2–11,898.6 SPS` (**+9.1%**).
 - **Tests**: `fmt`, strict `clippy`, `--workspace`, and `gen-burn --features rl,cpu` (all 62 tests) passed. Roll back with `git revert <PE-69-commit>`.
+
+### PE-70 Lean Core codebase pruning: remove 9 unused research crates, legacy backends/examples, and ablation scaffolding (perf/PE-70-lean-core)
+
+ACCEPT for codebase simplification with zero correctness or performance regression (EXP-066). Bprev `cc27da5`.
+- **Workspace & crate pruning** (**28,478 → 17,731 Rust LOC, -37.7% / -10,747 LOC**, **14 → 5 workspace crates**, 42 files removed):
+  - Inlined `ddim_step` into `crates/ferroflow-runtime/src/ddim.rs` (preserving `--features diffusion`) and removed all 9 unused `crates/gen-{core,data,objectives,samplers,guidance,distill,eval,control,reference}` crates.
+  - Pruned 8 prototype `gen-burn` backends (`c51`, `ddpg`, `her`, `ppg`, `qdagger`, `recurrent_ppo`, `rnd`, `classic_losses`) and 6 historical `gen-burn` examples (`burn_lab`, `fpo_gpu_learning`, `fpo_resident_profile`, `learning_health`, `pe41_baselines`, `pe41_health`), retaining `PPO`, `TQC`, `FPO++`, `A2C`, `FlowMlp`, `burn_rl_bench`, and core test suites.
+  - Removed `rust/src/{vrpi,qf3}.rs`, `rust/examples/native_{health,screen}.rs`, and `exact-cpu` / `gemm-diagnostics` ablation scaffolding; collapsed repetitive AVX-512F / AVX2+FMA dispatch wrappers in `rust/src/mlp.rs` via a single `dispatch_simd!` macro with identical runtime target-feature codegen.
+  - Updated `.github/workflows/{ci,burn}.yml` to match the lean workspace and smoke `burn_rl_bench flex ppo`.
+- **Verification**: All strict `clippy -D warnings` configs, `cargo fmt --check`, full `--workspace` / `--no-default-features` / `gemm` / `gemm-threaded` / `ferroflow-runtime --features diffusion` / `mujoco,gemm` (74 tests) / `gen-burn --features rl,cpu` (30 tests), and `xtask bench run --workload W0` passed. Paired release benchmarks confirmed bit-identical returns (`SAC -218.4`, `TD3 280.8`, `DQN 285.4`, Burn `PPO -112.64`, Burn `TQC loss 0.0375`) and intact throughput (`Burn PPO flex 53.5k SPS`, `wgpu 14.7k SPS`, `W1 Pendulum 136M env-steps/s`, `W1 HalfCheetah 178k env-steps/s`). Roll back with `git revert <PE-70-commit>`.

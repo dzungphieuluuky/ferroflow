@@ -21,8 +21,6 @@ default = ["ppo-scratch"]
 mujoco = ["dep:mujoco-rs", "mujoco-rs/download-dynamic-mujoco"]
 gemm = ["dep:matrixmultiply"]
 gemm-threaded = ["gemm", "matrixmultiply/threading"]
-gemm-diagnostics = ["gemm"]
-exact-cpu = []
 ppo-scratch = []
 
 [dependencies]

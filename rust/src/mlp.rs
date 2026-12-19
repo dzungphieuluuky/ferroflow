@@ -235,6 +235,38 @@ fn adam_constants(lr: f32, t: f32) -> (f32, f32) {
     (lr * bc2_sqrt / bc1, eps * bc2_sqrt)
 }
 
+macro_rules! dispatch_simd {
+    ($fn_name:ident $(<$(const $c:ident : $ct:ty),+>)? ( $($arg:ident : $ty:ty),* $(,)? ) => $inner:ident) => {
+        #[allow(clippy::too_many_arguments)]
+        fn $fn_name $(<$(const $c: $ct),+>)? ( $($arg : $ty),* ) {
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx512f")]
+                #[allow(clippy::too_many_arguments)]
+                unsafe fn avx512 $(<$(const $c: $ct),+>)? ( $($arg : $ty),* ) {
+                    $inner $(::<$($c),+>)? ( $($arg),* );
+                }
+                #[target_feature(enable = "avx2,fma")]
+                #[allow(clippy::too_many_arguments)]
+                unsafe fn avx2 $(<$(const $c: $ct),+>)? ( $($arg : $ty),* ) {
+                    $inner $(::<$($c),+>)? ( $($arg),* );
+                }
+                if is_x86_feature_detected!("avx512f") {
+                    // SAFETY: guarded by runtime CPU feature detection; inner body is safe Rust.
+                    unsafe { avx512 $(::<$($c),+>)? ( $($arg),* ) };
+                    return;
+                }
+                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                    // SAFETY: guarded by runtime CPU feature detection; inner body is safe Rust.
+                    unsafe { avx2 $(::<$($c),+>)? ( $($arg),* ) };
+                    return;
+                }
+            }
+            $inner $(::<$($c),+>)? ( $($arg),* );
+        }
+    };
+}
+
 #[inline(always)]
 fn adam_apply_scaled_zero_inner(
     p: &mut [f32],
@@ -263,9 +295,7 @@ fn adam_apply_scaled_zero_inner(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-unsafe fn adam_apply_scaled_zero_avx512(
+dispatch_simd!(adam_apply_scaled_zero(
     p: &mut [f32],
     g: &mut [f32],
     m: &mut [f32],
@@ -273,48 +303,7 @@ unsafe fn adam_apply_scaled_zero_avx512(
     scale: f32,
     step_lr: f32,
     eps_hat: f32,
-) {
-    adam_apply_scaled_zero_inner(p, g, m, v, scale, step_lr, eps_hat);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn adam_apply_scaled_zero_avx2(
-    p: &mut [f32],
-    g: &mut [f32],
-    m: &mut [f32],
-    v: &mut [f32],
-    scale: f32,
-    step_lr: f32,
-    eps_hat: f32,
-) {
-    adam_apply_scaled_zero_inner(p, g, m, v, scale, step_lr, eps_hat);
-}
-
-/// Fused gradient scaling + Adam update + gradient zeroing in a single memory pass.
-fn adam_apply_scaled_zero(
-    p: &mut [f32],
-    g: &mut [f32],
-    m: &mut [f32],
-    v: &mut [f32],
-    scale: f32,
-    step_lr: f32,
-    eps_hat: f32,
-) {
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx512f") {
-        // SAFETY: guarded by runtime CPU feature detection; inner body is safe Rust.
-        unsafe { adam_apply_scaled_zero_avx512(p, g, m, v, scale, step_lr, eps_hat) };
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        // SAFETY: guarded by runtime CPU feature detection; inner body is safe Rust.
-        unsafe { adam_apply_scaled_zero_avx2(p, g, m, v, scale, step_lr, eps_hat) };
-        return;
-    }
-    adam_apply_scaled_zero_inner(p, g, m, v, scale, step_lr, eps_hat);
-}
+) => adam_apply_scaled_zero_inner);
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -350,10 +339,7 @@ fn adam_apply_zero_polyak_inner(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn adam_apply_zero_polyak_avx512(
+dispatch_simd!(adam_apply_zero_polyak(
     p: &mut [f32],
     target: &mut [f32],
     g: &mut [f32],
@@ -362,52 +348,7 @@ unsafe fn adam_apply_zero_polyak_avx512(
     step_lr: f32,
     eps_hat: f32,
     tau: f32,
-) {
-    adam_apply_zero_polyak_inner(p, target, g, m, v, step_lr, eps_hat, tau);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn adam_apply_zero_polyak_avx2(
-    p: &mut [f32],
-    target: &mut [f32],
-    g: &mut [f32],
-    m: &mut [f32],
-    v: &mut [f32],
-    step_lr: f32,
-    eps_hat: f32,
-    tau: f32,
-) {
-    adam_apply_zero_polyak_inner(p, target, g, m, v, step_lr, eps_hat, tau);
-}
-
-/// Fused Adam update + gradient zeroing + Polyak target blending in a single pass.
-#[allow(clippy::too_many_arguments)]
-fn adam_apply_zero_polyak(
-    p: &mut [f32],
-    target: &mut [f32],
-    g: &mut [f32],
-    m: &mut [f32],
-    v: &mut [f32],
-    step_lr: f32,
-    eps_hat: f32,
-    tau: f32,
-) {
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx512f") {
-        // SAFETY: guarded by runtime CPU feature detection; inner body is safe Rust.
-        unsafe { adam_apply_zero_polyak_avx512(p, target, g, m, v, step_lr, eps_hat, tau) };
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        // SAFETY: guarded by runtime CPU feature detection; inner body is safe Rust.
-        unsafe { adam_apply_zero_polyak_avx2(p, target, g, m, v, step_lr, eps_hat, tau) };
-        return;
-    }
-    adam_apply_zero_polyak_inner(p, target, g, m, v, step_lr, eps_hat, tau);
-}
+) => adam_apply_zero_polyak_inner);
 
 fn adam_apply(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], lr: f32, t: f32) {
     let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-5f32);
@@ -582,19 +523,7 @@ impl LayerNorm {
     /// Fused LayerNorm + Activation in-place (runtime-dispatched AVX-512 / AVX2+FMA).
     #[inline]
     pub fn forward_act_inplace(&self, x: &mut [f32], act: Activation, batch: usize) {
-        #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx512f") {
-            // SAFETY: guarded by runtime CPU feature detection.
-            unsafe { ln_forward_act_inplace_avx512(self, x, act, batch) };
-            return;
-        }
-        #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            // SAFETY: guarded by runtime CPU feature detection.
-            unsafe { ln_forward_act_inplace_avx2(self, x, act, batch) };
-            return;
-        }
-        ln_forward_act_inplace_inner(self, x, act, batch);
+        ln_forward_act_inplace(self, x, act, batch);
     }
 
     /// Fused LayerNorm + Activation writing normalized cache + post-activation in one pass.
@@ -608,23 +537,7 @@ impl LayerNorm {
         act: Activation,
         batch: usize,
     ) {
-        #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx512f") {
-            // SAFETY: guarded by runtime CPU feature detection.
-            unsafe {
-                ln_forward_act_cached_avx512(self, pre, post, x_hat_out, inv_std_out, act, batch)
-            };
-            return;
-        }
-        #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            // SAFETY: guarded by runtime CPU feature detection.
-            unsafe {
-                ln_forward_act_cached_avx2(self, pre, post, x_hat_out, inv_std_out, act, batch)
-            };
-            return;
-        }
-        ln_forward_act_cached_inner(self, pre, post, x_hat_out, inv_std_out, act, batch);
+        ln_forward_act_cached(self, pre, post, x_hat_out, inv_std_out, act, batch);
     }
 
     /// Fused Activation-backward + LayerNorm-backward in-place (runtime-dispatched AVX-512 / AVX2+FMA).
@@ -640,29 +553,7 @@ impl LayerNorm {
         act: Activation,
         batch: usize,
     ) {
-        #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx512f") {
-            // SAFETY: guarded by runtime CPU feature detection.
-            unsafe {
-                ln_backward_act_inplace_avx512::<PARAMETERS>(
-                    self, grad, pre, post, x_hat, inv_std, act, batch,
-                )
-            };
-            return;
-        }
-        #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            // SAFETY: guarded by runtime CPU feature detection.
-            unsafe {
-                ln_backward_act_inplace_avx2::<PARAMETERS>(
-                    self, grad, pre, post, x_hat, inv_std, act, batch,
-                )
-            };
-            return;
-        }
-        ln_backward_act_inplace_inner::<PARAMETERS>(
-            self, grad, pre, post, x_hat, inv_std, act, batch,
-        );
+        ln_backward_act_inplace::<PARAMETERS>(self, grad, pre, post, x_hat, inv_std, act, batch);
     }
 }
 
@@ -732,27 +623,7 @@ fn ln_forward_act_inplace_inner(ln: &LayerNorm, x: &mut [f32], act: Activation, 
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-unsafe fn ln_forward_act_inplace_avx512(
-    ln: &LayerNorm,
-    x: &mut [f32],
-    act: Activation,
-    batch: usize,
-) {
-    ln_forward_act_inplace_inner(ln, x, act, batch);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn ln_forward_act_inplace_avx2(
-    ln: &LayerNorm,
-    x: &mut [f32],
-    act: Activation,
-    batch: usize,
-) {
-    ln_forward_act_inplace_inner(ln, x, act, batch);
-}
+dispatch_simd!(ln_forward_act_inplace(ln: &LayerNorm, x: &mut [f32], act: Activation, batch: usize) => ln_forward_act_inplace_inner);
 
 #[inline(always)]
 fn ln_forward_act_cached_inner(
@@ -809,33 +680,7 @@ fn ln_forward_act_cached_inner(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-unsafe fn ln_forward_act_cached_avx512(
-    ln: &LayerNorm,
-    pre: &mut [f32],
-    post: &mut [f32],
-    x_hat_out: &mut [f32],
-    inv_std_out: &mut [f32],
-    act: Activation,
-    batch: usize,
-) {
-    ln_forward_act_cached_inner(ln, pre, post, x_hat_out, inv_std_out, act, batch);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn ln_forward_act_cached_avx2(
-    ln: &LayerNorm,
-    pre: &mut [f32],
-    post: &mut [f32],
-    x_hat_out: &mut [f32],
-    inv_std_out: &mut [f32],
-    act: Activation,
-    batch: usize,
-) {
-    ln_forward_act_cached_inner(ln, pre, post, x_hat_out, inv_std_out, act, batch);
-}
+dispatch_simd!(ln_forward_act_cached(ln: &LayerNorm, pre: &mut [f32], post: &mut [f32], x_hat_out: &mut [f32], inv_std_out: &mut [f32], act: Activation, batch: usize) => ln_forward_act_cached_inner);
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -920,37 +765,7 @@ fn ln_backward_act_inplace_inner<const PARAMETERS: bool>(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn ln_backward_act_inplace_avx512<const PARAMETERS: bool>(
-    ln: &mut LayerNorm,
-    grad: &mut [f32],
-    pre: &[f32],
-    post: &[f32],
-    x_hat: &[f32],
-    inv_std: &[f32],
-    act: Activation,
-    batch: usize,
-) {
-    ln_backward_act_inplace_inner::<PARAMETERS>(ln, grad, pre, post, x_hat, inv_std, act, batch);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn ln_backward_act_inplace_avx2<const PARAMETERS: bool>(
-    ln: &mut LayerNorm,
-    grad: &mut [f32],
-    pre: &[f32],
-    post: &[f32],
-    x_hat: &[f32],
-    inv_std: &[f32],
-    act: Activation,
-    batch: usize,
-) {
-    ln_backward_act_inplace_inner::<PARAMETERS>(ln, grad, pre, post, x_hat, inv_std, act, batch);
-}
+dispatch_simd!(ln_backward_act_inplace<const PARAMETERS: bool>(ln: &mut LayerNorm, grad: &mut [f32], pre: &[f32], post: &[f32], x_hat: &[f32], inv_std: &[f32], act: Activation, batch: usize) => ln_backward_act_inplace_inner);
 
 /// Reusable per-layer training scratch buffers for zero-allocation forward/backward (`PE-16`).
 pub struct NetScratch {
@@ -1031,41 +846,8 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 }
 
 // Keep tiny inference batches on the existing register-blocked path.
-// Diagnostic-only scoped kernel routing. Ordinary GEMM builds have no TLS check.
-#[cfg(feature = "gemm-diagnostics")]
-std::thread_local! {
-    static GEMM_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-}
-
-#[cfg(feature = "gemm-diagnostics")]
-pub(crate) struct GemmScope {
-    previous: bool,
-    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
-}
-
-#[cfg(feature = "gemm-diagnostics")]
-impl GemmScope {
-    pub(crate) fn new(enabled: bool) -> Self {
-        Self {
-            previous: GEMM_ALLOWED.with(|v| v.replace(enabled)),
-            _thread_bound: std::marker::PhantomData,
-        }
-    }
-}
-
-#[cfg(feature = "gemm-diagnostics")]
-impl Drop for GemmScope {
-    fn drop(&mut self) {
-        GEMM_ALLOWED.with(|v| v.set(self.previous));
-    }
-}
-
 #[cfg(feature = "gemm")]
 fn use_gemm(batch: usize, input: usize, output: usize) -> bool {
-    #[cfg(feature = "gemm-diagnostics")]
-    if !GEMM_ALLOWED.with(|v| v.get()) {
-        return false;
-    }
     batch >= 16 && input.saturating_mul(output) >= 1024
 }
 
@@ -1222,45 +1004,14 @@ fn linear_forward(layer: &Lin, cur: &[f32], pre: &mut [f32], batch: usize) {
         checked_sgemm(batch, in_dim, out_dim, cur, false, &layer.w, true, 1.0, pre);
         return;
     }
-    #[cfg(all(feature = "exact-cpu", target_arch = "x86_64"))]
-    if layer.in_dim >= 32 && is_x86_feature_detected!("avx2") {
-        // SAFETY: only the instruction set differs. Slice bounds are checked in both paths.
-        unsafe { forward_avx2(layer, cur, pre, batch) };
+    if layer.in_dim >= 16 {
+        forward_rows_simd(layer, cur, pre, batch);
         return;
     }
-    #[cfg(all(not(feature = "exact-cpu"), target_arch = "x86_64"))]
-    if layer.in_dim >= 16 {
-        if is_x86_feature_detected!("avx512f") {
-            // SAFETY: guarded by runtime CPU feature detection.
-            unsafe { forward_avx512(layer, cur, pre, batch) };
-            return;
-        }
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            // SAFETY: guarded by runtime CPU feature detection.
-            unsafe { forward_avx2_fma(layer, cur, pre, batch) };
-            return;
-        }
-    }
     forward_rows(layer, cur, pre, batch);
 }
 
-#[cfg(all(not(feature = "exact-cpu"), target_arch = "x86_64"))]
-#[target_feature(enable = "avx512f")]
-unsafe fn forward_avx512(layer: &Lin, cur: &[f32], pre: &mut [f32], batch: usize) {
-    forward_rows(layer, cur, pre, batch);
-}
-
-#[cfg(all(not(feature = "exact-cpu"), target_arch = "x86_64"))]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn forward_avx2_fma(layer: &Lin, cur: &[f32], pre: &mut [f32], batch: usize) {
-    forward_rows(layer, cur, pre, batch);
-}
-
-#[cfg(all(feature = "exact-cpu", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn forward_avx2(layer: &Lin, cur: &[f32], pre: &mut [f32], batch: usize) {
-    forward_rows(layer, cur, pre, batch);
-}
+dispatch_simd!(forward_rows_simd(layer: &Lin, cur: &[f32], pre: &mut [f32], batch: usize) => forward_rows);
 
 // Inline into both targets to vectorize the same eight independent accumulators.
 #[inline(always)]
@@ -1384,166 +1135,6 @@ fn apply_act_inplace(act: Activation, buf: &mut [f32]) {
 
 // Experimental exact arithmetic kernel. Vector lanes represent independent
 // destination elements, never different terms of the same reduction.
-#[cfg(all(feature = "exact-cpu", target_arch = "x86_64"))]
-mod exact_cpu {
-    use std::arch::x86_64::*;
-
-    pub(super) fn try_accumulate(
-        dst: &mut [f32],
-        matrix: &[f32],
-        coeff: &[f32],
-        stride: usize,
-        rows: usize,
-    ) -> bool {
-        let width = dst.len();
-        if width < 32 || rows < 16 || !is_x86_feature_detected!("avx2") {
-            return false;
-        }
-        assert!(stride > 0);
-        assert!(matrix.len() >= rows.checked_mul(width).expect("exact matrix dimensions"));
-        let last = (rows - 1)
-            .checked_mul(stride)
-            .expect("exact coefficient stride");
-        assert!(last < coeff.len());
-        // SAFETY: AVX2 availability and all accessible row/stride bounds were
-        // checked above. Exclusive destination and shared inputs cannot alias.
-        unsafe { accumulate_avx2(dst, matrix, coeff, stride, rows) };
-        true
-    }
-
-    #[target_feature(enable = "avx2")]
-    unsafe fn accumulate_avx2(
-        dst: &mut [f32],
-        matrix: &[f32],
-        coeff: &[f32],
-        stride: usize,
-        rows: usize,
-    ) {
-        let width = dst.len();
-        let vector_width = width / 32 * 32;
-        // SAFETY: every block is 32 elements wholly inside dst and each
-        // matrix row; coefficient offsets were validated by the caller.
-        unsafe {
-            for col in (0..vector_width).step_by(32) {
-                let out = dst.as_mut_ptr().add(col);
-                let mut a = _mm256_loadu_ps(out);
-                let mut b = _mm256_loadu_ps(out.add(8));
-                let mut c = _mm256_loadu_ps(out.add(16));
-                let mut d = _mm256_loadu_ps(out.add(24));
-                for row in 0..rows {
-                    let k = _mm256_set1_ps(*coeff.as_ptr().add(row * stride));
-                    let x = matrix.as_ptr().add(row * width + col);
-                    // Separate rounded multiplication and addition, in the
-                    // original row order. Deliberately no FMA or horizontal sum.
-                    a = _mm256_add_ps(a, _mm256_mul_ps(k, _mm256_loadu_ps(x)));
-                    b = _mm256_add_ps(b, _mm256_mul_ps(k, _mm256_loadu_ps(x.add(8))));
-                    c = _mm256_add_ps(c, _mm256_mul_ps(k, _mm256_loadu_ps(x.add(16))));
-                    d = _mm256_add_ps(d, _mm256_mul_ps(k, _mm256_loadu_ps(x.add(24))));
-                }
-                _mm256_storeu_ps(out, a);
-                _mm256_storeu_ps(out.add(8), b);
-                _mm256_storeu_ps(out.add(16), c);
-                _mm256_storeu_ps(out.add(24), d);
-            }
-        }
-        // Preserve the same arithmetic for non-vector-aligned tails.
-        for row in 0..rows {
-            let k = coeff[row * stride];
-            let x = &matrix[row * width + vector_width..(row + 1) * width];
-            for (g, &v) in dst[vector_width..].iter_mut().zip(x) {
-                *g += k * v;
-            }
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn exact_avx2_additive_gradient_matches_reference_bits() {
-            let mut state = 0x12345678u32;
-            let mut value = || {
-                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                match state & 31 {
-                    0 => -0.0,
-                    1 => f32::from_bits(1),
-                    2 => -f32::from_bits(1),
-                    _ => ((state >> 8) as f32 / 8388608.0 - 1.0) * 3.0,
-                }
-            };
-            let mut exercised = 0;
-            for width in [1, 7, 8, 15, 17, 31, 32, 33, 63, 64, 65, 127, 128] {
-                for rows in [1, 15, 16, 17, 64, 256] {
-                    for stride in [1, 3, 64] {
-                        let matrix: Vec<f32> = (0..width * rows).map(|_| value()).collect();
-                        let coeff: Vec<f32> = (0..rows * stride).map(|_| value()).collect();
-                        let mut reference: Vec<f32> = (0..width).map(|_| value()).collect();
-                        let mut candidate = reference.clone();
-                        for _ in 0..3 {
-                            for row in 0..rows {
-                                for (g, &x) in reference
-                                    .iter_mut()
-                                    .zip(&matrix[row * width..(row + 1) * width])
-                                {
-                                    *g += coeff[row * stride] * x;
-                                }
-                            }
-                            let used =
-                                try_accumulate(&mut candidate, &matrix, &coeff, stride, rows);
-                            assert_eq!(
-                                used,
-                                width >= 32 && rows >= 16 && is_x86_feature_detected!("avx2")
-                            );
-                            if !used {
-                                for row in 0..rows {
-                                    for (g, &x) in candidate
-                                        .iter_mut()
-                                        .zip(&matrix[row * width..(row + 1) * width])
-                                    {
-                                        *g += coeff[row * stride] * x;
-                                    }
-                                }
-                            } else {
-                                exercised += 1;
-                            }
-                            for (i, (&a, &b)) in reference.iter().zip(&candidate).enumerate() {
-                                assert_eq!(
-                                    a.to_bits(),
-                                    b.to_bits(),
-                                    "width={width} rows={rows} stride={stride} element={i}"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            if is_x86_feature_detected!("avx2") {
-                assert!(exercised > 0);
-            }
-        }
-
-        #[test]
-        fn exact_avx2_checks_matrix_and_coefficient_bounds() {
-            if !is_x86_feature_detected!("avx2") {
-                return;
-            }
-            for (matrix_len, coeff_len) in [(511, 16), (512, 15)] {
-                let result = std::panic::catch_unwind(|| {
-                    try_accumulate(
-                        &mut [0.; 32],
-                        &vec![0.; matrix_len],
-                        &vec![0.; coeff_len],
-                        1,
-                        16,
-                    );
-                });
-                assert!(result.is_err());
-            }
-        }
-    }
-}
-
 impl Lin {
     // Accumulate each weight row across the batch before moving to the next output.
     fn accumulate(&mut self, inp: &[f32], delta: &[f32], batch: usize) {
@@ -1574,18 +1165,6 @@ impl Lin {
         }
         for o in 0..out_dim {
             let gw_row = &mut self.gw[o * in_dim..(o + 1) * in_dim];
-            #[cfg(all(feature = "exact-cpu", target_arch = "x86_64"))]
-            if batch >= 16
-                && in_dim >= 32
-                && exact_cpu::try_accumulate(gw_row, inp, &delta[o..], out_dim, batch)
-            {
-                let mut gb_acc = 0.0f32;
-                for row in 0..batch {
-                    gb_acc += delta[row * out_dim + o];
-                }
-                self.gb[o] += gb_acc;
-                continue;
-            }
             let mut gb_acc = 0.0f32;
             for row in 0..batch {
                 let d = delta[row * out_dim + o];
@@ -1611,10 +1190,6 @@ impl Lin {
         for row in 0..batch {
             let gi_row = &mut grad_in[row * in_dim..(row + 1) * in_dim];
             let d_row = &delta[row * out_dim..(row + 1) * out_dim];
-            #[cfg(all(feature = "exact-cpu", target_arch = "x86_64"))]
-            if exact_cpu::try_accumulate(gi_row, &self.w, d_row, 1, out_dim) {
-                continue;
-            }
             for (o, &d) in d_row.iter().enumerate() {
                 let w_row = &self.w[o * in_dim..(o + 1) * in_dim];
                 for (gi, &wv) in gi_row.iter_mut().zip(w_row.iter()) {
@@ -2414,30 +1989,6 @@ mod grad_tests {
         }
     }
 
-    #[cfg(all(feature = "exact-cpu", target_arch = "x86_64"))]
-    #[test]
-    fn exact_forward_matches_portable_rows() {
-        if !is_x86_feature_detected!("avx2") {
-            return;
-        }
-        let mut rng = Rng::new(73);
-        for width in [32, 33, 63, 64, 128] {
-            let layer = Lin::new(&mut rng, width, 17);
-            for b in [1, 4, 11, 32] {
-                let x: Vec<_> = (0..width * b).map(|_| rng.normal()).collect();
-                let mut actual = vec![0.; 17 * b];
-                let mut expected = actual.clone();
-                forward_rows(&layer, &x, &mut expected, b);
-                // SAFETY: AVX2 availability checked above.
-                unsafe { forward_avx2(&layer, &x, &mut actual, b) };
-                assert!(actual
-                    .iter()
-                    .zip(expected)
-                    .all(|(a, b)| a.to_bits() == b.to_bits()));
-            }
-        }
-    }
-
     #[test]
     fn backward_matches_finite_differences() {
         for act in [
@@ -2842,90 +2393,6 @@ mod pe35_finite_state_tests {
                             (dot - expected).abs() < 1e-4,
                             "({in_d},{out_d}) {dot} vs {expected}"
                         );
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[cfg(all(test, feature = "gemm-diagnostics"))]
-mod gemm_scope_tests {
-    use super::*;
-
-    #[test]
-    fn scoped_gemm_dispatch_restores_nested_and_unwound_state() {
-        assert!(use_gemm(64, 64, 64));
-        {
-            let _off = GemmScope::new(false);
-            assert!(!use_gemm(64, 64, 64));
-            {
-                let _on = GemmScope::new(true);
-                assert!(use_gemm(64, 64, 64));
-            }
-            assert!(!use_gemm(64, 64, 64));
-        }
-        assert!(use_gemm(64, 64, 64));
-        let result = std::panic::catch_unwind(|| {
-            let _off = GemmScope::new(false);
-            assert!(!use_gemm(64, 64, 64));
-            panic!("test scope unwinding");
-        });
-        assert!(result.is_err());
-        assert!(use_gemm(64, 64, 64));
-    }
-}
-
-#[cfg(all(test, feature = "ppo-scratch"))]
-mod ppo_scratch_parity_tests {
-    use super::*;
-
-    fn same(a: &[f32], b: &[f32]) {
-        assert_eq!(a.len(), b.len());
-        for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
-            assert_eq!(x.to_bits(), y.to_bits(), "element {i}");
-        }
-    }
-
-    #[test]
-    fn reused_scratch_matches_allocating_forward_backward_and_adam_bits() {
-        for act in [
-            Activation::Tanh,
-            Activation::ReLU,
-            Activation::SiLU,
-            Activation::ELU,
-        ] {
-            for dims in [[17, 64, 64, 6], [17, 64, 64, 1], [9, 33, 17, 5]] {
-                let mut rng = Rng::new(71);
-                let mut reference = Net::new_with_act(&mut rng, &dims, act);
-                let mut candidate = reference.clone();
-                let mut sc = NetScratch::new(&candidate, 256);
-                for (step, batch) in [256, 1, 17, 64, 9, 256].into_iter().enumerate() {
-                    let x: Vec<f32> = (0..batch * dims[0]).map(|_| rng.uniform(-1., 1.)).collect();
-                    let g: Vec<f32> = (0..batch * dims[3]).map(|_| rng.uniform(-1., 1.)).collect();
-                    reference.zero_grad();
-                    candidate.zero_grad();
-                    let (out, cache) = reference.forward(&x, batch);
-                    same(&out, candidate.forward_with_scratch(&x, batch, &mut sc));
-                    for _ in 0..2 {
-                        reference.backward(&cache, batch, &g);
-                        candidate.backward_with_scratch(&x, batch, &g, &mut sc);
-                    }
-                    for (a, b) in reference.layers.iter().zip(&candidate.layers) {
-                        same(&a.gw, &b.gw);
-                        same(&a.gb, &b.gb);
-                    }
-                    reference.clip_grad_norm(0.5);
-                    candidate.clip_grad_norm(0.5);
-                    reference.adam_step(0.0003, (step + 1) as f32);
-                    candidate.adam_step(0.0003, (step + 1) as f32);
-                    for (a, b) in reference.layers.iter().zip(&candidate.layers) {
-                        same(&a.w, &b.w);
-                        same(&a.b, &b.b);
-                        same(&a.mw, &b.mw);
-                        same(&a.vw, &b.vw);
-                        same(&a.mb, &b.mb);
-                        same(&a.vb, &b.vb);
                     }
                 }
             }

@@ -251,65 +251,12 @@ pub fn fql_actor_loss(
 }
 
 #[cfg(feature = "rl")]
-mod classic_losses;
-#[cfg(feature = "rl")]
-pub use classic_losses::{
-    c51_project, ddpg_actor_loss, ddpg_critic_loss, her_future_relabel, ppg_aux_loss,
-    qdagger_distillation_loss, rnd_prediction_loss, tqc_quantile_loss, GoalTransition,
-};
-
-#[cfg(feature = "rl")]
-mod recurrent_ppo;
-#[cfg(feature = "rl")]
-pub use recurrent_ppo::{
-    run_burn_recurrent_ppo_cartpole, run_burn_recurrent_ppo_cartpole_observed, BurnRecurrentPpo,
-    RecurrentHealth, RecurrentPpoConfig, RecurrentRollout,
-};
-
-#[cfg(feature = "rl")]
-mod ppg_backend;
-#[cfg(feature = "rl")]
-pub use ppg_backend::{
-    run_burn_ppg_cartpole, run_burn_ppg_cartpole_observed, BurnPpg, PpgBatch, PpgConfig,
-};
-
-#[cfg(feature = "rl")]
 mod tqc_backend;
 #[cfg(feature = "rl")]
 pub use tqc_backend::{
-    run_burn_tqc, run_burn_tqc_observed, truncate_quantiles, BurnTqc, TqcConfig, TqcHealth,
+    run_burn_tqc, run_burn_tqc_observed, tqc_quantile_loss, truncate_quantiles, BurnTqc, TqcConfig,
+    TqcHealth,
 };
-
-#[cfg(feature = "rl")]
-mod her_backend;
-#[cfg(feature = "rl")]
-pub use her_backend::{
-    run_burn_her_ddpg, run_burn_her_ddpg_observed, GoalEnv, GoalState, GoalStep, HerConfig,
-    HerReplay,
-};
-
-#[cfg(feature = "rl")]
-mod rnd_backend;
-#[cfg(feature = "rl")]
-pub use rnd_backend::{
-    run_burn_rnd_ppo, run_burn_rnd_ppo_observed, BurnRnd, RndHealth, RndPpoConfig,
-};
-#[cfg(feature = "rl")]
-mod qdagger_backend;
-#[cfg(feature = "rl")]
-pub use qdagger_backend::{
-    run_burn_qdagger_cartpole, run_burn_qdagger_cartpole_observed, BurnQdagger, QdaggerConfig,
-};
-
-#[cfg(feature = "rl")]
-mod c51_backend;
-#[cfg(feature = "rl")]
-pub use c51_backend::{run_burn_c51_cartpole, run_burn_c51_cartpole_observed, BurnC51, C51Config};
-
-#[cfg(feature = "rl")]
-mod ddpg_backend;
-#[cfg(feature = "rl")]
-pub use ddpg_backend::{run_burn_ddpg, run_burn_ddpg_observed, BurnDdpg, DdpgHealth};
 
 #[cfg(feature = "rl")]
 mod ppo_backend;
@@ -433,8 +380,6 @@ fn replay_requires_an_attainable_update() {
                 );
             };
         }
-        check!(C51Config);
-        check!(QdaggerConfig);
         check!(TqcConfig);
     }
 }

@@ -9,7 +9,7 @@ mod batching;
 mod ddim;
 pub use batching::*;
 #[cfg(feature = "diffusion")]
-pub use ddim::Ddim;
+pub use ddim::{ddim_step, Ddim};
 
 use std::io;
 use std::path::Path;

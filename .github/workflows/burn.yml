@@ -27,5 +27,5 @@ jobs:
           key: burn-checks
       - run: cargo clippy --locked -p gen-burn --features rl,cpu --all-targets -- -D warnings
       - run: cargo test --locked -p gen-burn --features rl,cpu --all-targets
-      - run: cargo run --locked -p gen-burn --features cpu --example burn_lab -- cpu
+      - run: cargo run --locked --release -p gen-burn --features rl,cpu --example burn_rl_bench -- flex ppo
       - run: cargo check --locked -p gen-burn --features rl,cpu,wgpu,vulkan --all-targets

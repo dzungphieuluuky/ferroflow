@@ -1,19 +1,74 @@
 //! Truncated Quantile Critics (TQC): Burn reparameterized stochastic actor,
 //! independent distributional critics and target-truncated entropy Bellman
 //! backups. Training is invoked explicitly on the approved remote host.
-use crate::{
-    ddpg_backend::Network,
-    fpo_backend::{read, upload},
-    tqc_quantile_loss,
-};
+use crate::fpo_backend::{import_linear, read, upload};
 use burn::{
+    nn::Linear,
     optim::{AdamConfig, GradientsParams, ModuleOptimizer},
     prelude::*,
+    tensor::activation::relu,
 };
 use ferroflow::{
     env::{Env, Rng},
+    mlp::{Activation, Net},
     replay::{ReplayBatch, ReplayBuffer},
 };
+
+#[derive(Module, Debug)]
+pub(crate) struct Network {
+    pub(crate) layers: Vec<Linear>,
+}
+
+impl Network {
+    pub(crate) fn new(rng: &mut Rng, dims: &[usize], device: &Device) -> Self {
+        let net = Net::new_with_act(rng, dims, Activation::ReLU);
+        Self {
+            layers: net
+                .layers
+                .iter()
+                .map(|l| import_linear(l, device))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn forward(&self, mut x: Tensor<2>) -> Tensor<2> {
+        let (last, hidden) = self.layers.split_last().expect("at least one layer");
+        for layer in hidden {
+            x = relu(layer.forward(x));
+        }
+        last.forward(x)
+    }
+
+    pub(crate) fn polyak_from(&mut self, online: &Self, tau: f32) {
+        assert!(tau.is_finite() && (0.0..=1.0).contains(&tau));
+        assert_eq!(self.layers.len(), online.layers.len());
+        for (dst, src) in self.layers.iter_mut().zip(&online.layers) {
+            let next = src.weight.val().detach();
+            dst.weight = dst
+                .weight
+                .clone()
+                .map(|x| (x * (1. - tau) + next * tau).detach());
+            let next_b = src.bias.as_ref().expect("bias").val().detach();
+            let bias = dst.bias.take().expect("bias");
+            dst.bias = Some(bias.map(|x| (x * (1. - tau) + next_b * tau).detach()));
+        }
+    }
+}
+
+pub fn tqc_quantile_loss(current: Tensor<2>, target_quantiles: Tensor<2>, kappa: f32) -> Tensor<1> {
+    let [batch, n] = current.dims();
+    let [tb, m] = target_quantiles.dims();
+    assert!(batch > 0 && n > 0 && m > 0 && tb == batch);
+    assert!(kappa.is_finite() && kappa > 0.);
+    let d = target_quantiles.detach().reshape([batch, 1, m]) - current.reshape([batch, n, 1]);
+    let abs = d.clone().abs();
+    let small = abs.clone().clamp_max(kappa);
+    let huber = small.clone().square() * 0.5 + (abs - small) * kappa;
+    let taus: Vec<f32> = (0..n).map(|i| (i as f32 + 0.5) / n as f32).collect();
+    let tau = Tensor::from_data(TensorData::new(taus, [1, n, 1]), &huber.device());
+    let negative: Tensor<3> = (d.detach().sign().neg() + 1.0) * 0.5;
+    ((tau - negative).abs() * huber / kappa).mean()
+}
 
 #[derive(Clone, Debug)]
 pub struct TqcConfig {

@@ -224,7 +224,7 @@ fn mixed_ddim_levels_match_serial_updates() {
         e.submit(tag as u64, &[0.2], &[0.5], indices.len()).unwrap();
         for (i, &j) in indices.iter().enumerate() {
             let prev = indices.get(i + 1).map_or(1., |&k| schedule[k]);
-            gen_samplers::ddim_step(
+            ferroflow_runtime::ddim_step(
                 &mut expected[tag..=tag],
                 &[0.2 + (std::f32::consts::TAU * (j as f32 / schedule.len() as f32)).sin()],
                 schedule[j],
