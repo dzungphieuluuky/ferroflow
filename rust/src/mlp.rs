@@ -235,8 +235,8 @@ fn adam_constants(lr: f32, t: f32) -> (f32, f32) {
     (lr * bc2_sqrt / bc1, eps * bc2_sqrt)
 }
 
-/// Fused gradient scaling + Adam update + gradient zeroing in a single memory pass.
-fn adam_apply_scaled_zero(
+#[inline(always)]
+fn adam_apply_scaled_zero_inner(
     p: &mut [f32],
     g: &mut [f32],
     m: &mut [f32],
@@ -263,9 +263,62 @@ fn adam_apply_scaled_zero(
     }
 }
 
-/// Fused Adam update + gradient zeroing + Polyak target blending in a single pass.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn adam_apply_scaled_zero_avx512(
+    p: &mut [f32],
+    g: &mut [f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    scale: f32,
+    step_lr: f32,
+    eps_hat: f32,
+) {
+    adam_apply_scaled_zero_inner(p, g, m, v, scale, step_lr, eps_hat);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn adam_apply_scaled_zero_avx2(
+    p: &mut [f32],
+    g: &mut [f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    scale: f32,
+    step_lr: f32,
+    eps_hat: f32,
+) {
+    adam_apply_scaled_zero_inner(p, g, m, v, scale, step_lr, eps_hat);
+}
+
+/// Fused gradient scaling + Adam update + gradient zeroing in a single memory pass.
+fn adam_apply_scaled_zero(
+    p: &mut [f32],
+    g: &mut [f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    scale: f32,
+    step_lr: f32,
+    eps_hat: f32,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx512f") {
+        // SAFETY: guarded by runtime CPU feature detection; inner body is safe Rust.
+        unsafe { adam_apply_scaled_zero_avx512(p, g, m, v, scale, step_lr, eps_hat) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: guarded by runtime CPU feature detection; inner body is safe Rust.
+        unsafe { adam_apply_scaled_zero_avx2(p, g, m, v, scale, step_lr, eps_hat) };
+        return;
+    }
+    adam_apply_scaled_zero_inner(p, g, m, v, scale, step_lr, eps_hat);
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn adam_apply_zero_polyak(
+fn adam_apply_zero_polyak_inner(
     p: &mut [f32],
     target: &mut [f32],
     g: &mut [f32],
@@ -295,6 +348,65 @@ fn adam_apply_zero_polyak(
         *pi = np;
         *ti = keep * *ti + tau * np;
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn adam_apply_zero_polyak_avx512(
+    p: &mut [f32],
+    target: &mut [f32],
+    g: &mut [f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    step_lr: f32,
+    eps_hat: f32,
+    tau: f32,
+) {
+    adam_apply_zero_polyak_inner(p, target, g, m, v, step_lr, eps_hat, tau);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn adam_apply_zero_polyak_avx2(
+    p: &mut [f32],
+    target: &mut [f32],
+    g: &mut [f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    step_lr: f32,
+    eps_hat: f32,
+    tau: f32,
+) {
+    adam_apply_zero_polyak_inner(p, target, g, m, v, step_lr, eps_hat, tau);
+}
+
+/// Fused Adam update + gradient zeroing + Polyak target blending in a single pass.
+#[allow(clippy::too_many_arguments)]
+fn adam_apply_zero_polyak(
+    p: &mut [f32],
+    target: &mut [f32],
+    g: &mut [f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    step_lr: f32,
+    eps_hat: f32,
+    tau: f32,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx512f") {
+        // SAFETY: guarded by runtime CPU feature detection; inner body is safe Rust.
+        unsafe { adam_apply_zero_polyak_avx512(p, target, g, m, v, step_lr, eps_hat, tau) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: guarded by runtime CPU feature detection; inner body is safe Rust.
+        unsafe { adam_apply_zero_polyak_avx2(p, target, g, m, v, step_lr, eps_hat, tau) };
+        return;
+    }
+    adam_apply_zero_polyak_inner(p, target, g, m, v, step_lr, eps_hat, tau);
 }
 
 fn adam_apply(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], lr: f32, t: f32) {
@@ -467,37 +579,22 @@ impl LayerNorm {
         }
     }
 
-    /// Fused LayerNorm + Activation in-place (single pass after mean/var for inference).
+    /// Fused LayerNorm + Activation in-place (runtime-dispatched AVX-512 / AVX2+FMA).
     #[inline]
     pub fn forward_act_inplace(&self, x: &mut [f32], act: Activation, batch: usize) {
-        #[inline(always)]
-        fn run(ln: &LayerNorm, x: &mut [f32], batch: usize, f: impl Fn(f32) -> f32) {
-            let d = ln.dim;
-            let inv_d = 1.0 / d as f32;
-            for row in 0..batch {
-                let s = &mut x[row * d..(row + 1) * d];
-                let mean: f32 = s.iter().copied().sum::<f32>() * inv_d;
-                let var: f32 = s
-                    .iter()
-                    .map(|&v| {
-                        let diff = v - mean;
-                        diff * diff
-                    })
-                    .sum::<f32>()
-                    * inv_d;
-                let inv_std = 1.0 / (var + LN_EPS).sqrt();
-                for ((sv, &gv), &bv) in s.iter_mut().zip(&ln.g).zip(&ln.b) {
-                    let y = gv * ((*sv - mean) * inv_std) + bv;
-                    *sv = f(y);
-                }
-            }
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx512f") {
+            // SAFETY: guarded by runtime CPU feature detection.
+            unsafe { ln_forward_act_inplace_avx512(self, x, act, batch) };
+            return;
         }
-        match act {
-            Activation::ELU => run(self, x, batch, elu_scalar),
-            Activation::Tanh => run(self, x, batch, fast_tanh),
-            Activation::ReLU => run(self, x, batch, |z| z.max(0.0)),
-            Activation::SiLU => run(self, x, batch, |z| z / (1.0 + (-z).exp())),
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: guarded by runtime CPU feature detection.
+            unsafe { ln_forward_act_inplace_avx2(self, x, act, batch) };
+            return;
         }
+        ln_forward_act_inplace_inner(self, x, act, batch);
     }
 
     /// Fused LayerNorm + Activation writing normalized cache + post-activation in one pass.
@@ -511,61 +608,26 @@ impl LayerNorm {
         act: Activation,
         batch: usize,
     ) {
-        #[inline(always)]
-        fn run(
-            ln: &LayerNorm,
-            pre: &mut [f32],
-            post: &mut [f32],
-            x_hat_out: &mut [f32],
-            inv_std_out: &mut [f32],
-            batch: usize,
-            f: impl Fn(f32) -> f32,
-        ) {
-            let d = ln.dim;
-            let inv_d = 1.0 / d as f32;
-            for (row, inv_slot) in inv_std_out.iter_mut().enumerate().take(batch) {
-                let s = &mut pre[row * d..(row + 1) * d];
-                let p_row = &mut post[row * d..(row + 1) * d];
-                let xh_row = &mut x_hat_out[row * d..(row + 1) * d];
-                let mean: f32 = s.iter().copied().sum::<f32>() * inv_d;
-                let var: f32 = s
-                    .iter()
-                    .map(|&v| {
-                        let diff = v - mean;
-                        diff * diff
-                    })
-                    .sum::<f32>()
-                    * inv_d;
-                let inv_std = 1.0 / (var + LN_EPS).sqrt();
-                *inv_slot = inv_std;
-                for ((((sv, pv), xhv), &gv), &bv) in s
-                    .iter_mut()
-                    .zip(p_row.iter_mut())
-                    .zip(xh_row.iter_mut())
-                    .zip(&ln.g)
-                    .zip(&ln.b)
-                {
-                    let xh = (*sv - mean) * inv_std;
-                    *xhv = xh;
-                    let y = gv * xh + bv;
-                    *sv = y;
-                    *pv = f(y);
-                }
-            }
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx512f") {
+            // SAFETY: guarded by runtime CPU feature detection.
+            unsafe {
+                ln_forward_act_cached_avx512(self, pre, post, x_hat_out, inv_std_out, act, batch)
+            };
+            return;
         }
-        match act {
-            Activation::ELU => run(self, pre, post, x_hat_out, inv_std_out, batch, elu_scalar),
-            Activation::Tanh => run(self, pre, post, x_hat_out, inv_std_out, batch, fast_tanh),
-            Activation::ReLU => run(self, pre, post, x_hat_out, inv_std_out, batch, |z| {
-                z.max(0.0)
-            }),
-            Activation::SiLU => run(self, pre, post, x_hat_out, inv_std_out, batch, |z| {
-                z / (1.0 + (-z).exp())
-            }),
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: guarded by runtime CPU feature detection.
+            unsafe {
+                ln_forward_act_cached_avx2(self, pre, post, x_hat_out, inv_std_out, act, batch)
+            };
+            return;
         }
+        ln_forward_act_cached_inner(self, pre, post, x_hat_out, inv_std_out, act, batch);
     }
 
-    /// Fused Activation-backward + LayerNorm-backward in-place (eliminates one full `(B, D)` pass).
+    /// Fused Activation-backward + LayerNorm-backward in-place (runtime-dispatched AVX-512 / AVX2+FMA).
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn backward_act_inplace<const PARAMETERS: bool>(
@@ -578,78 +640,316 @@ impl LayerNorm {
         act: Activation,
         batch: usize,
     ) {
-        #[inline(always)]
-        #[allow(clippy::too_many_arguments)]
-        fn run<const PARAMETERS: bool>(
-            ln: &mut LayerNorm,
-            grad: &mut [f32],
-            pre: &[f32],
-            post: &[f32],
-            x_hat: &[f32],
-            inv_std: &[f32],
-            batch: usize,
-            df: impl Fn(f32, f32) -> f32,
-        ) {
-            let d = ln.dim;
-            let inv_d = 1.0 / d as f32;
-            for (row, &r) in inv_std.iter().enumerate().take(batch) {
-                let base = row * d;
-                let dy = &mut grad[base..base + d];
-                let pre_row = &pre[base..base + d];
-                let post_row = &post[base..base + d];
-                let xh = &x_hat[base..base + d];
-                let mut sum_dxh = 0.0f32;
-                let mut sum_dxh_xh = 0.0f32;
-                for j in 0..d {
-                    let g_out = dy[j] * df(pre_row[j], post_row[j]);
-                    if PARAMETERS {
-                        ln.gg[j] += g_out * xh[j];
-                        ln.gb[j] += g_out;
-                    }
-                    let dxh = g_out * ln.g[j];
-                    dy[j] = dxh;
-                    sum_dxh += dxh;
-                    sum_dxh_xh += dxh * xh[j];
-                }
-                let m1 = sum_dxh * inv_d;
-                let m2 = sum_dxh_xh * inv_d;
-                for (dyv, &xhv) in dy.iter_mut().zip(xh) {
-                    *dyv = r * (*dyv - m1 - xhv * m2);
-                }
-            }
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx512f") {
+            // SAFETY: guarded by runtime CPU feature detection.
+            unsafe {
+                ln_backward_act_inplace_avx512::<PARAMETERS>(
+                    self, grad, pre, post, x_hat, inv_std, act, batch,
+                )
+            };
+            return;
         }
-        match act {
-            Activation::ELU => {
-                run::<PARAMETERS>(self, grad, pre, post, x_hat, inv_std, batch, |z, y| {
-                    if z > 0.0 {
-                        1.0
-                    } else {
-                        y + 1.0
-                    }
-                })
-            }
-            Activation::Tanh => {
-                run::<PARAMETERS>(self, grad, pre, post, x_hat, inv_std, batch, |_, y| {
-                    1.0 - y * y
-                })
-            }
-            Activation::ReLU => {
-                run::<PARAMETERS>(self, grad, pre, post, x_hat, inv_std, batch, |z, _| {
-                    if z > 0.0 {
-                        1.0
-                    } else {
-                        0.0
-                    }
-                })
-            }
-            Activation::SiLU => {
-                run::<PARAMETERS>(self, grad, pre, post, x_hat, inv_std, batch, |z, y| {
-                    let s = 1.0 / (1.0 + (-z).exp());
-                    s + y * (1.0 - s)
-                })
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: guarded by runtime CPU feature detection.
+            unsafe {
+                ln_backward_act_inplace_avx2::<PARAMETERS>(
+                    self, grad, pre, post, x_hat, inv_std, act, batch,
+                )
+            };
+            return;
+        }
+        ln_backward_act_inplace_inner::<PARAMETERS>(
+            self, grad, pre, post, x_hat, inv_std, act, batch,
+        );
+    }
+}
+
+/// 4-way ILP unrolled sum to break serial FP32 add dependency chains.
+#[inline(always)]
+fn sum_4way(s: &[f32]) -> f32 {
+    let mut a = [0.0f32; 4];
+    let (chunks, rem) = s.as_chunks::<4>();
+    for c in chunks {
+        a[0] += c[0];
+        a[1] += c[1];
+        a[2] += c[2];
+        a[3] += c[3];
+    }
+    let mut sum = (a[0] + a[1]) + (a[2] + a[3]);
+    for &v in rem {
+        sum += v;
+    }
+    sum
+}
+
+/// 4-way ILP unrolled centered variance sum.
+#[inline(always)]
+fn var_4way(s: &[f32], mean: f32) -> f32 {
+    let mut a = [0.0f32; 4];
+    let (chunks, rem) = s.as_chunks::<4>();
+    for c in chunks {
+        let d0 = c[0] - mean;
+        let d1 = c[1] - mean;
+        let d2 = c[2] - mean;
+        let d3 = c[3] - mean;
+        a[0] += d0 * d0;
+        a[1] += d1 * d1;
+        a[2] += d2 * d2;
+        a[3] += d3 * d3;
+    }
+    let mut sum = (a[0] + a[1]) + (a[2] + a[3]);
+    for &v in rem {
+        let d = v - mean;
+        sum += d * d;
+    }
+    sum
+}
+
+#[inline(always)]
+fn ln_forward_act_inplace_inner(ln: &LayerNorm, x: &mut [f32], act: Activation, batch: usize) {
+    #[inline(always)]
+    fn run(ln: &LayerNorm, x: &mut [f32], batch: usize, f: impl Fn(f32) -> f32) {
+        let d = ln.dim;
+        let inv_d = 1.0 / d as f32;
+        for row in 0..batch {
+            let s = &mut x[row * d..(row + 1) * d];
+            let mean = sum_4way(s) * inv_d;
+            let var = var_4way(s, mean) * inv_d;
+            let inv_std = 1.0 / (var + LN_EPS).sqrt();
+            for ((sv, &gv), &bv) in s.iter_mut().zip(&ln.g).zip(&ln.b) {
+                let y = gv * ((*sv - mean) * inv_std) + bv;
+                *sv = f(y);
             }
         }
     }
+    match act {
+        Activation::ELU => run(ln, x, batch, elu_scalar),
+        Activation::Tanh => run(ln, x, batch, fast_tanh),
+        Activation::ReLU => run(ln, x, batch, |z| z.max(0.0)),
+        Activation::SiLU => run(ln, x, batch, |z| z / (1.0 + (-z).exp())),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn ln_forward_act_inplace_avx512(
+    ln: &LayerNorm,
+    x: &mut [f32],
+    act: Activation,
+    batch: usize,
+) {
+    ln_forward_act_inplace_inner(ln, x, act, batch);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn ln_forward_act_inplace_avx2(
+    ln: &LayerNorm,
+    x: &mut [f32],
+    act: Activation,
+    batch: usize,
+) {
+    ln_forward_act_inplace_inner(ln, x, act, batch);
+}
+
+#[inline(always)]
+fn ln_forward_act_cached_inner(
+    ln: &LayerNorm,
+    pre: &mut [f32],
+    post: &mut [f32],
+    x_hat_out: &mut [f32],
+    inv_std_out: &mut [f32],
+    act: Activation,
+    batch: usize,
+) {
+    #[inline(always)]
+    fn run(
+        ln: &LayerNorm,
+        pre: &mut [f32],
+        post: &mut [f32],
+        x_hat_out: &mut [f32],
+        inv_std_out: &mut [f32],
+        batch: usize,
+        f: impl Fn(f32) -> f32,
+    ) {
+        let d = ln.dim;
+        let inv_d = 1.0 / d as f32;
+        for (row, inv_slot) in inv_std_out.iter_mut().enumerate().take(batch) {
+            let s = &mut pre[row * d..(row + 1) * d];
+            let p_row = &mut post[row * d..(row + 1) * d];
+            let xh_row = &mut x_hat_out[row * d..(row + 1) * d];
+            let mean = sum_4way(s) * inv_d;
+            let var = var_4way(s, mean) * inv_d;
+            let inv_std = 1.0 / (var + LN_EPS).sqrt();
+            *inv_slot = inv_std;
+            for ((((sv, pv), xhv), &gv), &bv) in s
+                .iter_mut()
+                .zip(p_row.iter_mut())
+                .zip(xh_row.iter_mut())
+                .zip(&ln.g)
+                .zip(&ln.b)
+            {
+                let xh = (*sv - mean) * inv_std;
+                *xhv = xh;
+                let y = gv * xh + bv;
+                *sv = y;
+                *pv = f(y);
+            }
+        }
+    }
+    match act {
+        Activation::ELU => run(ln, pre, post, x_hat_out, inv_std_out, batch, elu_scalar),
+        Activation::Tanh => run(ln, pre, post, x_hat_out, inv_std_out, batch, fast_tanh),
+        Activation::ReLU => run(ln, pre, post, x_hat_out, inv_std_out, batch, |z| z.max(0.0)),
+        Activation::SiLU => run(ln, pre, post, x_hat_out, inv_std_out, batch, |z| {
+            z / (1.0 + (-z).exp())
+        }),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn ln_forward_act_cached_avx512(
+    ln: &LayerNorm,
+    pre: &mut [f32],
+    post: &mut [f32],
+    x_hat_out: &mut [f32],
+    inv_std_out: &mut [f32],
+    act: Activation,
+    batch: usize,
+) {
+    ln_forward_act_cached_inner(ln, pre, post, x_hat_out, inv_std_out, act, batch);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn ln_forward_act_cached_avx2(
+    ln: &LayerNorm,
+    pre: &mut [f32],
+    post: &mut [f32],
+    x_hat_out: &mut [f32],
+    inv_std_out: &mut [f32],
+    act: Activation,
+    batch: usize,
+) {
+    ln_forward_act_cached_inner(ln, pre, post, x_hat_out, inv_std_out, act, batch);
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn ln_backward_act_inplace_inner<const PARAMETERS: bool>(
+    ln: &mut LayerNorm,
+    grad: &mut [f32],
+    pre: &[f32],
+    post: &[f32],
+    x_hat: &[f32],
+    inv_std: &[f32],
+    act: Activation,
+    batch: usize,
+) {
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn run<const PARAMETERS: bool>(
+        ln: &mut LayerNorm,
+        grad: &mut [f32],
+        pre: &[f32],
+        post: &[f32],
+        x_hat: &[f32],
+        inv_std: &[f32],
+        batch: usize,
+        df: impl Fn(f32, f32) -> f32,
+    ) {
+        let d = ln.dim;
+        let inv_d = 1.0 / d as f32;
+        for (row, &r) in inv_std.iter().enumerate().take(batch) {
+            let base = row * d;
+            let dy = &mut grad[base..base + d];
+            let pre_row = &pre[base..base + d];
+            let post_row = &post[base..base + d];
+            let xh = &x_hat[base..base + d];
+            let mut sum_dxh = 0.0f32;
+            let mut sum_dxh_xh = 0.0f32;
+            for j in 0..d {
+                let g_out = dy[j] * df(pre_row[j], post_row[j]);
+                if PARAMETERS {
+                    ln.gg[j] += g_out * xh[j];
+                    ln.gb[j] += g_out;
+                }
+                let dxh = g_out * ln.g[j];
+                dy[j] = dxh;
+                sum_dxh += dxh;
+                sum_dxh_xh += dxh * xh[j];
+            }
+            let m1 = sum_dxh * inv_d;
+            let m2 = sum_dxh_xh * inv_d;
+            for (dyv, &xhv) in dy.iter_mut().zip(xh) {
+                *dyv = r * (*dyv - m1 - xhv * m2);
+            }
+        }
+    }
+    match act {
+        Activation::ELU => run::<PARAMETERS>(ln, grad, pre, post, x_hat, inv_std, batch, |z, y| {
+            if z > 0.0 {
+                1.0
+            } else {
+                y + 1.0
+            }
+        }),
+        Activation::Tanh => {
+            run::<PARAMETERS>(ln, grad, pre, post, x_hat, inv_std, batch, |_, y| {
+                1.0 - y * y
+            })
+        }
+        Activation::ReLU => {
+            run::<PARAMETERS>(ln, grad, pre, post, x_hat, inv_std, batch, |z, _| {
+                if z > 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+        }
+        Activation::SiLU => {
+            run::<PARAMETERS>(ln, grad, pre, post, x_hat, inv_std, batch, |z, y| {
+                let s = 1.0 / (1.0 + (-z).exp());
+                s + y * (1.0 - s)
+            })
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn ln_backward_act_inplace_avx512<const PARAMETERS: bool>(
+    ln: &mut LayerNorm,
+    grad: &mut [f32],
+    pre: &[f32],
+    post: &[f32],
+    x_hat: &[f32],
+    inv_std: &[f32],
+    act: Activation,
+    batch: usize,
+) {
+    ln_backward_act_inplace_inner::<PARAMETERS>(ln, grad, pre, post, x_hat, inv_std, act, batch);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn ln_backward_act_inplace_avx2<const PARAMETERS: bool>(
+    ln: &mut LayerNorm,
+    grad: &mut [f32],
+    pre: &[f32],
+    post: &[f32],
+    x_hat: &[f32],
+    inv_std: &[f32],
+    act: Activation,
+    batch: usize,
+) {
+    ln_backward_act_inplace_inner::<PARAMETERS>(ln, grad, pre, post, x_hat, inv_std, act, batch);
 }
 
 /// Reusable per-layer training scratch buffers for zero-allocation forward/backward (`PE-16`).
@@ -769,6 +1069,92 @@ fn use_gemm(batch: usize, input: usize, output: usize) -> bool {
     batch >= 16 && input.saturating_mul(output) >= 1024
 }
 
+/// Register-tiled 4x32 AVX-512 SGEMM for `C[M,N] = beta*C + op(A)*B` (N multiple of 32).
+#[cfg(all(feature = "gemm", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sgemm_4x32_avx512(
+    m: usize,
+    k: usize,
+    n: usize,
+    a: &[f32],
+    transpose_a: bool,
+    b: &[f32],
+    beta: f32,
+    c: &mut [f32],
+) {
+    let mut r = 0usize;
+    while r + 4 <= m {
+        let mut j = 0usize;
+        while j < n {
+            let mut acc0 = [0.0f32; 32];
+            let mut acc1 = [0.0f32; 32];
+            let mut acc2 = [0.0f32; 32];
+            let mut acc3 = [0.0f32; 32];
+            if beta != 0.0 {
+                for t in 0..32 {
+                    acc0[t] = beta * c[r * n + j + t];
+                    acc1[t] = beta * c[(r + 1) * n + j + t];
+                    acc2[t] = beta * c[(r + 2) * n + j + t];
+                    acc3[t] = beta * c[(r + 3) * n + j + t];
+                }
+            }
+            for kk in 0..k {
+                let (a0, a1, a2, a3) = if transpose_a {
+                    let base = kk * m + r;
+                    (a[base], a[base + 1], a[base + 2], a[base + 3])
+                } else {
+                    (
+                        a[r * k + kk],
+                        a[(r + 1) * k + kk],
+                        a[(r + 2) * k + kk],
+                        a[(r + 3) * k + kk],
+                    )
+                };
+                let brow = &b[kk * n + j..kk * n + j + 32];
+                for t in 0..32 {
+                    let bv = brow[t];
+                    acc0[t] = a0.mul_add(bv, acc0[t]);
+                    acc1[t] = a1.mul_add(bv, acc1[t]);
+                    acc2[t] = a2.mul_add(bv, acc2[t]);
+                    acc3[t] = a3.mul_add(bv, acc3[t]);
+                }
+            }
+            c[r * n + j..r * n + j + 32].copy_from_slice(&acc0);
+            c[(r + 1) * n + j..(r + 1) * n + j + 32].copy_from_slice(&acc1);
+            c[(r + 2) * n + j..(r + 2) * n + j + 32].copy_from_slice(&acc2);
+            c[(r + 3) * n + j..(r + 3) * n + j + 32].copy_from_slice(&acc3);
+            j += 32;
+        }
+        r += 4;
+    }
+    while r < m {
+        let mut j = 0usize;
+        while j < n {
+            let mut acc = [0.0f32; 32];
+            if beta != 0.0 {
+                for t in 0..32 {
+                    acc[t] = beta * c[r * n + j + t];
+                }
+            }
+            for kk in 0..k {
+                let av = if transpose_a {
+                    a[kk * m + r]
+                } else {
+                    a[r * k + kk]
+                };
+                let brow = &b[kk * n + j..kk * n + j + 32];
+                for t in 0..32 {
+                    acc[t] = av.mul_add(brow[t], acc[t]);
+                }
+            }
+            c[r * n + j..r * n + j + 32].copy_from_slice(&acc);
+            j += 32;
+        }
+        r += 1;
+    }
+}
+
 /// C = op(A) * op(B) + beta * C, with contiguous row-major storage.
 /// Validate dimensions and accessible lengths before entering the unsafe library.
 #[cfg(feature = "gemm")]
@@ -788,6 +1174,12 @@ fn checked_sgemm(
     assert!(a.len() >= m.checked_mul(k).expect("GEMM A dimensions"));
     assert!(b.len() >= k.checked_mul(n).expect("GEMM B dimensions"));
     assert!(c.len() >= m.checked_mul(n).expect("GEMM C dimensions"));
+    #[cfg(target_arch = "x86_64")]
+    if !transpose_b && n.is_multiple_of(32) && is_x86_feature_detected!("avx512f") {
+        // SAFETY: guarded by runtime CPU feature detection and slice length assertions above.
+        unsafe { sgemm_4x32_avx512(m, k, n, a, transpose_a, b, beta, c) };
+        return;
+    }
     let mi = isize::try_from(m).expect("GEMM m stride");
     let ki = isize::try_from(k).expect("GEMM k stride");
     let ni = isize::try_from(n).expect("GEMM n stride");
@@ -836,6 +1228,31 @@ fn linear_forward(layer: &Lin, cur: &[f32], pre: &mut [f32], batch: usize) {
         unsafe { forward_avx2(layer, cur, pre, batch) };
         return;
     }
+    #[cfg(all(not(feature = "exact-cpu"), target_arch = "x86_64"))]
+    if layer.in_dim >= 16 {
+        if is_x86_feature_detected!("avx512f") {
+            // SAFETY: guarded by runtime CPU feature detection.
+            unsafe { forward_avx512(layer, cur, pre, batch) };
+            return;
+        }
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: guarded by runtime CPU feature detection.
+            unsafe { forward_avx2_fma(layer, cur, pre, batch) };
+            return;
+        }
+    }
+    forward_rows(layer, cur, pre, batch);
+}
+
+#[cfg(all(not(feature = "exact-cpu"), target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn forward_avx512(layer: &Lin, cur: &[f32], pre: &mut [f32], batch: usize) {
+    forward_rows(layer, cur, pre, batch);
+}
+
+#[cfg(all(not(feature = "exact-cpu"), target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn forward_avx2_fma(layer: &Lin, cur: &[f32], pre: &mut [f32], batch: usize) {
     forward_rows(layer, cur, pre, batch);
 }
 
@@ -900,10 +1317,12 @@ fn fast_exp_neg(x: f32) -> f32 {
 
 #[inline(always)]
 fn elu_scalar(z: f32) -> f32 {
+    // Branchless predication: safe for all z, lowers to vcmpltps + vblendvps under AVX2/AVX-512.
+    let neg = fast_exp_neg(z.min(0.0)) - 1.0;
     if z > 0.0 {
         z
     } else {
-        fast_exp_neg(z) - 1.0
+        neg
     }
 }
 

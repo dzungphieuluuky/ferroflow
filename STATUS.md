@@ -341,3 +341,18 @@ ACCEPT for W1 cache-line speedup, zero-alloc scratch memory pooling, and correct
   - Enabled `ppo-scratch` in `default` features (`default = ["ppo-scratch"]`, keeping `--no-default-features` green) so PPO minibatches run zero-alloc by default (`200k` HalfCheetah `7.26s`, bit-identical return `578.1`).
   - Added pre-packed `ReplayBatch::sa` (`[obs | act]`) populated directly inside `ReplayBuffer::sample_into`, and persistent `[NetScratch; 2]` + `next_sa` + `grads` buffers inside `TwinQ` (`SAC 8k` HalfCheetah `27.58s → 27.36s`, bit-identical return `-270.5`; SGEMM now dominates >90% of wall time).
 - **Tests**: `fmt`, strict `clippy` (default, `mujoco,gemm`, `--no-default-features`), `--workspace`, `mujoco` (79/79), and `gen-burn --features cpu,rl` all passed. Roll back with `git revert <PE-66-commit>`.
+
+### PE-67 Runtime AVX-512F / AVX2+FMA SIMD, 4x32 register-tiled SGEMM, 4-way ILP LayerNorm, and branchless ELU (perf/PE-67-simd-avx-ilp-branchless)
+
+ACCEPT for multi-algorithm end-to-end CPU speedup and correctness (EXP-063). Bprev `176539a`.
+- **Compute & ILP optimizations** (`rust/src/mlp.rs`):
+  - Added portable runtime-dispatched `#[target_feature(enable = "avx512f")]` / `#[target_feature(enable = "avx2,fma")]` kernels (with portable fallback on non-x86_64) for `adam_apply_scaled_zero`, `adam_apply_zero_polyak`, `LayerNorm` forward/backward, and small-batch `forward_rows`.
+  - Added 4-way ILP unrolled reductions (`sum_4way`, `var_4way`) in `LayerNorm` and branchless `elu_scalar` predication (`fast_exp_neg(z.min(0.0)) - 1.0`, lowering to `vblendvps`).
+  - Added 4×32 register-tiled AVX-512 SGEMM microkernel (`sgemm_4x32_avx512`) inside `checked_sgemm` for `nn`/`tn` backward passes (`n % 32 == 0`).
+- **Paired 5-workload CPU benchmark** (AMD Ryzen 7 PRO 7840U Zen 4, release `mujoco,gemm`, default LN+ELU, seed 1, `<= 8` cores):
+  - **PPO HalfCheetah-v4 200k**: `7.23s → 6.45s` (**1.12×**, **31.0k env-steps/s**, **2.04×** vs PE-63).
+  - **PPO Hopper-v4 200k**: `9.52s → 8.45s` (**1.13×**, **23.7k env-steps/s**).
+  - **SAC HalfCheetah-v4 8k**: `27.22s → 23.20s` (**1.17×**, **2.23×** vs PE-63).
+  - **TD3 Hopper-v4 12k**: `35.55s → 29.45s` (**1.21×**).
+  - **DQN CartPole 50k**: `3.30s → 2.33s` (**1.42×**, **21.5k env-steps/s**).
+- **Tests**: `gemm_forward_backward_adam_parity`, `layernorm_backward_matches_finite_differences`, `fused_adam_and_polyak_match_unfused`, `fmt`, strict `clippy`, `--workspace`, `mujoco`, `exact-cpu`, and `gen-burn --features cpu,rl` all passed. Roll back with `git revert <PE-67-commit>`.
