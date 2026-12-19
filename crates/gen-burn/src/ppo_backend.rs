@@ -29,6 +29,38 @@ pub struct UpdateHealth {
     pub kl: Option<f32>,
 }
 impl UpdateHealth {
+    /// Accumulate squared L2 norms of layer parameters and gradients as lazy device scalars.
+    pub(crate) fn layer_norm_sqs(
+        layers: &[Linear],
+        g: &GradientsParams,
+        device: &Device,
+    ) -> (Tensor<1>, Tensor<1>) {
+        let mut params: Option<Tensor<1>> = None;
+        let mut grads: Option<Tensor<1>> = None;
+        let add = |acc: &mut Option<Tensor<1>>, v: Tensor<1>| {
+            *acc = Some(match acc.take() {
+                Some(cur) => cur + v,
+                None => v,
+            });
+        };
+        for l in layers {
+            let b = l.bias.as_ref().unwrap();
+            add(
+                &mut params,
+                l.weight.val().detach().square().sum() + b.val().detach().square().sum(),
+            );
+            add(
+                &mut grads,
+                g.get::<2>(l.weight.id).unwrap().square().sum()
+                    + g.get::<1>(b.id).unwrap().square().sum(),
+            );
+        }
+        (
+            params.unwrap_or_else(|| Tensor::zeros([1], device)),
+            grads.unwrap_or_else(|| Tensor::zeros([1], device)),
+        )
+    }
+
     pub(crate) fn measure(
         actor: &[Linear],
         critic: &[Linear],
@@ -38,64 +70,59 @@ impl UpdateHealth {
         ratio: Tensor<2>,
         clip: f32,
     ) -> Self {
-        let norms = |layers: &[Linear]| {
-            let mut params: Option<Tensor<1>> = None;
-            let mut grads: Option<Tensor<1>> = None;
-            let add = |acc: &mut Option<Tensor<1>>, v: Tensor<1>| {
-                *acc = Some(match acc.take() {
-                    Some(cur) => cur + v,
-                    None => v,
-                });
-            };
-            for l in layers {
-                let b = l.bias.as_ref().unwrap();
-                add(
-                    &mut params,
-                    l.weight.val().detach().square().sum() + b.val().detach().square().sum(),
-                );
-                add(
-                    &mut grads,
-                    g.get::<2>(l.weight.id).unwrap().square().sum()
-                        + g.get::<1>(b.id).unwrap().square().sum(),
-                );
-            }
-            (
-                params.map_or(0., |t| t.into_scalar::<f32>().sqrt()),
-                grads.map_or(0., |t| t.into_scalar::<f32>().sqrt()),
-            )
-        };
-        let (actor_norm, actor_grad) = norms(actor);
-        let (critic_norm, critic_grad) = norms(critic);
-        let ratios = read(ratio.detach());
-        assert!(ratios.iter().all(|r| r.is_finite()));
-        let outside_clip = ratios
-            .iter()
-            .filter(|&&r| r < 1. - clip || r > 1. + clip)
-            .count() as f32
-            / ratios.len() as f32;
+        let device = pg.device();
+        let (actor_p2, actor_g2) = Self::layer_norm_sqs(actor, g, &device);
+        let (critic_p2, critic_g2) = Self::layer_norm_sqs(critic, g, &device);
+        let r = ratio.detach();
+        let outside = r
+            .clone()
+            .lower_elem(1. - clip)
+            .bool_or(r.clone().greater_elem(1. + clip))
+            .float()
+            .mean();
+        // Check finiteness of ratio via sum on device, packed into one single host readback.
+        let r_sum = r.sum();
+        let packed = read(Tensor::cat(
+            vec![
+                actor_p2.reshape([1]),
+                actor_g2.reshape([1]),
+                critic_p2.reshape([1]),
+                critic_g2.reshape([1]),
+                pg.detach().reshape([1]),
+                vf.detach().reshape([1]),
+                outside.reshape([1]),
+                r_sum.reshape([1]),
+            ],
+            0,
+        ));
+        let actor_norm = packed[0].sqrt();
+        let actor_grad = packed[1].sqrt();
+        let critic_norm = packed[2].sqrt();
+        let critic_grad = packed[3].sqrt();
         let report = Self {
-            actor: pg.into_scalar(),
-            critic: vf.into_scalar(),
+            actor: packed[4],
+            critic: packed[5],
             actor_norm,
             actor_grad,
             critic_norm,
             critic_grad,
-            outside_clip,
+            outside_clip: packed[6],
             entropy: None,
             kl: None,
         };
         assert!(
-            [
-                report.actor,
-                report.critic,
-                actor_norm,
-                actor_grad,
-                critic_norm,
-                critic_grad,
-                outside_clip
-            ]
-            .iter()
-            .all(|x| x.is_finite()),
+            packed[7].is_finite()
+                && [
+                    report.actor,
+                    report.critic,
+                    actor_norm,
+                    actor_grad,
+                    critic_norm,
+                    critic_grad,
+                    report.outside_clip
+                ]
+                .iter()
+                .all(|x| x.is_finite()),
             "nonfinite update {report:?}"
         );
         report
@@ -120,7 +147,10 @@ pub struct BurnPpoBackend {
     act_bound: Vec<f32>,
     rollout: RefCell<StdBackend>,
     dirty: std::cell::Cell<bool>,
+    record_health: bool,
     health: RefCell<Vec<UpdateHealth>>,
+    /// Reusable host staging buffer for single-transfer minibatch H2D upload.
+    stage: Vec<f32>,
 }
 impl BurnPpoBackend {
     pub fn new(rollout: StdBackend, device: &Device) -> Self {
@@ -155,8 +185,15 @@ impl BurnPpoBackend {
             act_bound,
             rollout: RefCell::new(rollout),
             dirty: std::cell::Cell::new(false),
+            record_health: true,
             health: Default::default(),
+            stage: Vec::new(),
         }
+    }
+    /// Disable per-minibatch diagnostic health readbacks so GPU updates run asynchronously without stalls.
+    pub fn without_health(mut self) -> Self {
+        self.record_health = false;
+        self
     }
     pub fn take_health(&self) -> Vec<UpdateHealth> {
         self.health.take()
@@ -241,86 +278,130 @@ impl PolicyBackend for BurnPpoBackend {
         Err(io::ErrorKind::Unsupported.into())
     }
     fn ppo_update(&mut self, batch: &PpoBatch<'_>, p: &PpoUpdateParams) -> UpdateStats {
-        let (b, a, d) = (batch.batch_size, self.act_dim(), &self.device);
-        let x = upload(batch.obs, [b, self.obs_dim()], d);
+        let (b, od, a, d) = (
+            batch.batch_size,
+            self.obs_dim(),
+            self.act_dim(),
+            &self.device,
+        );
+        // Pack [obs | act | old_logp | adv | ret | (old_val)] into ONE contiguous H2D upload
+        // instead of 6 separate GPU buffer creations per minibatch.
+        let cols = od + a + if p.clip_vloss { 4 } else { 3 };
+        self.stage.resize(b * cols, 0.0);
+        for k in 0..b {
+            let row = &mut self.stage[k * cols..(k + 1) * cols];
+            row[..od].copy_from_slice(&batch.obs[k * od..(k + 1) * od]);
+            row[od..od + a].copy_from_slice(&batch.act[k * a..(k + 1) * a]);
+            row[od + a] = batch.old_logp[k];
+            row[od + a + 1] = batch.adv[k];
+            row[od + a + 2] = batch.ret[k];
+            if p.clip_vloss {
+                row[od + a + 3] = batch.old_val[k];
+            }
+        }
+        let packed_in = upload(&self.stage[..b * cols], [b, cols], d);
+        let x = packed_in.clone().slice([0..b, 0..od]);
+        let act_t = packed_in.clone().slice([0..b, od..od + a]);
+        let old_logp_t = packed_in
+            .clone()
+            .slice([0..b, od + a..od + a + 1])
+            .reshape([b]);
+        let adv_t = packed_in
+            .clone()
+            .slice([0..b, od + a + 1..od + a + 2])
+            .reshape([b]);
+        let ret = packed_in
+            .clone()
+            .slice([0..b, od + a + 2..od + a + 3])
+            .reshape([b]);
         let ls = self.model.log_std.val();
         let mean = self.model.actor.forward(x.clone());
-        let z = (upload(batch.act, [b, a], d) - mean) / ls.clone().exp().reshape([1, a]);
+        let z = (act_t - mean) / ls.clone().exp().reshape([1, a]);
         let logp = (z.square() * (-0.5) - ls.clone().reshape([1, a]) - 0.918_938_5)
             .sum_dim(1)
             .reshape([b]);
-        let delta = crate::bounded_log_ratio(logp.clone() - upload(batch.old_logp, [b], d));
+        let delta = crate::bounded_log_ratio(logp.clone() - old_logp_t);
         let ratio = delta.clone().exp();
-        let kl = (ratio.clone() - 1. - delta).mean().into_scalar::<f32>();
-        let entropy = (ls.clone() + 1.418_938_5).sum();
+        let kl_t = (ratio.clone() - 1. - delta).mean();
+        let entropy_t = (ls.clone() + 1.418_938_5).sum();
         let pg = if p.a2c {
-            (logp * upload(batch.adv, [b], d).detach()).mean().neg()
+            (logp * adv_t.detach()).mean().neg()
         } else {
-            crate::ppo_clip_loss(ratio.clone(), upload(batch.adv, [b], d), p.clip)
+            crate::ppo_clip_loss(ratio.clone(), adv_t, p.clip)
         };
-        let cx = upload(batch.critic_obs, [b, self.critic_obs_dim()], d);
+        let cx = if std::ptr::eq(batch.critic_obs.as_ptr(), batch.obs.as_ptr())
+            && self.critic_obs_dim() == od
+        {
+            x
+        } else {
+            upload(batch.critic_obs, [b, self.critic_obs_dim()], d)
+        };
         let v = self.model.critic.forward(cx).reshape([b]);
-        let ret = upload(batch.ret, [b], d);
         let mut err = (v.clone() - ret.clone()).square();
         if p.clip_vloss {
-            let old = upload(batch.old_val, [b], d);
+            let old = packed_in.slice([0..b, od + a + 3..od + a + 4]).reshape([b]);
             let vc = old.clone() + (v - old).clamp(-p.clip, p.clip);
             err = err.max_pair((vc - ret).square());
         }
         let vf = err.mean() * 0.5;
         let critic = vf.clone() * p.vf_coef;
-        let loss = pg.clone() + critic.clone() - entropy.clone() * p.ent_coef;
+        let loss = pg.clone() + critic.clone() - entropy_t.clone() * p.ent_coef;
         let mut g = GradientsParams::from_grads(loss.backward(), &self.model);
-        let mut report = UpdateHealth::measure(
-            &self.model.actor.layers,
-            &self.model.critic.layers,
-            &g,
-            pg,
-            critic,
-            ratio.reshape([b, 1]),
-            p.clip,
-        );
+
+        // Compute gradient norm & clipping 100% on device so forward + backward + clip + Adam
+        // stay in ONE unbroken burn-fusion/GPU stream before any optional host readback.
         let id = self.model.log_std.id;
         let grad = g.remove::<1>(id).unwrap();
-        report.actor_grad = report
-            .actor_grad
-            .hypot(grad.clone().square().sum().into_scalar::<f32>().sqrt());
-        report.actor_norm = report
-            .actor_norm
-            .hypot(ls.square().sum().into_scalar::<f32>().sqrt());
-        let total = report.actor_grad.hypot(report.critic_grad);
-        let entropy = entropy.into_scalar::<f32>();
-        assert!(
-            total.is_finite()
-                && entropy.is_finite()
-                && kl.is_finite()
-                && report.actor_norm.is_finite()
-        );
-        report.entropy = Some(entropy);
-        report.kl = Some(kl);
-        let mut log = self.health.borrow_mut();
-        assert!(log.len() < 65536, "drain take_health at rollout boundaries");
-        log.push(report);
-        drop(log);
-        let scale = if p.max_grad_norm > 0. && total > p.max_grad_norm {
-            p.max_grad_norm / total
+        let (actor_p2, actor_g2, critic_p2, critic_g2, ls_g2) = if self.record_health {
+            let (ap2, ag2) = UpdateHealth::layer_norm_sqs(&self.model.actor.layers, &g, d);
+            let (cp2, cg2) = UpdateHealth::layer_norm_sqs(&self.model.critic.layers, &g, d);
+            (Some(ap2), ag2, Some(cp2), cg2, grad.clone().square().sum())
         } else {
-            1.
+            let mut g_sq = grad.clone().square().sum();
+            for l in self
+                .model
+                .actor
+                .layers
+                .iter()
+                .chain(&self.model.critic.layers)
+            {
+                let b_id = l.bias.as_ref().unwrap().id;
+                g_sq = g_sq
+                    + g.get::<2>(l.weight.id).unwrap().square().sum()
+                    + g.get::<1>(b_id).unwrap().square().sum();
+            }
+            (
+                None,
+                g_sq,
+                None,
+                Tensor::zeros([1], &grad.device()),
+                Tensor::zeros([1], &grad.device()),
+            )
         };
-        g.register(id, grad * scale);
-        for l in self
-            .model
-            .actor
-            .layers
-            .iter()
-            .chain(&self.model.critic.layers)
-        {
-            let w = l.weight.id;
-            let b = l.bias.as_ref().unwrap().id;
-            let gw = g.remove::<2>(w).unwrap();
-            let gb = g.remove::<1>(b).unwrap();
-            g.register(w, gw * scale);
-            g.register(b, gb * scale);
+        let actor_g2_total = actor_g2 + ls_g2;
+        let total_g_t = (actor_g2_total.clone() + critic_g2.clone()).sqrt();
+        if p.max_grad_norm > 0. {
+            let grad_dev = total_g_t.device();
+            let scale_t = Tensor::full([1], p.max_grad_norm, &grad_dev)
+                / total_g_t.clone().clamp_min(p.max_grad_norm);
+            let scale_2d = scale_t.clone().reshape([1, 1]);
+            g.register(id, grad * scale_t.clone());
+            for l in self
+                .model
+                .actor
+                .layers
+                .iter()
+                .chain(&self.model.critic.layers)
+            {
+                let w = l.weight.id;
+                let b = l.bias.as_ref().unwrap().id;
+                let gw = g.remove::<2>(w).unwrap();
+                let gb = g.remove::<1>(b).unwrap();
+                g.register(w, gw * scale_2d.clone());
+                g.register(b, gb * scale_t.clone());
+            }
+        } else {
+            g.register(id, grad);
         }
         self.model = self.optimizer.step(p.lr as f64, self.model.clone(), g);
         self.model.log_std = self
@@ -329,9 +410,85 @@ impl PolicyBackend for BurnPpoBackend {
             .clone()
             .map(|x| x.clamp(-4., 1.).detach().require_grad());
         self.dirty.set(true);
+
+        if !self.record_health {
+            // Zero-flush fast path: skip per-minibatch GPU->CPU stalls; sync happens at rollout boundary.
+            return UpdateStats {
+                pg_loss: 0.,
+                vf_loss: 0.,
+                approx_kl: 0.,
+                entropy: 0.,
+            };
+        }
+
+        let ls_p2 = ls.detach().square().sum();
+        let r_det = ratio.detach();
+        let outside = r_det
+            .clone()
+            .lower_elem(1. - p.clip)
+            .bool_or(r_det.clone().greater_elem(1. + p.clip))
+            .float()
+            .mean();
+        let r_sum = r_det.sum();
+        let m = read(Tensor::cat(
+            vec![
+                (actor_p2.unwrap() + ls_p2).reshape([1]),
+                actor_g2_total.reshape([1]),
+                critic_p2.unwrap().reshape([1]),
+                critic_g2.reshape([1]),
+                pg.detach().reshape([1]),
+                critic.detach().reshape([1]),
+                vf.detach().reshape([1]),
+                outside.reshape([1]),
+                kl_t.detach().reshape([1]),
+                entropy_t.detach().reshape([1]),
+                r_sum.reshape([1]),
+            ],
+            0,
+        ));
+        let actor_norm = m[0].sqrt();
+        let actor_grad = m[1].sqrt();
+        let critic_norm = m[2].sqrt();
+        let critic_grad = m[3].sqrt();
+        let (pg_loss, critic_loss, vf_loss, outside_clip, kl, entropy) =
+            (m[4], m[5], m[6], m[7], m[8], m[9]);
+        let total = actor_grad.hypot(critic_grad);
+        assert!(
+            m[10].is_finite()
+                && [
+                    pg_loss,
+                    critic_loss,
+                    vf_loss,
+                    actor_norm,
+                    actor_grad,
+                    critic_norm,
+                    critic_grad,
+                    outside_clip,
+                    kl,
+                    entropy,
+                    total
+                ]
+                .iter()
+                .all(|x| x.is_finite()),
+            "nonfinite PPO update"
+        );
+        let report = UpdateHealth {
+            actor: pg_loss,
+            critic: critic_loss,
+            actor_norm,
+            actor_grad,
+            critic_norm,
+            critic_grad,
+            outside_clip,
+            entropy: Some(entropy),
+            kl: Some(kl),
+        };
+        let mut log = self.health.borrow_mut();
+        assert!(log.len() < 65536, "drain take_health at rollout boundaries");
+        log.push(report);
         UpdateStats {
-            pg_loss: report.actor,
-            vf_loss: vf.into_scalar(),
+            pg_loss,
+            vf_loss,
             approx_kl: kl,
             entropy,
         }

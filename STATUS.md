@@ -369,3 +369,19 @@ ACCEPT for off-policy speedup, W1 pinned throughput, and correctness (EXP-064). 
   - **TD3 Hopper-v4 12k** (`[256, 256]` LN+ELU): `29.45s → 25.20s` (**1.17×** vs PE-67, **1.41×** vs PE-66's `35.55s`, bit-identical return `280.8`).
   - **PPO HalfCheetah 200k**: `6.67s` (bit-identical `1255.8`), **PPO Hopper 200k**: `8.59s` (`1100.9`), **DQN CartPole 50k**: `2.46s` (`285.4`).
 - **Tests**: `fmt`, strict `clippy`, `--workspace`, `ferroflow --features mujoco,gemm`, and `gen-burn --features cpu,rl` all passed. Roll back with `git revert <PE-68-commit>`.
+
+### PE-69 Burn/CubeCL RL pipeline optimization: flush elimination, on-device sorting/clipping, and single-transfer H2D staging (perf/PE-69-burn-rl-opt)
+
+ACCEPT for Burn Flex CPU and WGPU Radeon 780M speedup and numerical parity (EXP-065). Bprev `0ca43cc`.
+- **5-iteration benchmark-driven optimization loop** (`crates/gen-burn/src/{ppo_backend,tqc_backend,ppg_backend,recurrent_ppo}.rs`, `examples/burn_rl_bench.rs`):
+  - **Iter 1**: Collapsed 12 synchronous `.into_scalar()` / `read()` flushes in `BurnPpoBackend` and `UpdateHealth::measure` (also used by `BurnFpoBackend`) into a single batched tensor readback with on-device `outside_clip` and symmetric `obs` reuse.
+  - **Iter 2**: Moved TQC target critic quantile concatenation, sorting, and truncation 100% on-device (`all_q.sort(1).slice(...)`), cached `bound_t` on device, and collapsed 13 flushes → 1 batched 3-float readback.
+  - **Iter 3**: Packed 6–7 separate H2D `upload()` calls per minibatch into 1 contiguous H2D upload via reusable host staging buffers in `BurnPpoBackend` and `BurnTqc`.
+  - **Iter 4**: Moved gradient clipping 100% on-device in `BurnPpoBackend` (keeping forward + backward + clip + Adam in one unbroken fusion stream before end-of-step readback) and eliminated per-layer `.into_scalar()` loops in `ppg_backend.rs` and `recurrent_ppo.rs`.
+  - **Iter 5**: Added `BurnPpoBackend::without_health()` for zero-flush minibatch updates (syncing only at rollout boundaries).
+- **Cumulative benchmark delta** (`burn_rl_bench`, AMD Ryzen 7 PRO 7840U Flex CPU & Radeon 780M WGPU, release):
+  - **PPO `wgpu`**: `7,771.7 → 12,907.8 SPS` (**+66.1%** with full `UpdateHealth`) and **`16,069.1 SPS`** (**2.07×** with `without_health()`, identical return `-112.64`).
+  - **PPO `flex`**: `50,637.1 → 56,541.7 SPS` (**+11.7%**).
+  - **TQC `wgpu`**: `93.3 → 117.0–119.1 UPS` (**+27.7%**); **TQC `flex`**: `195.4 → 211.6–214.1 UPS`, `p99 9.97 ms → 5.05 ms` (**1.98× lower p99**).
+  - **FPO++ `wgpu`**: `4,438.6 → 6,139.7–6,172.4 SPS` (**+39.1%**); **FPO++ `flex`**: `10,903.3 → 11,811.2–11,898.6 SPS` (**+9.1%**).
+- **Tests**: `fmt`, strict `clippy`, `--workspace`, and `gen-burn --features rl,cpu` (all 62 tests) passed. Roll back with `git revert <PE-69-commit>`.

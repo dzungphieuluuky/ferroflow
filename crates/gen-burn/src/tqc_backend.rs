@@ -123,7 +123,7 @@ pub struct BurnTqc {
     device: Device,
     observation: usize,
     action: usize,
-    bounds: Vec<f32>,
+    bound_t: Tensor<2>,
     config: TqcConfig,
     alpha: f32,
     log_alpha: f32,
@@ -131,6 +131,8 @@ pub struct BurnTqc {
     v_alpha: f32,
     alpha_t: f32,
     target_entropy: f32,
+    /// Reusable host staging buffer for single-transfer TQC minibatch H2D upload.
+    stage: Vec<f32>,
 }
 impl BurnTqc {
     pub fn new(
@@ -175,6 +177,7 @@ impl BurnTqc {
             .collect();
         let alpha = config.entropy_alpha;
         let log_alpha = if alpha > 0. { alpha.ln() } else { -5. };
+        let bound_t = upload(&bounds, [1, action], &d).detach();
         Self {
             actor,
             critics,
@@ -184,7 +187,7 @@ impl BurnTqc {
             device: d,
             observation,
             action,
-            bounds,
+            bound_t,
             config: config.clone(),
             alpha,
             log_alpha,
@@ -192,6 +195,7 @@ impl BurnTqc {
             v_alpha: 0.,
             alpha_t: 1.,
             target_entropy: -(action as f32),
+            stage: Vec::new(),
         }
     }
     fn sampled_policy(
@@ -209,8 +213,7 @@ impl BurnTqc {
         let std = log_std.clone().exp();
         let raw = mean + std * noise.clone();
         let normalized = raw.tanh();
-        let bound = upload(&self.bounds, [1, self.action], &self.device)
-            * Tensor::ones([b, self.action], &self.device);
+        let bound = self.bound_t.clone();
         let action = normalized.clone() * bound.clone();
         let jac = (bound * (normalized.square().neg() + 1.) + 1e-6).log();
         let gaussian_lp = (noise.square() * -0.5 - log_std - 0.918_938_5).sum_dim(1);
@@ -240,9 +243,7 @@ impl BurnTqc {
                 .valid()
                 .forward(upload(observations, [b, self.observation], &self.device));
         let mean = output.slice([0..b, 0..self.action]).tanh();
-        let bound = upload(&self.bounds, [1, self.action], &self.device)
-            * Tensor::ones([b, self.action], &self.device);
-        read(mean * bound)
+        read(mean * self.bound_t.clone())
     }
     pub fn alpha(&self) -> f32 {
         self.alpha
@@ -268,50 +269,70 @@ impl BurnTqc {
             "nonfinite TQC replay batch"
         );
         let d = &self.device;
-        let x = upload(&batch.obs, [b, self.observation], d);
-        let next = upload(&batch.next_obs, [b, self.observation], d);
-        let actions = upload(&batch.act, [b, self.action], d);
-        let target_noise: Vec<f32> = (0..b * self.action).map(|_| rng.normal()).collect();
-        let target_eps = upload(&target_noise, [b, self.action], d);
+        let (od, ad) = (self.observation, self.action);
+        // Pack [obs | next_obs | act | rew | done | target_eps | actor_eps] into ONE single H2D upload
+        // (eliminates 6 separate GPU buffer creations per TQC update).
+        let cols = 2 * od + 3 * ad + 2;
+        self.stage.resize(b * cols, 0.0);
+        for k in 0..b {
+            let row = &mut self.stage[k * cols..(k + 1) * cols];
+            row[..od].copy_from_slice(&batch.obs[k * od..(k + 1) * od]);
+            row[od..2 * od].copy_from_slice(&batch.next_obs[k * od..(k + 1) * od]);
+            row[2 * od..2 * od + ad].copy_from_slice(&batch.act[k * ad..(k + 1) * ad]);
+            row[2 * od + ad] = batch.rew[k];
+            row[2 * od + ad + 1] = batch.done[k];
+            for j in 0..ad {
+                row[2 * od + ad + 2 + j] = rng.normal();
+            }
+            for j in 0..ad {
+                row[2 * od + 2 * ad + 2 + j] = rng.normal();
+            }
+        }
+        let packed = upload(&self.stage[..b * cols], [b, cols], d);
+        let x = packed.clone().slice([0..b, 0..od]);
+        let next = packed.clone().slice([0..b, od..2 * od]);
+        let actions = packed.clone().slice([0..b, 2 * od..2 * od + ad]);
+        let rew = packed.clone().slice([0..b, 2 * od + ad..2 * od + ad + 1]);
+        let not_done = packed
+            .clone()
+            .slice([0..b, 2 * od + ad + 1..2 * od + ad + 2])
+            .neg()
+            + 1.;
+        let target_eps = packed
+            .clone()
+            .slice([0..b, 2 * od + ad + 2..2 * od + 2 * ad + 2]);
+        let actor_eps = packed.slice([0..b, 2 * od + 2 * ad + 2..cols]);
         let (next_action, next_logp) =
             self.sampled_policy(&self.actor.valid(), next.clone(), target_eps);
         let next_sa = Tensor::cat(vec![next, next_action], 1);
-        let target_dist = self
-            .targets
-            .iter()
-            .map(|t| read(t.forward(next_sa.clone())))
-            .collect::<Vec<_>>();
+        // Keep all target critic quantiles + sorting + truncation 100% device-resident (0 host round-trips).
         let retained = self.config.critics * (self.config.quantiles - self.config.drop_per_critic);
-        let mut labels = Vec::with_capacity(b * retained);
-        let next_lp = read(next_logp.detach());
-        let mut pool = Vec::with_capacity(self.config.critics * self.config.quantiles);
-        for i in 0..b {
-            pool.clear();
-            for c in &target_dist {
-                pool.extend_from_slice(
-                    &c[i * self.config.quantiles..(i + 1) * self.config.quantiles],
-                );
-            }
-            sort_and_trim(&mut pool, retained);
-            labels.extend(pool.iter().map(|&z| {
-                batch.rew[i]
-                    + self.config.gamma * (1. - batch.done[i]) * (z - self.alpha * next_lp[i])
-            }));
-        }
-        let target = upload(&labels, [b, retained], d);
+        let all_q = Tensor::cat(
+            self.targets
+                .iter()
+                .map(|t| t.forward(next_sa.clone()))
+                .collect(),
+            1,
+        );
+        let sorted_q = all_q.sort(1).slice([0..b, 0..retained]);
+        let target = (rew
+            + not_done
+                * self.config.gamma
+                * (sorted_q - next_logp.detach().reshape([b, 1]) * self.alpha))
+            .detach();
         let sa = Tensor::cat(vec![x.clone(), actions], 1);
-        let mut critic_sum = 0.;
+        let mut critic_loss_acc: Option<Tensor<1>> = None;
         for (network, opt) in self.critics.iter_mut().zip(&mut self.critic_optimizers) {
             let current = network.forward(sa.clone());
             let loss = tqc_quantile_loss(current, target.clone(), 1.);
-            let loss_value = loss.clone().into_scalar::<f32>();
-            assert!(loss_value.is_finite(), "nonfinite TQC critic loss");
-            critic_sum += loss_value;
+            let ld = loss.clone().detach().reshape([1]);
+            critic_loss_acc = Some(match critic_loss_acc {
+                Some(acc) => acc + ld,
+                None => ld,
+            });
             let grad = GradientsParams::from_grads(loss.backward(), network);
             *network = opt.step(self.config.learning_rate as f64, network.clone(), grad);
         }
-        let actor_noise: Vec<f32> = (0..b * self.action).map(|_| rng.normal()).collect();
-        let actor_eps = upload(&actor_noise, [b, self.action], d);
         let (current_actions, current_lp) = self.sampled_policy(&self.actor, x.clone(), actor_eps);
         let policy_sa = Tensor::cat(vec![x, current_actions], 1);
         let q = self
@@ -321,22 +342,24 @@ impl BurnTqc {
             .reduce(|a, b| a + b)
             .expect("nonempty critics")
             / self.config.critics as f32;
-        let lp_detached = read(current_lp.clone().detach());
+        let lp_mean_t = current_lp.clone().detach().mean().reshape([1]);
         let actor_loss = (current_lp * self.alpha - q.reshape([b])).mean();
-        // Equivalent to E[alpha*logpi - mean Q], but avoids losing the
-        // action derivative through the critic (no detach on Q).
-        let actor_value = actor_loss.clone().into_scalar::<f32>();
-        assert!(actor_value.is_finite(), "nonfinite TQC actor loss");
+        let actor_loss_t = actor_loss.clone().detach().reshape([1]);
         let grad = GradientsParams::from_grads(actor_loss.backward(), &self.actor);
         self.actor =
             self.actor_optimizer
                 .step(self.config.learning_rate as f64, self.actor.clone(), grad);
+        for (target, online) in self.targets.iter_mut().zip(&self.critics) {
+            target.polyak_from(online, self.config.tau);
+        }
+        // Single batched 3-float host readback (replaces 13 synchronous flushes per TQC update).
+        let critic_mean_t = critic_loss_acc.expect("nonempty critics") / self.config.critics as f32;
+        let metrics = read(Tensor::cat(vec![critic_mean_t, actor_loss_t, lp_mean_t], 0));
+        let (critic_loss, actor_value, lp_mean) = (metrics[0], metrics[1], metrics[2]);
+        assert!(critic_loss.is_finite(), "nonfinite TQC critic loss");
+        assert!(actor_value.is_finite(), "nonfinite TQC actor loss");
         if self.config.autotune_alpha && self.config.entropy_alpha > 0. {
-            let g_la: f32 = -lp_detached
-                .iter()
-                .map(|lp| lp + self.target_entropy)
-                .sum::<f32>()
-                / b as f32;
+            let g_la = -(lp_mean + self.target_entropy);
             self.m_alpha = 0.9 * self.m_alpha + 0.1 * g_la;
             self.v_alpha = 0.999 * self.v_alpha + 0.001 * g_la * g_la;
             let bc1 = 1.0 - 0.9f32.powf(self.alpha_t);
@@ -347,12 +370,9 @@ impl BurnTqc {
             self.alpha = self.log_alpha.exp();
             self.alpha_t += 1.0;
         }
-        for (target, online) in self.targets.iter_mut().zip(&self.critics) {
-            target.polyak_from(online, self.config.tau);
-        }
         TqcHealth {
             actor_loss: actor_value,
-            critic_loss: critic_sum / self.config.critics as f32,
+            critic_loss,
             target_quantiles: retained,
         }
     }

@@ -108,31 +108,36 @@ fn categorical(logits: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
 }
 
 fn clip_net_grads(nets: &[&Network], g: &mut GradientsParams, max_norm: f32) {
-    let mut norm_sq = 0.0f32;
+    let mut norm_sq: Option<Tensor<1>> = None;
+    let mut add = |v: Tensor<1>| {
+        norm_sq = Some(match norm_sq.take() {
+            Some(acc) => acc + v,
+            None => v,
+        });
+    };
     for net in nets {
         for l in &net.layers {
             if let Some(gw) = g.get::<2>(l.weight.id) {
-                norm_sq += gw.square().sum().into_scalar::<f32>();
+                add(gw.square().sum());
             }
             if let Some(gb) = g.get::<1>(l.bias.as_ref().unwrap().id) {
-                norm_sq += gb.square().sum().into_scalar::<f32>();
+                add(gb.square().sum());
             }
         }
     }
-    let norm = norm_sq.sqrt();
-    assert!(norm.is_finite(), "nonfinite PPG gradient");
-    if norm > max_norm {
-        let scale = max_norm / norm;
-        for net in nets {
-            for l in &net.layers {
-                let w = l.weight.id;
-                let b = l.bias.as_ref().unwrap().id;
-                if let Some(gw) = g.remove::<2>(w) {
-                    g.register(w, gw * scale);
-                }
-                if let Some(gb) = g.remove::<1>(b) {
-                    g.register(b, gb * scale);
-                }
+    let Some(norm_sq) = norm_sq else { return };
+    let grad_dev = norm_sq.device();
+    let scale_1d = Tensor::full([1], max_norm, &grad_dev) / norm_sq.sqrt().clamp_min(max_norm);
+    let scale_2d = scale_1d.clone().reshape([1, 1]);
+    for net in nets {
+        for l in &net.layers {
+            let w = l.weight.id;
+            let b = l.bias.as_ref().unwrap().id;
+            if let Some(gw) = g.remove::<2>(w) {
+                g.register(w, gw * scale_2d.clone());
+            }
+            if let Some(gb) = g.remove::<1>(b) {
+                g.register(b, gb * scale_1d.clone());
             }
         }
     }

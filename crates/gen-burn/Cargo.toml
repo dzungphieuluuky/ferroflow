@@ -46,3 +46,7 @@ required-features = ["rl", "cpu"]
 [[example]]
 name = "fpo_resident_profile"
 required-features = ["rl", "cpu"]
+
+[[example]]
+name = "burn_rl_bench"
+required-features = ["rl", "cpu"]

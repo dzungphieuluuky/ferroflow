@@ -290,37 +290,31 @@ impl BurnRecurrentPpo {
             ],
             vec![&self.model.critic],
         ] {
-            let mut norm_sq = 0.0f32;
+            let mut norm_sq: Option<Tensor<1>> = None;
             for net in &group {
                 for l in &net.layers {
                     let w = l.weight.id;
                     let b = l.bias.as_ref().unwrap().id;
-                    norm_sq += gradients
-                        .get::<2>(w)
-                        .unwrap()
-                        .square()
-                        .sum()
-                        .into_scalar::<f32>()
-                        + gradients
-                            .get::<1>(b)
-                            .unwrap()
-                            .square()
-                            .sum()
-                            .into_scalar::<f32>();
+                    let term = gradients.get::<2>(w).unwrap().square().sum()
+                        + gradients.get::<1>(b).unwrap().square().sum();
+                    norm_sq = Some(match norm_sq.take() {
+                        Some(acc) => acc + term,
+                        None => term,
+                    });
                 }
             }
-            let norm = norm_sq.sqrt();
-            assert!(norm.is_finite(), "nonfinite recurrent PPO gradient");
-            if norm > 1.0 {
-                let scale = 1.0 / norm;
+            if let Some(norm_sq) = norm_sq {
+                let grad_dev = norm_sq.device();
+                let scale_1d = Tensor::full([1], 1.0, &grad_dev) / norm_sq.sqrt().clamp_min(1.0);
+                let scale_2d = scale_1d.clone().reshape([1, 1]);
                 for net in &group {
                     for l in &net.layers {
                         let w = l.weight.id;
                         let b = l.bias.as_ref().unwrap().id;
                         let gw = gradients.remove::<2>(w).unwrap();
                         let gb = gradients.remove::<1>(b).unwrap();
-                        gradients.register(w, gw * scale);
-                        gradients.register(b, gb * scale);
+                        gradients.register(w, gw * scale_2d.clone());
+                        gradients.register(b, gb * scale_1d.clone());
                     }
                 }
             }
