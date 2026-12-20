@@ -84,44 +84,6 @@ impl<'a> Collector<'a> {
         }
         self.recent.iter().sum::<f32>() / self.recent.len() as f32
     }
-    pub fn pingpong_split(&mut self) -> Option<usize> {
-        match &mut self.envs {
-            Envs::Batch(env, true) => env.pingpong_split(),
-            _ => None,
-        }
-    }
-    pub fn begin_step_half_b(&mut self, actions_b: &[f32], rng: &mut Rng) {
-        match &mut self.envs {
-            Envs::Batch(env, true) => env.begin_step_half_b(actions_b, rng),
-            _ => panic!("begin_step_half_b requires parallel VecEnv"),
-        }
-    }
-    pub fn finish_step_pingpong(&mut self, actions_a: &[f32], rng: &mut Rng) -> Vec<f32> {
-        let next = match &mut self.envs {
-            Envs::Batch(env, true) => {
-                let ((next, rewards, dones, timeouts), next_crit, trunc_crit) =
-                    env.step_half_a_and_finish_b(actions_a, rng);
-                self.rewards = rewards;
-                self.dones = dones;
-                self.timeouts = timeouts;
-                self.critic_obs = next_crit;
-                self.critic_timeouts = trunc_crit;
-                next
-            }
-            _ => panic!("finish_step_pingpong requires parallel VecEnv"),
-        };
-        for (i, ret) in self.returns.iter_mut().enumerate() {
-            *ret += self.rewards[i];
-            if self.dones[i] == 1. {
-                self.recent.push(*ret);
-                if self.recent.len() > 20 {
-                    self.recent.remove(0);
-                }
-                *ret = 0.;
-            }
-        }
-        next
-    }
     pub fn step(
         &mut self,
         actions: &[f32],

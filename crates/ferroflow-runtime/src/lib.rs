@@ -53,7 +53,6 @@ pub struct FlowInferencePolicy {
 
 /// Preallocated fixed-shape scratch buffers: 0 heap allocations per decision (`PE-21`).
 pub struct SamplerScratch {
-    max_dim: usize,
     buf_a: Vec<f32>,
     buf_b: Vec<f32>,
     cond_inp: Vec<f32>,
@@ -72,7 +71,6 @@ impl SamplerScratch {
             .unwrap_or(in_dim)
             .max(in_dim);
         Self {
-            max_dim,
             buf_a: vec![0.0; max_batch * max_dim],
             buf_b: vec![0.0; max_batch * max_dim],
             cond_inp: vec![0.0; max_batch * in_dim],
@@ -201,6 +199,21 @@ impl FlowInferencePolicy {
         }
     }
 
+    fn scratch_fits(&self, scratch: &SamplerScratch, batch: usize, input_dim: usize) -> bool {
+        let width = self
+            .layers
+            .iter()
+            .take(self.layers.len().saturating_sub(1))
+            .map(|layer| layer.out_dim)
+            .max()
+            .unwrap_or(0);
+        let fits = |len: usize, cols: usize| batch.checked_mul(cols).is_some_and(|n| n <= len);
+        fits(scratch.buf_a.len(), width)
+            && fits(scratch.buf_b.len(), width)
+            && fits(scratch.cond_inp.len(), input_dim)
+            && fits(scratch.vel.len(), self.chunk_dim)
+    }
+
     /// Zero-allocation fixed-shape Euler ODE sampling (`B >= 1`, `K = k_steps`).
     /// Writes result into `out` (`[batch * chunk_dim]`).
     pub fn sample_batch_in_place(
@@ -224,10 +237,7 @@ impl FlowInferencePolicy {
         let od = self.obs_dim;
         let in_dim = cd + TIME_DIM + od;
         assert!(
-            sc.buf_a.len() >= batch * sc.max_dim
-                && sc.buf_b.len() >= batch * sc.max_dim
-                && sc.cond_inp.len() >= batch * in_dim
-                && sc.vel.len() >= batch * cd,
+            self.scratch_fits(sc, batch, in_dim),
             "SamplerScratch too small for batch"
         );
         assert_eq!(obs.len(), batch * od, "obs slice length mismatch");
@@ -263,6 +273,9 @@ impl FlowInferencePolicy {
         }
     }
 
+    /// Rejects invalid inputs or scratch before sampling and never returns success with
+    /// nonfinite output. Treat the output as unusable if this returns an error.
+    ///
     /// Deadline-aware adaptive-K `B=1` inference (`PE-24`).
     pub fn sample_deadline_aware(
         &self,
@@ -279,13 +292,19 @@ impl FlowInferencePolicy {
         if obs.len() != self.obs_dim
             || init_noise.len() != self.chunk_dim
             || out.len() != self.chunk_dim
-            || sc.buf_a.len() < sc.max_dim
-            || sc.buf_b.len() < sc.max_dim
-            || sc.cond_inp.len() < in_dim
+            || !self.scratch_fits(sc, 1, in_dim)
         {
             return Err(EngineError::Layout);
         }
+        if !obs.iter().chain(init_noise).all(|x| x.is_finite()) {
+            return Err(EngineError::InvalidRequest);
+        }
         self.sample_batch_in_place(obs, init_noise, 1, chosen_k, out, sc);
+        if !out.iter().all(|x| x.is_finite()) {
+            return Err(EngineError::Runner(
+                "nonfinite deadline sampler output".into(),
+            ));
+        }
         let elapsed = t0.elapsed();
         Ok(InferenceDecision {
             chosen_k,
@@ -431,6 +450,70 @@ mod tests {
         std::fs::write(&bad, b"NOPE").unwrap();
         assert!(FlowInferencePolicy::load_checkpoint(&bad).is_err());
         let _ = std::fs::remove_file(&bad);
+    }
+
+    fn one_step_deadline() -> DeadlineConfig {
+        DeadlineConfig {
+            min_k: 1,
+            max_k: 1,
+            budget_us: 1_000_000,
+            step_estimate_us: 1,
+        }
+    }
+
+    #[test]
+    fn deadline_sampler_rejects_scratch_from_narrower_model() {
+        let narrow = FlowInferencePolicy::new_seeded(2, 1, 2, 7);
+        let wide = FlowInferencePolicy::new_seeded(2, 1, 128, 7);
+        let mut scratch = SamplerScratch::new(&narrow, 1);
+        let mut out = [42.0];
+        assert!(matches!(
+            wide.sample_deadline_aware(
+                &[0.0; 2],
+                &[0.0],
+                one_step_deadline(),
+                &mut out,
+                &mut scratch
+            ),
+            Err(EngineError::Layout)
+        ));
+        assert_eq!(out, [42.0]);
+    }
+
+    #[test]
+    fn deadline_sampler_rejects_nonfinite_inputs_and_outputs() {
+        let mut policy = FlowInferencePolicy::new_seeded(2, 1, 2, 7);
+        let mut scratch = SamplerScratch::new(&policy, 1);
+        let mut out = [42.0];
+        for (obs, noise) in [([f32::NAN, 0.0], [0.0]), ([0.0; 2], [f32::INFINITY])] {
+            assert!(matches!(
+                policy.sample_deadline_aware(
+                    &obs,
+                    &noise,
+                    one_step_deadline(),
+                    &mut out,
+                    &mut scratch
+                ),
+                Err(EngineError::InvalidRequest)
+            ));
+            assert_eq!(out, [42.0]);
+        }
+        policy.layers[0].w.fill(0.0);
+        policy.layers[0].b.fill(f32::MAX);
+        policy.layers[1].w.fill(2.0);
+        policy.layers[1].b.fill(0.0);
+        policy.layers[2].w.fill(1.0);
+        policy.layers[2].b.fill(0.0);
+        assert!(matches!(
+            policy.sample_deadline_aware(
+                &[0.0; 2],
+                &[0.0],
+                one_step_deadline(),
+                &mut out,
+                &mut scratch
+            ),
+            Err(EngineError::Runner(_))
+        ));
     }
 
     #[test]

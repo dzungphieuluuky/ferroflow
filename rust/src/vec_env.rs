@@ -8,6 +8,7 @@
 
 use crate::env::{Env, Rng};
 use std::cell::UnsafeCell;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -96,11 +97,17 @@ impl<T: Copy> SyncBuf<T> {
         self.0.is_empty()
     }
 
-    /// SAFETY: caller must ensure no concurrent mutable access to `range`.
+    /// SAFETY: caller must ensure no concurrent mutable access to the entire buffer.
     #[inline]
     unsafe fn as_slice(&self) -> &[T] {
-        // `UnsafeCell<T>` is `#[repr(transparent)]` with identical layout to `T`.
-        unsafe { std::slice::from_raw_parts(self.0.as_ptr() as *const T, self.0.len()) }
+        unsafe { self.range(0, self.0.len()) }
+    }
+
+    /// SAFETY: caller must ensure no concurrent mutable access to the requested range.
+    #[inline]
+    unsafe fn range(&self, start: usize, end: usize) -> &[T] {
+        debug_assert!(start <= end && end <= self.0.len());
+        unsafe { std::slice::from_raw_parts((self.0.as_ptr() as *const T).add(start), end - start) }
     }
 
     /// SAFETY: caller must ensure exclusive access to `[start..end)`.
@@ -165,12 +172,13 @@ struct SharedBuffers {
     trunc_obs: Vec<CachePadded<UnsafeCell<TruncList>>>,
     trunc_crit: Vec<CachePadded<UnsafeCell<TruncList>>>,
     has_crit: AtomicBool,
+    worker_failed: AtomicBool,
     groups: [GroupSync; 2],
     returned_envs: Mutex<EnvChunks>,
 }
 
 // SAFETY: The coordinator and workers follow a strict epoch barrier protocol:
-// 1. Coordinator mutates `actions`, `seeds`, `cmd`, `done_count` only when all workers are quiescent.
+// 1. For each group, the coordinator mutates `actions`, `seeds`, `cmd`, `done_count` only when its workers are quiescent.
 // 2. Coordinator publishes work via `epoch.store(next, Release)`.
 // 3. Each worker `w` waits for `epoch.load(Acquire) == next`, then writes ONLY to its disjoint
 //    `[start..end)` slice of `next_obs`, `rewards`, `dones`, `next_crit` and its private
@@ -190,6 +198,7 @@ struct VecEnvPool {
     /// Number of background workers in Half A (`mid_w - 1`) and Half B (`n_workers - mid_w`).
     bg_counts: [usize; 2],
     epoch: [u64; 2],
+    half_b_pending: bool,
 }
 
 /// Execute `CMD_RESET` or `CMD_STEP` for worker `w`'s disjoint `[start_env..start_env + envs.len())` slice.
@@ -205,7 +214,7 @@ unsafe fn run_chunk(
 ) {
     let end_env = start_env + envs.len();
     unsafe {
-        let seed = sh.seeds.as_slice()[w];
+        let seed = sh.seeds.range(w, w + 1)[0];
         let mut crng = Rng::new(seed);
         let obs_chunk = sh.next_obs.range_mut(start_env * sh.od, end_env * sh.od);
         let crit_chunk = if !sh.next_crit.is_empty() {
@@ -225,7 +234,8 @@ unsafe fn run_chunk(
                 }
             }
         } else if cmd == CMD_STEP {
-            let act_all = sh.actions.as_slice();
+            // Do not borrow the other half: the coordinator may still be writing it.
+            let act_chunk = sh.actions.range(start_env * sh.ad, end_env * sh.ad);
             let rew_chunk = sh.rewards.range_mut(start_env, end_env);
             let done_chunk = sh.dones.range_mut(start_env, end_env);
             let t_obs = &mut *sh.trunc_obs[w].0.get();
@@ -234,7 +244,7 @@ unsafe fn run_chunk(
             t_crit.clear();
             for (i, e) in envs.iter_mut().enumerate() {
                 let g = start_env + i;
-                let a = &act_all[g * sh.ad..(g + 1) * sh.ad];
+                let a = &act_chunk[i * sh.ad..(i + 1) * sh.ad];
                 let slot = &mut obs_chunk[i * sh.od..(i + 1) * sh.od];
                 let (rew, term, trunc) = e.step_ex_into(a, slot);
                 let done = term || trunc;
@@ -306,6 +316,7 @@ impl VecEnvPool {
                 .map(|_| CachePadded(UnsafeCell::new(Vec::new())))
                 .collect(),
             has_crit: AtomicBool::new(false),
+            worker_failed: AtomicBool::new(false),
             groups: [GroupSync::new(), GroupSync::new()],
             returned_envs: Mutex::new((0..n_workers).map(|_| None).collect()),
         });
@@ -356,9 +367,13 @@ impl VecEnvPool {
                     }
                     // SAFETY: epoch Acquire establishes happens-before from coordinator writes;
                     // worker `w` accesses only its disjoint `[start_env..start_env+len)` slice.
-                    unsafe {
+                    let result = catch_unwind(AssertUnwindSafe(|| unsafe {
                         run_chunk(&sh, w, start_env, &mut my_envs, cmd);
+                    }));
+                    if result.is_err() {
+                        sh.worker_failed.store(true, Ordering::Release);
                     }
+                    // A failed epoch still completes. Stay alive to acknowledge shutdown.
                     gs.done_count.fetch_add(1, Ordering::Release);
                 }
             });
@@ -372,11 +387,56 @@ impl VecEnvPool {
             split_env,
             bg_counts,
             epoch: [0, 0],
+            half_b_pending: false,
         }
+    }
+
+    fn assert_healthy(&self) {
+        assert!(
+            !self.shared.worker_failed.load(Ordering::Acquire),
+            "VecEnv simulator panicked; discard the pool"
+        );
+    }
+
+    fn assert_idle(&self) {
+        assert!(!self.half_b_pending, "VecEnv Half B is already in flight");
+        self.assert_healthy();
+    }
+
+    fn wait_group(&self, group: usize) {
+        while self.shared.groups[group].done_count.load(Ordering::Acquire) < self.bg_counts[group] {
+            std::hint::spin_loop();
+        }
+    }
+
+    fn run_inline(&mut self, cmd: u8) -> std::thread::Result<()> {
+        catch_unwind(AssertUnwindSafe(|| unsafe {
+            // Epochs have been published. Chunk 0 borrows only its own lanes.
+            run_chunk(&self.shared, 0, 0, &mut self.local_envs, cmd);
+        }))
+    }
+
+    fn finish_epoch(&mut self, inline: std::thread::Result<()>) {
+        self.wait_group(0);
+        self.wait_group(1);
+        self.half_b_pending = false;
+        if let Err(cause) = inline {
+            self.shared.worker_failed.store(true, Ordering::Release);
+            resume_unwind(cause);
+        }
+        self.assert_healthy();
     }
 
     #[inline]
     fn dispatch(&mut self, cmd: u8, rng: Option<&mut Rng>) {
+        if cmd == CMD_SHUTDOWN {
+            if self.half_b_pending {
+                self.wait_group(1);
+                self.half_b_pending = false;
+            }
+        } else {
+            self.assert_idle();
+        }
         if let Some(r) = rng {
             // SAFETY: all workers are quiescent before epoch increment.
             unsafe {
@@ -399,23 +459,20 @@ impl VecEnvPool {
                 }
             }
         }
-        if cmd != CMD_SHUTDOWN {
-            // Run chunk 0 inline on the coordinator thread while background workers run chunks 1..
-            // SAFETY: chunk 0 is disjoint from chunks 1.. and seeds/actions were written above.
-            unsafe {
-                run_chunk(&self.shared, 0, 0, &mut self.local_envs, cmd);
-            }
-        }
-        for g in 0..2 {
-            while self.shared.groups[g].done_count.load(Ordering::Acquire) < self.bg_counts[g] {
-                std::hint::spin_loop();
-            }
+        if cmd == CMD_SHUTDOWN {
+            self.wait_group(0);
+            self.wait_group(1);
+        } else {
+            let inline = self.run_inline(cmd);
+            self.finish_epoch(inline);
         }
     }
 
     /// Non-blocking launch of Half B (`split_env..n_envs`) on background workers while the
     /// coordinator runs policy inference on Half A (`0..split_env`).
     fn begin_step_half_b(&mut self, actions_b: &[f32], rng: &mut Rng) {
+        self.assert_idle();
+        assert!(self.bg_counts[1] > 0, "VecEnv has no Half B worker");
         let ad = self.shared.ad;
         let start = self.split_env * ad;
         let end = start + actions_b.len();
@@ -434,6 +491,7 @@ impl VecEnvPool {
             }
         }
         self.shared.has_crit.store(false, Ordering::Relaxed);
+        self.half_b_pending = true;
         let gs = &self.shared.groups[1];
         gs.cmd.store(CMD_STEP, Ordering::Relaxed);
         gs.done_count.store(0, Ordering::Relaxed);
@@ -450,6 +508,7 @@ impl VecEnvPool {
     /// Launch Half A (`0..split_env`), run chunk 0 inline, wait for both Half A and Half B,
     /// and collect the full-batch outputs.
     fn step_half_a_and_finish_b(&mut self, actions_a: &[f32], rng: &mut Rng) -> StepBatchCritic {
+        assert!(self.half_b_pending, "VecEnv Half B was not started");
         let ad = self.shared.ad;
         let end = self.split_env * ad;
         // SAFETY: Half A workers are quiescent before epoch[0] is incremented; Half B touches only [split_env..n).
@@ -473,15 +532,8 @@ impl VecEnvPool {
                 gs0.park_cv.notify_all();
             }
         }
-        // SAFETY: chunk 0 is disjoint from all other workers.
-        unsafe {
-            run_chunk(&self.shared, 0, 0, &mut self.local_envs, CMD_STEP);
-        }
-        for g in 0..2 {
-            while self.shared.groups[g].done_count.load(Ordering::Acquire) < self.bg_counts[g] {
-                std::hint::spin_loop();
-            }
-        }
+        let inline = self.run_inline(CMD_STEP);
+        self.finish_epoch(inline);
         self.collect_step_outputs()
     }
 
@@ -528,6 +580,7 @@ impl VecEnvPool {
         out_rew: &mut [f32],
         out_done: &mut [f32],
     ) {
+        self.assert_idle();
         // SAFETY: all workers are quiescent before dispatch and after dispatch returns.
         unsafe {
             self.shared.actions.all_mut().copy_from_slice(actions);
@@ -541,6 +594,7 @@ impl VecEnvPool {
     }
 
     fn step_batch(&mut self, actions: &[f32], rng: &mut Rng) -> StepBatchCritic {
+        self.assert_idle();
         // SAFETY: all workers are quiescent before dispatch and after dispatch returns.
         unsafe {
             self.shared.actions.all_mut().copy_from_slice(actions);
@@ -631,7 +685,8 @@ impl VecEnv {
     }
 
     fn ensure_inline(&mut self) -> &mut Vec<Box<dyn Env>> {
-        if matches!(self.storage, EnvStorage::Pooled(_)) {
+        if let EnvStorage::Pooled(pool) = &self.storage {
+            pool.assert_idle();
             let old = std::mem::replace(&mut self.storage, EnvStorage::Inline(Vec::new()));
             if let EnvStorage::Pooled(pool) = old {
                 self.storage = EnvStorage::Inline(pool.into_envs());
@@ -1001,6 +1056,91 @@ pub(crate) mod tests {
         let (sps, ms) = bench_batch_par(pendulums(4, 200), 20, 5);
         assert!(sps > 0.0);
         assert!(ms > 0.0);
+    }
+
+    #[test]
+    fn split_phase_rejects_out_of_order_calls_and_keeps_valid_step() {
+        let mut pool = VecEnvPool::new(pendulums(4, 200), 3, 3, 1, 2);
+        assert!(pool.bg_counts[1] > 0);
+        let mut rng = Rng::new(77);
+        let _ = pool.reset_all(&mut rng);
+        let a = [0.1; 2];
+        let b = [0.2; 2];
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            pool.step_half_a_and_finish_b(&a, &mut rng)
+        }))
+        .is_err());
+        pool.begin_step_half_b(&b, &mut rng);
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            pool.begin_step_half_b(&b, &mut rng)
+        }))
+        .is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| { pool.reset_all(&mut rng) })).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            pool.step_batch(&[0.0; 4], &mut rng)
+        }))
+        .is_err());
+        let ((observations, rewards, _, _), _, _) = pool.step_half_a_and_finish_b(&a, &mut rng);
+        assert_eq!((observations.len(), rewards.len()), (12, 4));
+        assert!(observations.iter().chain(&rewards).all(|x| x.is_finite()));
+        let _ = pool.step_batch(&[0.0; 4], &mut rng);
+        // Drop must also drain a just-started Half B without corrupting the epoch.
+        pool.begin_step_half_b(&b, &mut rng);
+        drop(pool);
+    }
+
+    struct PanicStep(bool);
+    impl Env for PanicStep {
+        fn obs_dim(&self) -> usize {
+            1
+        }
+        fn act_dim(&self) -> usize {
+            1
+        }
+        fn act_bound(&self) -> Vec<f32> {
+            vec![1.0]
+        }
+        fn reset(&mut self, _: &mut Rng) -> Vec<f32> {
+            vec![0.0]
+        }
+        fn step(&mut self, _: &[f32]) -> (Vec<f32>, f32, bool) {
+            assert!(!self.0, "injected simulator panic");
+            (vec![1.0], 1.0, false)
+        }
+    }
+
+    #[test]
+    fn simulator_panics_finish_epoch_and_do_not_hang_shutdown() {
+        for (bad_lane, split) in [(2, false), (2, true), (0, false), (0, true)] {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let join = std::thread::spawn(move || {
+                let envs = (0..4)
+                    .map(|i| Box::new(PanicStep(i == bad_lane)) as Box<dyn Env>)
+                    .collect();
+                let mut pool = VecEnvPool::new(envs, 1, 1, 1, 2);
+                let mut rng = Rng::new(7);
+                let _ = pool.reset_all(&mut rng);
+                let failed = catch_unwind(AssertUnwindSafe(|| {
+                    if split {
+                        pool.begin_step_half_b(&[0.0; 2], &mut rng);
+                        pool.step_half_a_and_finish_b(&[0.0; 2], &mut rng)
+                    } else {
+                        pool.step_batch(&[0.0; 4], &mut rng)
+                    }
+                }))
+                .is_err();
+                let poisoned = catch_unwind(AssertUnwindSafe(|| pool.reset_all(&mut rng))).is_err();
+                drop(pool);
+                tx.send((failed, poisoned)).unwrap();
+            });
+            assert_eq!(
+                rx.recv_timeout(std::time::Duration::from_secs(3))
+                    .expect("VecEnv step or shutdown hung"),
+                (true, true),
+                "panic at lane {bad_lane}, split={split}"
+            );
+            join.join().unwrap();
+        }
     }
 
     #[test]
