@@ -16,7 +16,8 @@ Companion runtime crate: `ferroflow-runtime`.
 - `src/mlp.rs` - hand-written MLP (`Tanh` / `ReLU` / `SiLU`), 8-wide SIMD dot products, 4-row blocked matmul, Padé `[7/6]` `fast_tanh`, stack-buffered `forward_eval`, Adam.
 - `src/backend.rs` - `PolicyBackend` trait decoupling PPO from the NN/optimizer implementation, plus `StdBackend`.
 - `src/replay.rs` - flat ring-buffer `ReplayBuffer` for off-policy algorithms.
-- `src/checkpoint.rs` - binary checkpoint save/load (weights, Adam moments, `adam_t`).
+- `src/checkpoint.rs` - binary checkpoint save/load (weights, Adam moments, `adam_t`, optional actor and critic observation statistics). FFCK v4 checkpoints without statistics still load. Older readers reject the optional `NORM` extension.
+- `src/storage.rs` - shared `RolloutCore` with separate PPO and FPO buffers. GAE uses final values for time limits and stops recursion at either episode boundary.
 - `src/ppo.rs` - PPO (single-env & `VecEnv`, truncation bootstrapping, running return norm, `target_kl` early stopping, generic over `PolicyBackend`).
 - `src/dqn.rs` - DQN (discrete control, CartPole).
 - `src/td3.rs` - TD3 (twin Q critics, target policy smoothing, delayed actor updates).

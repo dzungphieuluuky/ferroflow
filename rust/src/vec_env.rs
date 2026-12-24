@@ -30,12 +30,6 @@ impl StepBatch<'_> {
             truncated: self.truncated[i],
         }
     }
-    pub(crate) fn write_dones(&self, out: &mut [f32]) {
-        assert_eq!(out.len(), self.obs.batch_size);
-        for (i, d) in out.iter_mut().enumerate() {
-            *d = f32::from(self.termination(i).is_done());
-        }
-    }
 }
 
 type EnvChunks = Vec<Option<Vec<Box<dyn Env>>>>;

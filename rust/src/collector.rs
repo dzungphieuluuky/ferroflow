@@ -153,8 +153,8 @@ mod tests {
                 assert_eq!(x.obs.actor, [0.]);
                 assert_eq!(x.obs.critic.unwrap(), [42.]);
             }
-            left.push_vector(&prev, &[0.5], &x);
-            right.push_vector(&prev, &[0.5], &y);
+            left.push_batch(&prev, &[0.5], &x);
+            right.push_batch(&prev, &[0.5], &y);
             let l = left.sample(1, &mut ra);
             let r = right.sample(1, &mut rb);
             assert_eq!(l.done, r.done);

@@ -430,3 +430,21 @@ cargo check -p gen-burn --features rl,cpu --all-targets
 cargo test -p gen-burn --features rl,cpu --test loops tqc_loop
 ```
 Correctness only. No standalone training, GPU, sanitizer or throughput runs. Roll back with `git revert <PE-74-commit>`.
+
+### PE-75 — Rollout storage and normalization (EXP-069 accepted)
+Bprev c3177b6337b62d3fad8504d65a47d141f043e8e3, EXP-068. W0/W1 deterministic fixtures. Backend-owned moments and explicit ending flags should preserve policy outputs and GAE. Target maximum absolute error ≤ 1e-6 across mixed GAE, exact checkpoint outputs, typed replay, PPO/FPO and Burn CPU tests.
+
+Bprev returned value 0.2655302 for a raw observation whose normalized reference was -0.4454815. The policy now matches the reference exactly before and after FFCK reload. Actor and privileged critic Welford statistics are stored in an optional v4 NORM extension. Pre-extension files remain readable. Older loaders reject files containing NORM. PPO and FPO use the inputs recorded at collection time for updates. Mixed termination, truncation and simultaneous flags matched the reward-adjusted GAE reference within 1e-6. DQN preserved index 16777217 with zero packed-row capacity.
+
+On AMD Ryzen 7 PRO 7840U, Linux 7.0.0-48-generic x86_64, rustc 1.100.1, 129 workspace and 34 optional tests passed. Logs in `artifacts/runs/pe75/{workspace,optional}.log`. Reproduce with
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+export MUJOCO_DOWNLOAD_DIR="$PWD/.mujoco-dl" LD_LIBRARY_PATH="$PWD/.mujoco-dl/mujoco-3.17.0/lib"
+cargo test -p ferroflow --features mujoco --example w7_ppo
+cargo test -p ferroflow --no-default-features --lib raw_observations_roundtrip
+cargo clippy -p gen-burn --features rl,cpu --all-targets -- -D warnings
+cargo test -p gen-burn --features rl,cpu
+```
+Correctness only. No standalone training, GPU, sanitizer or throughput runs. Roll back with `git revert <PE-75-commit>` and keep a pre-extension checkpoint for older readers.

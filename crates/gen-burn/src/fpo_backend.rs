@@ -218,6 +218,7 @@ fn clip_joint(model: &ActorCritic, grads: &mut GradientsParams, max_norm: f32) {
 /// substituting another objective. Model parameters and Adam state persist on
 /// the selected device. The shared native collector owns CPU environment state.
 pub struct BurnFpoBackend {
+    norm: Option<ferroflow::env::ObsNormalizer>,
     model: ActorCritic,
     optimizer: ModuleOptimizer,
     device: Device,
@@ -262,6 +263,7 @@ impl BurnFpoBackend {
             train_device,
             od,
             ad,
+            norm: None,
             batched_rollout: false,
             inference: None,
             resident_updates: false,
@@ -393,6 +395,12 @@ impl BurnFpoBackend {
     }
 }
 impl FpoBackend for BurnFpoBackend {
+    fn normalizer(&self) -> Option<&ferroflow::env::ObsNormalizer> {
+        self.norm.as_ref()
+    }
+    fn observe(&mut self, raw: &[f32], batch: usize, enabled: bool, out: &mut [f32]) {
+        ferroflow::env::ObsNormalizer::observe(&mut self.norm, enabled, raw, batch, out);
+    }
     fn begin_rollout(&mut self) {
         assert!(
             self.resident.is_none(),
@@ -422,7 +430,7 @@ impl FpoBackend for BurnFpoBackend {
             valid = self.model.valid();
             &valid
         };
-        let obs = upload(observations, [batch, self.od], &self.device);
+        let obs = upload(&self.input(observations), [batch, self.od], &self.device);
         let z = Tensor::from_data(TensorData::new(noise, [batch, 1, self.ad]), &self.device);
         let actions = model
             .actor
@@ -439,10 +447,10 @@ impl FpoBackend for BurnFpoBackend {
         }
         (actions, values)
     }
-    fn bootstrap_timeouts(&self, timeouts: &[(usize, Vec<f32>)], rewards: &mut [f32], gamma: f32) {
+    fn timeout_values(&self, timeouts: &[(usize, &[f32])], out: &mut [f32]) {
         if !self.batched_rollout {
             for (i, last) in timeouts {
-                rewards[*i] += gamma * self.values(last, 1)[0];
+                out[*i] = self.values(last, 1)[0];
             }
             return;
         }
@@ -451,14 +459,14 @@ impl FpoBackend for BurnFpoBackend {
         }
         let mut obs = Vec::with_capacity(timeouts.len() * self.od);
         for (i, last) in timeouts {
-            assert!(*i < rewards.len());
+            assert!(*i < out.len());
             assert_eq!(last.len(), self.od);
             obs.extend_from_slice(last);
         }
         let values = self.values(&obs, timeouts.len());
         assert_eq!(values.len(), timeouts.len());
         for ((i, _), v) in timeouts.iter().zip(values) {
-            rewards[*i] += gamma * v;
+            out[*i] = v;
         }
     }
     fn deferred_cfm_batch_size(&self, cfg: &Config) -> Option<usize> {
@@ -478,7 +486,7 @@ impl FpoBackend for BurnFpoBackend {
             valid = self.model.actor.valid();
             &valid
         };
-        let obs = upload(observations, [batch, self.od], &self.device);
+        let obs = upload(&self.input(observations), [batch, self.od], &self.device);
         let noise = Tensor::from_data(TensorData::new(noise, [batch, 1, self.ad]), &self.device);
         read(actor.sample_from_noise(&obs, noise, steps))
     }
@@ -490,9 +498,13 @@ impl FpoBackend for BurnFpoBackend {
             valid = self.model.critic.valid();
             &valid
         };
-        read(critic.forward(upload(observations, [batch, self.od], &self.device)))
+        read(critic.forward(upload(
+            &self.input(observations),
+            [batch, self.od],
+            &self.device,
+        )))
     }
-    fn cfm_losses(&self, cfg: &Config, samples: FpoSamples<'_>, frozen: bool) -> Vec<f32> {
+    fn cfm_losses_prepared(&self, cfg: &Config, samples: FpoSamples<'_>, frozen: bool) -> Vec<f32> {
         assert!(
             cfg.fpo_pp && !frozen,
             "Burn RL backend supports cached FPO++ targets only"
@@ -556,7 +568,7 @@ impl FpoBackend for BurnFpoBackend {
     fn finish_updates(&mut self) {
         self.resident = None;
     }
-    fn update(&mut self, cfg: &Config, batch: FpoBatch<'_>, lr: f32) {
+    fn update_prepared(&mut self, cfg: &Config, batch: FpoBatch<'_>, lr: f32) {
         assert!(
             self.resident.is_none(),
             "host update while resident rollout is active"
@@ -818,12 +830,13 @@ mod tests {
                 tol,
                 "pe37_combined_value",
             );
-            let timeouts = [(3, data(od, case + 3)), (0, data(od, case + 4))];
+            let rows = [data(od, case + 3), data(od, case + 4)];
+            let timeouts = [(3, rows[0].as_slice()), (0, rows[1].as_slice())];
             for subset in [&timeouts[..0], &timeouts[..1], &timeouts[..]] {
                 let mut a = [0.1, 0.2, 0.3, 0.4];
                 let mut c = a;
-                reference.bootstrap_timeouts(subset, &mut a, 0.99);
-                candidate.bootstrap_timeouts(subset, &mut c, 0.99);
+                reference.timeout_values(subset, &mut a);
+                candidate.timeout_values(subset, &mut c);
                 compare(&a, &c, tol, "pe37_timeout");
                 assert_eq!(a[1].to_bits(), c[1].to_bits());
                 assert_eq!(a[2].to_bits(), c[2].to_bits());

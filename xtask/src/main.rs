@@ -6,7 +6,7 @@ use ferroflow::backend::{PolicyBackend, PpoBatch, PpoUpdateParams, StdBackend};
 use ferroflow::env::{Env, Pendulum, Rng};
 use ferroflow::fpo::VelocityNet;
 use ferroflow::gen_policy::{FlowPolicy, FlowTrainScratch};
-use ferroflow::storage::{RolloutShape, TrajectoryStorage};
+use ferroflow::storage::{RolloutCore, RolloutShape};
 use ferroflow::telemetry::proc_rss_kb;
 use ferroflow::vec_env::{ActionBatch, VecEnv};
 use ferroflow_runtime::{FlowInferencePolicy, SamplerScratch};
@@ -207,15 +207,15 @@ fn bench_w0(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
         .and_then(|v| v.parse().ok())
         .unwrap_or(0.95);
     let mut rng = Rng::new(seed);
-    let mut st = TrajectoryStorage::new(RolloutShape::new(t, n, od, ad).unwrap());
+    let mut st = RolloutCore::new(RolloutShape::new(t, n, od, ad).unwrap(), None);
     for v in st.rew.iter_mut() {
         *v = rng.uniform(-1.0, 1.0);
     }
     for v in st.val.iter_mut() {
         *v = rng.uniform(-1.0, 1.0);
     }
-    for (i, d) in st.done.iter_mut().enumerate() {
-        *d = if i % 64 == 63 { 1.0 } else { 0.0 };
+    for (i, d) in st.terminated.iter_mut().enumerate() {
+        *d = i % 64 == 63;
     }
     let last_vals = vec![0.0f32; n];
 

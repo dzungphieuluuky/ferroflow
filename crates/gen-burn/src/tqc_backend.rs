@@ -468,7 +468,7 @@ pub fn run_burn_tqc_observed(
             learner.actions(&obs, &mut rng)
         };
         let transition = rollout.step(ActionBatch::Continuous(&actions), &mut rng);
-        replay.push_vector(&obs, &actions, &transition);
+        replay.push_batch(&obs, &actions, &transition);
         obs.copy_from_slice(transition.obs.actor);
         if step >= cfg.learning_starts && replay.len() >= cfg.batch_size {
             let batch = replay.sample(cfg.batch_size, &mut rng);

@@ -168,13 +168,40 @@ pub trait Env: Send {
 /// Update during training collection; freeze (call `normalize` only) during evaluation.
 #[derive(Clone, Debug)]
 pub struct ObsNormalizer {
-    mean: Vec<f64>,
-    m2: Vec<f64>,
-    count: f64,
-    clip: f32,
+    pub(crate) mean: Vec<f64>,
+    pub(crate) m2: Vec<f64>,
+    pub(crate) count: f64,
+    pub(crate) clip: f32,
 }
 
 impl ObsNormalizer {
+    pub fn apply<'a>(norm: Option<&Self>, raw: &'a [f32]) -> std::borrow::Cow<'a, [f32]> {
+        match norm {
+            Some(n) => n.normalize(raw).into(),
+            None => raw.into(),
+        }
+    }
+
+    /// Keep restored moments active when resuming without a new normalization flag.
+    pub fn observe(
+        slot: &mut Option<Self>,
+        enabled: bool,
+        raw: &[f32],
+        batch: usize,
+        out: &mut [f32],
+    ) {
+        if enabled && slot.is_none() {
+            *slot = Some(Self::new(raw.len() / batch));
+        }
+        if let Some(n) = slot {
+            assert_eq!(raw.len(), batch * n.obs_dim());
+            n.update(raw);
+            n.normalize_into(raw, out);
+        } else {
+            out.copy_from_slice(raw);
+        }
+    }
+
     pub fn new(obs_dim: usize) -> Self {
         assert!(obs_dim > 0, "ObsNormalizer requires positive obs_dim");
         Self {

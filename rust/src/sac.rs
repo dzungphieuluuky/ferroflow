@@ -208,7 +208,7 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
             sample_actor(&actor, &obs, n_envs, &bound, &mut rng).action
         };
         let transition = rollout.step(ActionBatch::Continuous(&actions), &mut rng);
-        rb.push_vector(&obs, &actions, &transition);
+        rb.push_batch(&obs, &actions, &transition);
         obs.copy_from_slice(transition.obs.actor);
         // Scalar sampling uses replacement even if there are fewer rows than a batch.
         if global >= cfg.learning_starts && (single || rb.len() >= cfg.batch_size) {

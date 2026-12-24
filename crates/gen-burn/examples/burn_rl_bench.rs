@@ -102,7 +102,7 @@ fn bench_tqc(dev_name: &str, device: &Device) {
     for _ in 0..1024 {
         let act = vec![rng.uniform(-2.0, 2.0)];
         let transition = rollout.step(ActionBatch::Continuous(&act), &mut rng);
-        rb.push_vector(&obs, &act, &transition);
+        rb.push_batch(&obs, &act, &transition);
         obs.copy_from_slice(transition.obs.actor);
     }
     let mut batch = ferroflow::replay::ReplayBatch::with_capacity(cfg.batch_size, 3, 1);

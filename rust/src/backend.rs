@@ -3,8 +3,9 @@
 //! `ActorCritic` MLP; future GPU backends (Burn, candle, wgpu) implement this
 //! same trait as a drop-in replacement.
 
-use crate::env::Rng;
+use crate::env::{ObsBatch, ObsMut, ObsNormalizer, Rng};
 use crate::mlp::ActorCritic;
+use std::borrow::Cow;
 use std::io;
 use std::path::Path;
 
@@ -25,6 +26,7 @@ pub(crate) fn ppo_surrogate(log_ratio: f32, adv: f32, clip: f32) -> (f32, f32, f
     (-raw.min(clipped), grad, (ratio - 1.) - delta)
 }
 
+#[derive(Clone, Copy)]
 pub struct PpoBatch<'a> {
     pub batch_size: usize,
     pub obs: &'a [f32],
@@ -85,10 +87,37 @@ pub trait PolicyBackend {
     }
     fn value(&self, obs: &[f32]) -> f32;
     fn value_batch(&self, obs: &[f32], batch: usize) -> Vec<f32>;
-    fn ppo_update(&mut self, batch: &PpoBatch<'_>, params: &PpoUpdateParams) -> UpdateStats;
+    /// Raw external batches use the current moments. Rollouts retain their collection-time inputs.
+    fn ppo_update(&mut self, batch: &PpoBatch<'_>, params: &PpoUpdateParams) -> UpdateStats {
+        let (obs, critic_obs) = self.inputs(batch.obs, batch.critic_obs);
+        self.ppo_update_prepared(
+            &PpoBatch {
+                obs: &obs,
+                critic_obs: &critic_obs,
+                ..*batch
+            },
+            params,
+        )
+    }
+    fn ppo_update_prepared(
+        &mut self,
+        batch: &PpoBatch<'_>,
+        params: &PpoUpdateParams,
+    ) -> UpdateStats;
+    fn inputs<'a>(&self, actor: &'a [f32], critic: &'a [f32]) -> (Cow<'a, [f32]>, Cow<'a, [f32]>) {
+        (actor.into(), critic.into())
+    }
     fn log_std_mean(&self) -> f32;
-    fn sync_obs_norm(&mut self, _norm: &crate::env::ObsNormalizer) {}
-    fn sync_critic_obs_norm(&mut self, _norm: &crate::env::ObsNormalizer) {}
+    fn observe(&mut self, raw: ObsBatch<'_>, enabled: bool, out: ObsMut<'_>) {
+        assert!(
+            !enabled,
+            "backend does not support observation normalization"
+        );
+        out.actor.copy_from_slice(raw.actor);
+        if let Some(co) = raw.critic {
+            out.critic.unwrap().copy_from_slice(co);
+        }
+    }
     fn save_checkpoint(&self, path: &Path) -> io::Result<()>;
     fn load_checkpoint(&mut self, path: &Path) -> io::Result<()>;
 }
@@ -141,8 +170,6 @@ impl PpoScratch {
 pub struct StdBackend {
     pub net: ActorCritic,
     pub adam_t: f32,
-    pub obs_norm: Option<crate::env::ObsNormalizer>,
-    pub critic_obs_norm: Option<crate::env::ObsNormalizer>,
     #[cfg(feature = "ppo-scratch")]
     ppo_scratch: Option<PpoScratch>,
 }
@@ -212,8 +239,6 @@ impl StdBackend {
         StdBackend {
             net,
             adam_t: 1.0,
-            obs_norm: None,
-            critic_obs_norm: None,
             #[cfg(feature = "ppo-scratch")]
             ppo_scratch: None,
         }
@@ -274,10 +299,15 @@ impl PolicyBackend for StdBackend {
     }
 
     fn value_batch(&self, obs: &[f32], batch: usize) -> Vec<f32> {
-        self.net.critic.forward_eval(obs, batch)
+        self.net
+            .critic
+            .forward_eval(&self.net.critic_input(obs), batch)
     }
-
-    fn ppo_update(&mut self, batch: &PpoBatch<'_>, params: &PpoUpdateParams) -> UpdateStats {
+    fn ppo_update_prepared(
+        &mut self,
+        batch: &PpoBatch<'_>,
+        params: &PpoUpdateParams,
+    ) -> UpdateStats {
         let b = batch.batch_size;
         let ad = self.act_dim();
         // `clip_adam_zero` zeroes gradients at the end of every update; keep initial state clean.
@@ -407,14 +437,32 @@ impl PolicyBackend for StdBackend {
         self.net.log_std_mean()
     }
 
-    fn sync_obs_norm(&mut self, norm: &crate::env::ObsNormalizer) {
-        self.obs_norm = Some(norm.clone());
+    fn inputs<'a>(&self, actor: &'a [f32], critic: &'a [f32]) -> (Cow<'a, [f32]>, Cow<'a, [f32]>) {
+        (self.net.actor_input(actor), self.net.critic_input(critic))
     }
-
-    fn sync_critic_obs_norm(&mut self, norm: &crate::env::ObsNormalizer) {
-        self.critic_obs_norm = Some(norm.clone());
+    fn observe(&mut self, raw: ObsBatch<'_>, enabled: bool, out: ObsMut<'_>) {
+        let normalize = enabled || self.net.obs_norm.is_some();
+        assert!(
+            raw.critic.is_some() || self.net.critic_obs_norm.is_none(),
+            "privileged checkpoint requires critic observations"
+        );
+        ObsNormalizer::observe(
+            &mut self.net.obs_norm,
+            normalize,
+            raw.actor,
+            raw.batch_size,
+            out.actor,
+        );
+        if let Some(co) = raw.critic {
+            ObsNormalizer::observe(
+                &mut self.net.critic_obs_norm,
+                normalize,
+                co,
+                raw.batch_size,
+                out.critic.unwrap(),
+            );
+        }
     }
-
     fn save_checkpoint(&self, path: &Path) -> io::Result<()> {
         crate::checkpoint::save(&self.net, self.adam_t, path)
     }
@@ -586,4 +634,73 @@ fn per_dim_log_std_updates_independently() {
         "dim 2 unchanged: {:?}",
         backend.net.log_std
     );
+}
+
+#[test]
+fn raw_observations_roundtrip_with_updated_moments() {
+    let mut rng = Rng::new(91);
+    let mut policy = StdBackend::new(&mut rng, 2, 1, vec![1.]);
+    let mut norm = crate::env::ObsNormalizer::new(2);
+    norm.update(&[10., -5., 12., -1., 11., -3.]);
+    let raw = [10.5, -2.];
+    let expected = policy.net.act(&mut Rng::new(44), &norm.normalize(&raw));
+    policy.net.obs_norm = Some(norm);
+    let path = std::env::temp_dir().join(format!("ff-norm-{}.bin", std::process::id()));
+    policy.save_checkpoint(&path).unwrap();
+    let mut loaded = StdBackend::new(&mut rng, 2, 1, vec![1.]);
+    loaded.load_checkpoint(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    for backend in [&policy, &loaded] {
+        assert_eq!(backend.act(&mut Rng::new(44), &raw), expected);
+        assert_eq!(backend.value(&raw), expected.3);
+        assert_eq!(backend.value_batch(&raw, 1), [expected.3]);
+        assert_eq!(backend.act_batch(&mut Rng::new(44), &raw, 1).0, expected.0);
+    }
+    let batch = PpoBatch {
+        batch_size: 1,
+        obs: &raw,
+        critic_obs: &raw,
+        act: &expected.0,
+        old_logp: &[expected.1],
+        old_val: &[expected.3],
+        adv: &[1.],
+        ret: &[expected.3],
+    };
+    let params = PpoUpdateParams {
+        a2c: false,
+        lr: 1e-4,
+        clip: 0.2,
+        vf_coef: 0.5,
+        ent_coef: 0.,
+        max_grad_norm: 0.5,
+        clip_vloss: false,
+    };
+    let normalized = policy.net.actor_input(&raw).into_owned();
+    let stats = policy.ppo_update(&batch, &params);
+    assert_eq!(stats.vf_loss, 0.);
+    assert_eq!(stats.approx_kl, 0.);
+    loaded.ppo_update_prepared(
+        &PpoBatch {
+            obs: &normalized,
+            critic_obs: &normalized,
+            ..batch
+        },
+        &params,
+    );
+    for backend in [&mut policy, &mut loaded] {
+        backend.observe(
+            ObsBatch {
+                actor: &raw,
+                critic: None,
+                batch_size: 1,
+            },
+            false,
+            ObsMut::actor_only(&mut [0.; 2]),
+        );
+    }
+    assert_eq!(
+        policy.act(&mut Rng::new(8), &raw),
+        loaded.act(&mut Rng::new(8), &raw)
+    );
+    assert_eq!(loaded.net.obs_norm.unwrap().count, 4.0001);
 }

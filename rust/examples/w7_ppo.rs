@@ -37,11 +37,7 @@ fn evaluate(policy: &StdBackend, env: &mut dyn Env, seed: u64) -> Episode {
             obs.iter().all(|v| v.is_finite()),
             "invalid evaluation observation"
         );
-        let input = if let Some(norm) = &policy.obs_norm {
-            norm.normalize(&obs)
-        } else {
-            obs.clone()
-        };
+        let input = policy.net.actor_input(&obs);
         let mut action = policy.net.actor.forward_eval(&input, 1);
         assert_eq!(action.len(), bounds.len());
         assert!(

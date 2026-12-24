@@ -5,7 +5,7 @@ use crate::backend::{PolicyBackend, PpoBatch, PpoUpdateParams, StdBackend};
 use crate::collector::{Collector, Envs};
 use crate::env::{Env, Rng};
 use crate::mlp::ActorCritic;
-use crate::storage::{RolloutShape, TrajectoryStorage};
+use crate::storage::{PpoRolloutExtra, RolloutCore, RolloutShape};
 use crate::vec_env::ActionBatch;
 use std::path::Path;
 use std::time::Instant;
@@ -413,21 +413,16 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
     let mut rollout = Collector::start(envs, rng);
     let mut obs = rollout.obs().actor.to_vec();
     let mut critic_obs = rollout.obs().critic.map(<[f32]>::to_vec);
-    let mut dones = vec![0.; n_envs];
     let mut rewards = vec![0.; n_envs];
-    let mut obs_norm = cfg.norm_obs.then(|| crate::env::ObsNormalizer::new(od));
-    let mut critic_obs_norm =
-        (cfg.norm_obs && asymmetric).then(|| crate::env::ObsNormalizer::new(cod));
-    if let Some(norm) = &mut obs_norm {
-        norm.update(&obs);
-        obs = norm.normalize(&obs);
-        backend.sync_obs_norm(norm);
-    }
-    if let (Some(norm), Some(co)) = (&mut critic_obs_norm, &mut critic_obs) {
-        norm.update(co);
-        *co = norm.normalize(co);
-        backend.sync_critic_obs_norm(norm);
-    }
+    let mut final_val = vec![0.; n_envs];
+    backend.observe(
+        rollout.obs(),
+        cfg.norm_obs,
+        crate::env::ObsMut {
+            actor: &mut obs,
+            critic: critic_obs.as_deref_mut(),
+        },
+    );
     let full_batch = cfg.rollout_steps * n_envs;
     if a2c {
         assert!(
@@ -443,12 +438,15 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
     let mut global = 0usize;
     let mut adaptive_lr = cfg.lr;
     let mut rew_norm = RewardNormalizer::new(n_envs, cfg.gamma);
-    let mut storage =
-        TrajectoryStorage::new(RolloutShape::new(cfg.rollout_steps, n_envs, od, ad).unwrap());
-    let mut critic_obs_storage = if asymmetric {
-        vec![0.0f32; full_batch * cod]
-    } else {
-        Vec::new()
+    let allocate = |steps| {
+        RolloutCore::new(
+            RolloutShape::new(steps, n_envs, od, ad).unwrap(),
+            asymmetric.then_some(cod),
+        )
+    };
+    let mut storage = allocate(cfg.rollout_steps);
+    let mut extra = PpoRolloutExtra {
+        logp: vec![0.; full_batch],
     };
     let mut mb_scratch =
         MinibatchScratch::new(cfg.minibatch.min(full_batch), od, cod, ad, asymmetric);
@@ -462,11 +460,7 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
         let batch = steps_per_env * n_envs;
         if storage.shape.steps != steps_per_env {
             // Only the final partial rollout changes shape; full updates reuse scratch.
-            storage =
-                TrajectoryStorage::new(RolloutShape::new(steps_per_env, n_envs, od, ad).unwrap());
-            if asymmetric {
-                critic_obs_storage.resize(batch * cod, 0.0);
-            }
+            storage = allocate(steps_per_env);
         }
         if order.len() != batch {
             order.clear();
@@ -476,18 +470,18 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
         for step in 0..steps_per_env {
             // Scalar backends may implement act and act_batch differently.
             let actions;
-            if let Some(co) = &critic_obs {
+            let raw = rollout.obs();
+            if let Some(co) = raw.critic {
                 if single {
-                    (actions, logps[0], _, vals[0]) = backend.act_asymmetric(rng, &obs, co);
+                    (actions, logps[0], _, vals[0]) = backend.act_asymmetric(rng, raw.actor, co);
                 } else {
-                    (actions, logps, vals) = backend.act_batch_asymmetric(rng, &obs, co, n_envs);
+                    (actions, logps, vals) =
+                        backend.act_batch_asymmetric(rng, raw.actor, co, n_envs);
                 }
-                let base = step * n_envs * cod;
-                critic_obs_storage[base..base + n_envs * cod].copy_from_slice(co);
             } else if single {
-                (actions, logps[0], _, vals[0]) = backend.act(rng, &obs);
+                (actions, logps[0], _, vals[0]) = backend.act(rng, raw.actor);
             } else {
-                (actions, logps, vals) = backend.act_batch(rng, &obs, n_envs);
+                (actions, logps, vals) = backend.act_batch(rng, raw.actor, n_envs);
             }
             if CHECK_FINITE {
                 assert!(
@@ -505,7 +499,6 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
             let transition = rollout.step(ActionBatch::Continuous(&actions), rng);
             let next = transition.obs.actor;
             rewards.copy_from_slice(transition.rewards);
-            transition.write_dones(&mut dones);
             if let Some(bonuses) = bonuses {
                 add_intrinsic_rewards(&mut rewards, &bonuses);
             }
@@ -517,47 +510,45 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
             }
             if cfg.norm_reward {
                 for (i, r) in rewards.iter_mut().enumerate() {
-                    *r = rew_norm.normalize(i, *r, dones[i] == 1.);
+                    *r = rew_norm.normalize(i, *r, transition.termination(i).is_done());
                 }
             }
             let finals = transition.final_critic_obs.unwrap_or(transition.final_obs);
-            let value_norm = if asymmetric {
-                &critic_obs_norm
-            } else {
-                &obs_norm
-            };
+            final_val.fill(0.);
             for (i, last) in finals.iter().enumerate() {
                 if transition.truncated[i] && !transition.terminated[i] {
-                    let last = last.as_deref().unwrap();
-                    let v = if let Some(norm) = value_norm {
-                        backend.value(&norm.normalize(last))
-                    } else {
-                        backend.value(last)
-                    };
-                    rewards[i] += cfg.gamma * v;
+                    final_val[i] = backend.value(last.as_deref().unwrap());
                 }
             }
             storage
-                .write_step(step, &obs, &actions, &logps, &rewards, &dones, &vals)
+                .write_step(
+                    step,
+                    crate::env::ObsBatch {
+                        actor: &obs,
+                        critic: critic_obs.as_deref(),
+                        batch_size: n_envs,
+                    },
+                    &actions,
+                    &rewards,
+                    transition.terminated,
+                    transition.truncated,
+                    &final_val,
+                    &vals,
+                )
                 .unwrap();
-            if let Some(norm) = &mut obs_norm {
-                norm.update(next);
-                norm.normalize_into(next, &mut obs);
-            } else {
-                obs.copy_from_slice(next);
-            }
-            if let Some(co) = &mut critic_obs {
-                let next = transition.obs.critic.unwrap();
-                if let Some(norm) = &mut critic_obs_norm {
-                    norm.update(next);
-                    norm.normalize_into(next, co);
-                } else {
-                    co.copy_from_slice(next);
-                }
-            }
+            extra.logp[step * n_envs..(step + 1) * n_envs].copy_from_slice(&logps);
+            backend.observe(
+                transition.obs,
+                cfg.norm_obs,
+                crate::env::ObsMut {
+                    actor: &mut obs,
+                    critic: critic_obs.as_deref_mut(),
+                },
+            );
             global += n_envs;
         }
-        let val_obs = critic_obs.as_deref().unwrap_or(&obs);
+        let last = rollout.obs();
+        let val_obs = last.critic.unwrap_or(last.actor);
         let last_values = if single {
             vec![backend.value(val_obs)]
         } else {
@@ -600,18 +591,7 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
             while start_idx != batch {
                 let end = start_idx.saturating_add(cfg.minibatch).min(batch);
                 let mb = &order[start_idx..end];
-                let st = update_minibatch(
-                    backend,
-                    &storage,
-                    if asymmetric {
-                        Some((&critic_obs_storage, cod))
-                    } else {
-                        None
-                    },
-                    &mut mb_scratch,
-                    mb,
-                    &params,
-                );
+                let st = update_minibatch(backend, &storage, &extra, &mut mb_scratch, mb, &params);
                 if CHECK_FINITE {
                     assert!(
                         [st.pg_loss, st.vf_loss, st.entropy, st.approx_kl]
@@ -639,12 +619,6 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
                     break;
                 }
             }
-        }
-        if let Some(norm) = &obs_norm {
-            backend.sync_obs_norm(norm);
-        }
-        if let Some(norm) = &critic_obs_norm {
-            backend.sync_critic_obs_norm(norm);
         }
         observe(backend, global, rollout.average());
         if iter % 10 == 9 || iter + 1 == total_iters {
@@ -687,13 +661,17 @@ pub(crate) fn shuffle(v: &mut [usize], rng: &mut Rng) {
 
 fn update_minibatch<B: PolicyBackend>(
     backend: &mut B,
-    st: &TrajectoryStorage,
-    critic_obs: Option<(&[f32], usize)>,
+    st: &RolloutCore,
+    extra: &PpoRolloutExtra,
     sc: &mut MinibatchScratch,
     mb: &[usize],
     params: &PpoUpdateParams,
 ) -> crate::backend::UpdateStats {
     let b = mb.len();
+    let critic_obs = st
+        .critic_obs
+        .as_deref()
+        .map(|co| (co, backend.critic_obs_dim()));
     let od = st.shape.obs_dim;
     let ad = st.shape.act_dim;
     for (k, &i) in mb.iter().enumerate() {
@@ -702,7 +680,7 @@ fn update_minibatch<B: PolicyBackend>(
             sc.critic_obs[k * cod..(k + 1) * cod].copy_from_slice(&co[i * cod..(i + 1) * cod]);
         }
         sc.act[k * ad..(k + 1) * ad].copy_from_slice(&st.act[i * ad..(i + 1) * ad]);
-        sc.logp[k] = st.logp[i];
+        sc.logp[k] = extra.logp[i];
         sc.val[k] = st.val[i];
         sc.adv[k] = st.adv[i];
         sc.ret[k] = st.ret[i];
@@ -735,7 +713,7 @@ fn update_minibatch<B: PolicyBackend>(
         adv: &sc.adv[..b],
         ret: &sc.ret[..b],
     };
-    backend.ppo_update(&batch, params)
+    backend.ppo_update_prepared(&batch, params)
 }
 
 #[cfg(test)]
@@ -1065,7 +1043,7 @@ mod trainer_contract {
         fn value_batch(&self, _: &[f32], n: usize) -> Vec<f32> {
             vec![1.; n]
         }
-        fn ppo_update(&mut self, b: &PpoBatch<'_>, p: &PpoUpdateParams) -> UpdateStats {
+        fn ppo_update_prepared(&mut self, b: &PpoBatch<'_>, p: &PpoUpdateParams) -> UpdateStats {
             self.0.push((*p, b.adv.to_vec(), b.ret.to_vec()));
             UpdateStats::default()
         }
@@ -1155,7 +1133,11 @@ mod trainer_contract {
             fn value_batch(&self, _: &[f32], b: usize) -> Vec<f32> {
                 vec![0.; b]
             }
-            fn ppo_update(&mut self, _: &PpoBatch<'_>, p: &PpoUpdateParams) -> UpdateStats {
+            fn ppo_update_prepared(
+                &mut self,
+                _: &PpoBatch<'_>,
+                p: &PpoUpdateParams,
+            ) -> UpdateStats {
                 self.1.push(p.lr);
                 UpdateStats {
                     approx_kl: self.0,
@@ -1226,8 +1208,8 @@ mod trainer_contract {
         );
         let ret = run_vec_with_backend(&cfg, &mut venv, &mut backend, &mut rng);
         assert!(ret.is_finite());
-        assert!(backend.obs_norm.is_some());
-        assert!(backend.critic_obs_norm.is_some());
+        assert!(backend.net.obs_norm.is_some());
+        assert!(backend.net.critic_obs_norm.is_some());
         let path = std::env::temp_dir().join(format!("ff-asym-{}.bin", std::process::id()));
         backend.save_checkpoint(&path).unwrap();
         let mut loaded = StdBackend::new_asymmetric(&mut rng, 2, 3, 1, vec![2.], false);
@@ -1235,5 +1217,16 @@ mod trainer_contract {
         let _ = std::fs::remove_file(&path);
         assert_eq!(loaded.obs_dim(), 2);
         assert_eq!(loaded.critic_obs_dim(), 3);
+        let actor = [0.7, -0.1];
+        let critic = [0.7, -0.1, 0.5];
+        assert_eq!(
+            backend.act_asymmetric(&mut Rng::new(5), &actor, &critic),
+            loaded.act_asymmetric(&mut Rng::new(5), &actor, &critic)
+        );
+        assert_eq!(backend.value(&critic), loaded.value(&critic));
+        assert_eq!(
+            loaded.net.critic_obs_norm.unwrap().count,
+            backend.net.critic_obs_norm.unwrap().count
+        );
     }
 }

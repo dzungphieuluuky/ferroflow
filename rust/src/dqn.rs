@@ -107,10 +107,7 @@ pub fn run_observed(cfg: &Config, env: &mut dyn Env, mut observe: impl FnMut(&Ne
     let ActionSpace::Discrete { n: n_act } = env.action_space() else {
         panic!("DQN requires discrete actions")
     };
-    assert!(
-        n_act > 0 && n_act <= 1 + (1 << 24),
-        "DQN action indices must fit f32 replay"
-    );
+    assert!(n_act > 0);
     let mut q_net = Net::new_with_act(
         &mut rng,
         &[od, cfg.hidden, cfg.hidden, n_act],
@@ -119,7 +116,8 @@ pub fn run_observed(cfg: &Config, env: &mut dyn Env, mut observe: impl FnMut(&Ne
     .with_layer_norm(cfg.layer_norm);
     observe(&q_net, 0);
     let mut target_net = q_net.clone();
-    let mut rb = ReplayBuffer::new(cfg.buffer_size, od, 1);
+    let mut rb = ReplayBuffer::<usize>::new(cfg.buffer_size, od, 1);
+    let mut batch = crate::replay::ReplayBatch::<usize>::with_capacity(cfg.batch_size, od, 1);
 
     let mut rollout = Collector::start(Envs::Single(env), &mut rng);
     let mut obs = rollout.obs().actor.to_vec();
@@ -136,11 +134,11 @@ pub fn run_observed(cfg: &Config, env: &mut dyn Env, mut observe: impl FnMut(&Ne
             argmax(&q)
         };
         let transition = rollout.step(ActionBatch::Discrete(&[action]), &mut rng);
-        rb.push_vector(&obs, &[action as f32], &transition);
+        rb.push_batch(&obs, &[action], &transition);
         obs.copy_from_slice(transition.obs.actor);
 
         if step >= cfg.learning_starts && step % cfg.train_frequency == 0 {
-            let batch = rb.sample(cfg.batch_size, &mut rng);
+            rb.sample_into(cfg.batch_size, &mut rng, &mut batch);
             let b = cfg.batch_size;
             let next_q = target_net.forward_eval(&batch.next_obs, b);
             let (cur_q, cache) = q_net.forward(&batch.obs, b);
@@ -151,7 +149,7 @@ pub fn run_observed(cfg: &Config, env: &mut dyn Env, mut observe: impl FnMut(&Ne
                     max_nq = max_nq.max(next_q[k * n_act + a]);
                 }
                 let td_target = batch.rew[k] + cfg.gamma * (1.0 - batch.done[k]) * max_nq;
-                let a_idx = batch.act[k] as usize;
+                let a_idx = batch.act[k];
                 let diff = cur_q[k * n_act + a_idx] - td_target;
                 grad_q[k * n_act + a_idx] = 2.0 * diff / b as f32;
             }

@@ -265,11 +265,20 @@ impl PolicyBackend for BurnPpoBackend {
         self.sync_rollout();
         self.rollout.borrow().log_std_mean()
     }
-    fn sync_obs_norm(&mut self, norm: &ferroflow::env::ObsNormalizer) {
-        self.rollout.borrow_mut().sync_obs_norm(norm);
+    fn observe(
+        &mut self,
+        raw: ferroflow::env::ObsBatch<'_>,
+        enabled: bool,
+        out: ferroflow::env::ObsMut<'_>,
+    ) {
+        self.rollout.get_mut().observe(raw, enabled, out);
     }
-    fn sync_critic_obs_norm(&mut self, norm: &ferroflow::env::ObsNormalizer) {
-        self.rollout.borrow_mut().sync_critic_obs_norm(norm);
+    fn inputs<'a>(
+        &self,
+        actor: &'a [f32],
+        critic: &'a [f32],
+    ) -> (std::borrow::Cow<'a, [f32]>, std::borrow::Cow<'a, [f32]>) {
+        self.rollout.borrow().inputs(actor, critic)
     }
     fn save_checkpoint(&self, _: &Path) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
@@ -277,7 +286,7 @@ impl PolicyBackend for BurnPpoBackend {
     fn load_checkpoint(&mut self, _: &Path) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
-    fn ppo_update(&mut self, batch: &PpoBatch<'_>, p: &PpoUpdateParams) -> UpdateStats {
+    fn ppo_update_prepared(&mut self, batch: &PpoBatch<'_>, p: &PpoUpdateParams) -> UpdateStats {
         let (b, od, a, d) = (
             batch.batch_size,
             self.obs_dim(),
@@ -604,5 +613,66 @@ fn gaussian_updates_match_native() {
             assert!(h.outside_clip > 0. && h.actor_grad > 0.);
             assert_eq!(h.critic_grad == 0., clip_vloss);
         }
+    }
+}
+
+#[cfg(all(test, feature = "cpu"))]
+#[test]
+fn normalized_raw_inputs_match_native_after_update() {
+    use ferroflow::env::{ObsBatch, ObsMut};
+    let init = || StdBackend::new(&mut Rng::new(72), 2, 1, vec![1.]);
+    let mut native = init();
+    let mut burn = BurnPpoBackend::new(init(), &Device::flex());
+    let raw = [4., -3., 7., 10.];
+    let mut prepared = [0.; 4];
+    burn.observe(
+        ObsBatch {
+            actor: &raw,
+            critic: None,
+            batch_size: 2,
+        },
+        true,
+        ObsMut::actor_only(&mut prepared),
+    );
+    let (act, lp, val) = native.act_batch(&mut Rng::new(2), &prepared, 2);
+    assert_eq!(
+        burn.act_batch(&mut Rng::new(2), &raw, 2),
+        (act.clone(), lp.clone(), val.clone())
+    );
+    let batch = PpoBatch {
+        batch_size: 2,
+        obs: &raw,
+        critic_obs: &raw,
+        act: &act,
+        old_logp: &lp,
+        old_val: &val,
+        adv: &[1., -1.],
+        ret: &[0.5, -0.5],
+    };
+    let params = PpoUpdateParams {
+        a2c: false,
+        lr: 0.0005,
+        clip: 0.2,
+        vf_coef: 0.5,
+        ent_coef: 0.,
+        max_grad_norm: 0.5,
+        clip_vloss: false,
+    };
+    let b = burn.ppo_update(&batch, &params);
+    let n = native.ppo_update(
+        &PpoBatch {
+            obs: &prepared,
+            critic_obs: &prepared,
+            ..batch
+        },
+        &params,
+    );
+    assert!((n.vf_loss - b.vf_loss).abs() < 1e-4);
+    for (x, y) in burn
+        .value_batch(&raw, 2)
+        .iter()
+        .zip(native.value_batch(&prepared, 2))
+    {
+        assert!((x - y).abs() < 1e-4);
     }
 }

@@ -1,11 +1,12 @@
 //! FPO & FPO++ (Flow Matching Policy Gradients) for continuous control.
 
 use crate::collector::{Collector, Envs};
+use crate::env::ObsNormalizer;
 use crate::env::{Env, Rng};
 use crate::gen_policy::{time_embed, TIME_DIM};
 use crate::mlp::{Activation, Net};
 use crate::ppo::shuffle;
-use crate::storage::{RolloutShape, TrajectoryStorage};
+use crate::storage::{FpoRolloutExtra, RolloutCore, RolloutShape};
 use crate::vec_env::ActionBatch;
 use std::time::Instant;
 
@@ -407,6 +408,11 @@ pub struct FpoBatch<'a> {
 
 /// Device-specific FPO computation. The driver owns all stochastic draws and environment state.
 pub trait FpoBackend {
+    fn normalizer(&self) -> Option<&ObsNormalizer>;
+    fn observe(&mut self, raw: &[f32], batch: usize, enabled: bool, out: &mut [f32]);
+    fn input<'a>(&self, raw: &'a [f32]) -> std::borrow::Cow<'a, [f32]> {
+        ObsNormalizer::apply(self.normalizer(), raw)
+    }
     fn sample_from_noise(
         &self,
         observations: &[f32],
@@ -430,9 +436,9 @@ pub trait FpoBackend {
         (actions, values)
     }
     /// Bootstrap only truncated transitions, using terminal observations, not resets.
-    fn bootstrap_timeouts(&self, timeouts: &[(usize, Vec<f32>)], rewards: &mut [f32], gamma: f32) {
+    fn timeout_values(&self, timeouts: &[(usize, &[f32])], out: &mut [f32]) {
         for (i, last) in timeouts {
-            rewards[*i] += gamma * self.values(last, 1)[0];
+            out[*i] = self.values(last, 1)[0];
         }
     }
     /// Opt-in bound for deferred cached FPO++ loss evaluation, in transitions.
@@ -440,7 +446,19 @@ pub trait FpoBackend {
     fn deferred_cfm_batch_size(&self, _cfg: &Config) -> Option<usize> {
         None
     }
-    fn cfm_losses(&self, cfg: &Config, samples: FpoSamples<'_>, frozen: bool) -> Vec<f32>;
+    fn cfm_losses(&self, cfg: &Config, samples: FpoSamples<'_>, frozen: bool) -> Vec<f32> {
+        let obs = self.input(samples.observations);
+        self.cfm_losses_prepared(
+            cfg,
+            FpoSamples {
+                observations: &obs,
+                ..samples
+            },
+            frozen,
+        )
+    }
+    /// Cached rollout inputs already reflect the moments at action selection.
+    fn cfm_losses_prepared(&self, cfg: &Config, samples: FpoSamples<'_>, frozen: bool) -> Vec<f32>;
     fn freeze_old(&mut self);
     /// Complete queued backend work before timing or evaluation boundaries.
     fn synchronize(&self) {}
@@ -461,10 +479,19 @@ pub trait FpoBackend {
     }
     /// Release immutable rollout inputs before starting another rollout.
     fn finish_updates(&mut self) {}
-    fn update(&mut self, cfg: &Config, batch: FpoBatch<'_>, lr: f32);
+    fn update(&mut self, cfg: &Config, batch: FpoBatch<'_>, lr: f32) {
+        let obs = self.input(batch.samples.observations);
+        let samples = FpoSamples {
+            observations: &obs,
+            ..batch.samples
+        };
+        self.update_prepared(cfg, FpoBatch { samples, ..batch }, lr);
+    }
+    fn update_prepared(&mut self, cfg: &Config, batch: FpoBatch<'_>, lr: f32);
 }
 
 pub struct NativeFpoBackend {
+    norm: Option<ObsNormalizer>,
     pub velocity: VelocityNet,
     pub critic: Net,
     old_velocity: Option<VelocityNet>,
@@ -475,12 +502,19 @@ impl NativeFpoBackend {
         Self {
             velocity,
             critic,
+            norm: None,
             old_velocity: None,
             adam_t: 1.,
         }
     }
 }
 impl FpoBackend for NativeFpoBackend {
+    fn normalizer(&self) -> Option<&ObsNormalizer> {
+        self.norm.as_ref()
+    }
+    fn observe(&mut self, raw: &[f32], batch: usize, enabled: bool, out: &mut [f32]) {
+        ObsNormalizer::observe(&mut self.norm, enabled, raw, batch, out);
+    }
     fn sample_from_noise(
         &self,
         observations: &[f32],
@@ -489,12 +523,12 @@ impl FpoBackend for NativeFpoBackend {
         steps: usize,
     ) -> Vec<f32> {
         self.velocity
-            .decode_from_noise(observations, batch, steps, noise)
+            .decode_from_noise(&self.input(observations), batch, steps, noise)
     }
     fn values(&self, observations: &[f32], batch: usize) -> Vec<f32> {
-        self.critic.forward_eval(observations, batch)
+        self.critic.forward_eval(&self.input(observations), batch)
     }
-    fn cfm_losses(&self, cfg: &Config, samples: FpoSamples<'_>, frozen: bool) -> Vec<f32> {
+    fn cfm_losses_prepared(&self, cfg: &Config, samples: FpoSamples<'_>, frozen: bool) -> Vec<f32> {
         let vel = if frozen {
             self.old_velocity
                 .as_ref()
@@ -519,7 +553,7 @@ impl FpoBackend for NativeFpoBackend {
     fn freeze_old(&mut self) {
         self.old_velocity = Some(self.velocity.clone());
     }
-    fn update(&mut self, cfg: &Config, batch: FpoBatch<'_>, lr_now: f32) {
+    fn update_prepared(&mut self, cfg: &Config, batch: FpoBatch<'_>, lr_now: f32) {
         let FpoSamples {
             observations: obs_b,
             actions: act_b,
@@ -640,14 +674,13 @@ fn train_backend<B: FpoBackend>(
     );
 
     let mut rollout = Collector::start(envs, &mut rng);
-    let mut obs = rollout.obs().actor.to_vec();
-    let mut obs_norm = cfg.norm_obs.then(|| crate::env::ObsNormalizer::new(od));
-    if let Some(norm) = &mut obs_norm {
-        norm.update(&obs);
-        obs = norm.normalize(&obs);
-    }
-    let mut storage =
-        TrajectoryStorage::new(RolloutShape::new(steps_per_env, n_envs, od, ad).unwrap());
+    let mut obs = vec![0.; n_envs * od];
+    backend.observe(rollout.obs().actor, n_envs, cfg.norm_obs, &mut obs);
+    let mut final_val = vec![0.; n_envs];
+    let mut storage = RolloutCore::new(
+        RolloutShape::new(steps_per_env, n_envs, od, ad).unwrap(),
+        None,
+    );
     let mut updates = 0usize;
     backend.synchronize();
     let start = Instant::now();
@@ -656,9 +689,16 @@ fn train_backend<B: FpoBackend>(
     observe(&backend, 0, 0, 0.);
     observer_time += t.elapsed();
 
-    let mut s_t = vec![0.0f32; if cfg.fpo_pp { batch * m } else { 0 }];
-    let mut s_eps = vec![0.0f32; if cfg.fpo_pp { batch * m * ad } else { 0 }];
-    let mut s_cfm_old = vec![0.0f32; if cfg.fpo_pp { batch * m } else { 0 }];
+    let samples = if cfg.fpo_pp {
+        batch.checked_mul(m).expect("FPO sample overflow")
+    } else {
+        0
+    };
+    let mut extra = FpoRolloutExtra {
+        t: vec![0.; samples],
+        eps: vec![0.; samples.checked_mul(ad).expect("FPO noise overflow")],
+        cfm_old: vec![0.; samples],
+    };
 
     let deferred_cfm = if cfg.fpo_pp {
         backend.deferred_cfm_batch_size(cfg)
@@ -670,35 +710,36 @@ fn train_backend<B: FpoBackend>(
         backend.begin_rollout();
         for step in 0..steps_per_env {
             let base = step * n_envs;
-            storage.obs[base * od..(base + n_envs) * od].copy_from_slice(&obs);
             let noise = (0..n_envs * ad).map(|_| rng.normal()).collect();
-            let (flow_acts, vals) =
-                backend.sample_and_values(&obs, noise, n_envs, cfg.integration_steps);
-            storage.act[base * ad..(base + n_envs) * ad].copy_from_slice(&flow_acts);
-            storage.val[base..base + n_envs].copy_from_slice(&vals);
+            let (flow_acts, vals) = backend.sample_and_values(
+                rollout.obs().actor,
+                noise,
+                n_envs,
+                cfg.integration_steps,
+            );
 
             if cfg.fpo_pp {
                 let t_base = base * m;
                 let eps_base = base * m * ad;
                 for i in 0..n_envs * m {
-                    s_t[t_base + i] = sample_t_beta(cfg.t_beta, &mut rng);
+                    extra.t[t_base + i] = sample_t_beta(cfg.t_beta, &mut rng);
                     for d in 0..ad {
-                        s_eps[eps_base + i * ad + d] = rng.normal();
+                        extra.eps[eps_base + i * ad + d] = rng.normal();
                     }
                 }
                 if deferred_cfm.is_none() {
-                    let old_l = backend.cfm_losses(
+                    let old_l = backend.cfm_losses_prepared(
                         cfg,
                         FpoSamples {
                             observations: &obs,
                             actions: &flow_acts,
-                            times: &s_t[t_base..t_base + n_envs * m],
-                            noise: &s_eps[eps_base..eps_base + n_envs * m * ad],
+                            times: &extra.t[t_base..t_base + n_envs * m],
+                            noise: &extra.eps[eps_base..eps_base + n_envs * m * ad],
                             batch_size: n_envs,
                         },
                         false,
                     );
-                    s_cfm_old[t_base..t_base + n_envs * m].copy_from_slice(&old_l);
+                    extra.cfm_old[t_base..t_base + n_envs * m].copy_from_slice(&old_l);
                 }
             }
 
@@ -710,50 +751,56 @@ fn train_backend<B: FpoBackend>(
                 }
             }
             let transition = rollout.step(ActionBatch::Continuous(&env_acts), &mut rng);
-            obs.copy_from_slice(transition.obs.actor);
-            let rewards = &mut storage.rew[base..base + n_envs];
-            rewards.copy_from_slice(transition.rewards);
             let timeouts: Vec<_> = transition
                 .final_obs
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| transition.truncated[*i] && !transition.terminated[*i])
-                .map(|(i, last)| {
-                    let last = last.as_ref().unwrap();
-                    (
-                        i,
-                        obs_norm
-                            .as_ref()
-                            .map_or_else(|| last.clone(), |norm| norm.normalize(last)),
-                    )
-                })
+                .map(|(i, last)| (i, last.as_deref().unwrap()))
                 .collect();
-            backend.bootstrap_timeouts(&timeouts, rewards, cfg.gamma);
-            if let Some(norm) = &mut obs_norm {
-                norm.update(&obs);
-                obs = norm.normalize(&obs);
-            }
-            transition.write_dones(&mut storage.done[base..base + n_envs]);
+            final_val.fill(0.);
+            backend.timeout_values(&timeouts, &mut final_val);
+            storage
+                .write_step(
+                    step,
+                    crate::env::ObsBatch {
+                        actor: &obs,
+                        critic: None,
+                        batch_size: n_envs,
+                    },
+                    &flow_acts,
+                    transition.rewards,
+                    transition.terminated,
+                    transition.truncated,
+                    &final_val,
+                    &vals,
+                )
+                .unwrap();
+            backend.observe(transition.obs.actor, n_envs, cfg.norm_obs, &mut obs);
         }
         if let Some(chunk) = deferred_cfm {
             for first in (0..batch).step_by(chunk) {
                 let end = first.saturating_add(chunk).min(batch);
-                let old = backend.cfm_losses(
+                let old = backend.cfm_losses_prepared(
                     cfg,
                     FpoSamples {
                         observations: &storage.obs[first * od..end * od],
                         actions: &storage.act[first * ad..end * ad],
-                        times: &s_t[first * m..end * m],
-                        noise: &s_eps[first * m * ad..end * m * ad],
+                        times: &extra.t[first * m..end * m],
+                        noise: &extra.eps[first * m * ad..end * m * ad],
                         batch_size: end - first,
                     },
                     false,
                 );
-                s_cfm_old[first * m..end * m].copy_from_slice(&old);
+                extra.cfm_old[first * m..end * m].copy_from_slice(&old);
             }
         }
         storage
-            .compute_gae(&backend.values(&obs, n_envs), cfg.gamma, cfg.gae_lambda)
+            .compute_gae(
+                &backend.values(rollout.obs().actor, n_envs),
+                cfg.gamma,
+                cfg.gae_lambda,
+            )
             .unwrap();
         if !cfg.fpo_pp {
             backend.freeze_old();
@@ -764,11 +811,11 @@ fn train_backend<B: FpoBackend>(
                 FpoSamples {
                     observations: &storage.obs,
                     actions: &storage.act,
-                    times: &s_t,
-                    noise: &s_eps,
+                    times: &extra.t,
+                    noise: &extra.eps,
                     batch_size: batch,
                 },
-                &s_cfm_old,
+                &extra.cfm_old,
                 &storage.ret,
             );
         let lr_now = cfg.lr * (1.0 - iter as f32 / total_iters as f32);
@@ -812,11 +859,11 @@ fn train_backend<B: FpoBackend>(
                     raw_adv_b[k] = storage.adv[idx];
                     ret_b[k] = storage.ret[idx];
                     if cfg.fpo_pp {
-                        t_b[k * m..(k + 1) * m].copy_from_slice(&s_t[idx * m..(idx + 1) * m]);
+                        t_b[k * m..(k + 1) * m].copy_from_slice(&extra.t[idx * m..(idx + 1) * m]);
                         eps_b[k * m * ad..(k + 1) * m * ad]
-                            .copy_from_slice(&s_eps[idx * m * ad..(idx + 1) * m * ad]);
+                            .copy_from_slice(&extra.eps[idx * m * ad..(idx + 1) * m * ad]);
                         old_l_b[k * m..(k + 1) * m]
-                            .copy_from_slice(&s_cfm_old[idx * m..(idx + 1) * m]);
+                            .copy_from_slice(&extra.cfm_old[idx * m..(idx + 1) * m]);
                     } else {
                         for j in 0..m {
                             t_b[k * m + j] = rng.uniform(cfg.min_t, cfg.max_t);
@@ -844,9 +891,9 @@ fn train_backend<B: FpoBackend>(
                     batch_size: b,
                 };
                 if !cfg.fpo_pp {
-                    old_l_b = backend.cfm_losses(cfg, samples, true);
+                    old_l_b = backend.cfm_losses_prepared(cfg, samples, true);
                 }
-                backend.update(
+                backend.update_prepared(
                     cfg,
                     FpoBatch {
                         samples,
@@ -894,6 +941,27 @@ fn train_backend<B: FpoBackend>(
 mod tests {
     use super::*;
     use crate::env::Pendulum;
+
+    #[test]
+    fn fpo_uses_policy_moments_for_raw_inputs() {
+        let mut rng = Rng::new(12);
+        let mut velocity = VelocityNet::new(&mut rng, 2, 1, 8);
+        velocity.net.layers.last_mut().unwrap().w.fill(0.2);
+        let mut backend = NativeFpoBackend::new(velocity, Net::new(&mut rng, &[2, 8, 1]));
+        let raw = [4., 7., 8., 6.];
+        let mut obs = [0.; 4];
+        backend.observe(&raw, 2, true, &mut obs);
+        assert_ne!(obs, raw);
+        let (act, val) = backend.sample_and_values(&raw, vec![0.; 2], 2, 2);
+        assert_eq!(val, backend.critic.forward_eval(&obs, 2));
+        assert_eq!(
+            act,
+            backend.velocity.decode_from_noise(&obs, 2, 2, vec![0.; 2])
+        );
+        let mut finals = [0.; 2];
+        backend.timeout_values(&[(1, &raw[2..])], &mut finals);
+        assert!((finals[1] - val[1]).abs() < 1e-6);
+    }
 
     #[test]
     fn training_clock_matches_direct_formula_for_distinct_times() {

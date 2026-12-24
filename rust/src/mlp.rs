@@ -1649,6 +1649,8 @@ impl Net {
 }
 
 pub struct ActorCritic {
+    pub obs_norm: Option<crate::env::ObsNormalizer>,
+    pub critic_obs_norm: Option<crate::env::ObsNormalizer>,
     pub actor: Net,
     pub critic: Net,
     pub log_std: Vec<f32>,
@@ -1661,6 +1663,8 @@ pub struct ActorCritic {
 impl ActorCritic {
     pub fn new(rng: &mut Rng, obs_dim: usize, act_dim: usize, act_bound: Vec<f32>) -> Self {
         ActorCritic {
+            obs_norm: None,
+            critic_obs_norm: None,
             actor: Net::new_with_last_scale(rng, &[obs_dim, 64, 64, act_dim], 0.01),
             critic: Net::new(rng, &[obs_dim, 64, 64, 1]),
             log_std: vec![0.0; act_dim],
@@ -1739,6 +1743,8 @@ impl ActorCritic {
             )
         };
         ActorCritic {
+            obs_norm: None,
+            critic_obs_norm: None,
             actor,
             critic,
             log_std: vec![0.0; act_dim],
@@ -1758,6 +1764,8 @@ impl ActorCritic {
     ) -> Self {
         let ad = log_std.len();
         ActorCritic {
+            obs_norm: None,
+            critic_obs_norm: None,
             actor,
             critic,
             log_std,
@@ -1813,13 +1821,22 @@ impl ActorCritic {
                 })
     }
 
+    pub fn actor_input<'a>(&self, raw: &'a [f32]) -> std::borrow::Cow<'a, [f32]> {
+        crate::env::ObsNormalizer::apply(self.obs_norm.as_ref(), raw)
+    }
+    pub fn critic_input<'a>(&self, raw: &'a [f32]) -> std::borrow::Cow<'a, [f32]> {
+        crate::env::ObsNormalizer::apply(
+            self.critic_obs_norm.as_ref().or(self.obs_norm.as_ref()),
+            raw,
+        )
+    }
     pub fn mean_value(&self, obs: &[f32]) -> (Vec<f32>, f32) {
-        let mean = self.actor.forward_eval(obs, 1);
-        let val = self.critic.forward_eval(obs, 1);
+        let mean = self.actor.forward_eval(&self.actor_input(obs), 1);
+        let val = self.critic.forward_eval(&self.critic_input(obs), 1);
         (mean, val[0])
     }
     pub fn value_only(&self, critic_obs: &[f32]) -> f32 {
-        self.critic.forward_eval(critic_obs, 1)[0]
+        self.critic.forward_eval(&self.critic_input(critic_obs), 1)[0]
     }
     pub fn act(&self, rng: &mut Rng, obs: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32) {
         self.act_asymmetric(rng, obs, obs)
@@ -1830,8 +1847,8 @@ impl ActorCritic {
         obs: &[f32],
         critic_obs: &[f32],
     ) -> (Vec<f32>, f32, Vec<f32>, f32) {
-        let mean = self.actor.forward_eval(obs, 1);
-        let value = self.critic.forward_eval(critic_obs, 1)[0];
+        let mean = self.actor.forward_eval(&self.actor_input(obs), 1);
+        let value = self.critic.forward_eval(&self.critic_input(critic_obs), 1)[0];
         let mut action = Vec::with_capacity(mean.len());
         let mut logp = 0.0f32;
         for (d, m) in mean.iter().enumerate() {
@@ -1869,8 +1886,10 @@ impl ActorCritic {
             batch * cod,
             "act_batch critic_obs size mismatch"
         );
-        let raw = self.actor.forward_eval(obs, batch);
-        let vals = self.critic.forward_eval(critic_obs, batch);
+        let raw = self.actor.forward_eval(&self.actor_input(obs), batch);
+        let vals = self
+            .critic
+            .forward_eval(&self.critic_input(critic_obs), batch);
         let stds = self.std_devs();
         let mut actions = Vec::with_capacity(batch * ad);
         let mut logps = Vec::with_capacity(batch);

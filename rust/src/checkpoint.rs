@@ -1,8 +1,9 @@
-//! Checkpoint save/load for ActorCritic. Binary format v1, little-endian, std-only.
+//! Checkpoint save/load for ActorCritic. Binary format v4 with optional normalization state, little-endian, std-only.
 //! Saves weights, Adam moments, log_std with its moments, act_bound, and adam_t.
 //! Env state and RNG state are not saved. Resume starts a fresh episode
 //! with the loaded policy and optimizer state.
 
+use crate::env::ObsNormalizer;
 use crate::mlp::{ActorCritic, LayerNorm, Lin, Net};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -209,6 +210,33 @@ fn write_atomic(
     })
 }
 
+// Preserve Welford's unscaled second moment so continued updates are bit-exact.
+fn check_norm(norm: &ObsNormalizer, dim: usize) -> io::Result<()> {
+    if norm.mean.len() != dim
+        || norm.m2.len() != dim
+        || !norm.count.is_finite()
+        || norm.count <= 0.
+        || !norm.clip.is_finite()
+        || norm.clip <= 0.
+        || norm.mean.iter().any(|x| !x.is_finite())
+        || norm.m2.iter().any(|x| !x.is_finite() || *x < 0.)
+    {
+        return Err(invalid("invalid observation normalizer"));
+    }
+    Ok(())
+}
+fn load_norm(c: &mut Cur, dim: usize) -> io::Result<ObsNormalizer> {
+    let mut norm = ObsNormalizer::new(dim);
+    norm.clip = c.f32()?;
+    for x in std::iter::once(&mut norm.count)
+        .chain(&mut norm.mean)
+        .chain(&mut norm.m2)
+    {
+        *x = f64::from_le_bytes(c.take(8)?.try_into().unwrap());
+    }
+    check_norm(&norm, dim)?;
+    Ok(norm)
+}
 fn write_raw(net: &ActorCritic, adam_t: f32, path: &Path) -> io::Result<()> {
     write_atomic(path, |w| {
         w.write_all(MAGIC)?;
@@ -220,7 +248,21 @@ fn write_raw(net: &ActorCritic, adam_t: f32, path: &Path) -> io::Result<()> {
         w_vec(w, &net.m_log_std)?;
         w_vec(w, &net.v_log_std)?;
         save_net(w, &net.actor)?;
-        save_net(w, &net.critic)
+        save_net(w, &net.critic)?;
+        if let Some(actor) = &net.obs_norm {
+            w.write_all(b"NORM")?;
+            w.write_all(&[u8::from(net.critic_obs_norm.is_some())])?;
+            for norm in std::iter::once(actor).chain(&net.critic_obs_norm) {
+                w_f32(w, norm.clip)?;
+                for x in std::iter::once(&norm.count)
+                    .chain(&norm.mean)
+                    .chain(&norm.m2)
+                {
+                    w.write_all(&x.to_le_bytes())?;
+                }
+            }
+        }
+        Ok(())
     })
 }
 
@@ -247,6 +289,21 @@ pub fn save(net: &ActorCritic, adam_t: f32, path: &Path) -> io::Result<()> {
         || net.std_devs().iter().any(|&s| !s.powi(2).is_normal())
     {
         return Err(invalid("invalid policy or optimizer state"));
+    }
+    if net.obs_norm.is_some()
+        && net.critic_obs_norm.is_none()
+        && net.actor.layers[0].in_dim != net.critic.layers[0].in_dim
+    {
+        return Err(invalid("missing privileged critic normalizer"));
+    }
+    if let Some(actor) = &net.obs_norm {
+        check_norm(actor, net.actor.layers[0].in_dim)?;
+    }
+    if let Some(critic) = &net.critic_obs_norm {
+        if net.obs_norm.is_none() {
+            return Err(invalid("missing actor normalizer"));
+        }
+        check_norm(critic, net.critic.layers[0].in_dim)?;
     }
     write_raw(net, adam_t, path)
 }
@@ -288,13 +345,28 @@ pub fn load(path: &Path) -> io::Result<(ActorCritic, f32)> {
     let has_ln = version >= 4;
     let actor = load_net(&mut c, has_act, has_ln)?;
     let critic = load_net(&mut c, has_act, has_ln)?;
-    if c.pos != data.len() {
-        return Err(invalid("trailing bytes in checkpoint"));
-    }
+
     if actor.layers.last().unwrap().out_dim != nb || critic.layers.last().unwrap().out_dim != 1 {
         return Err(invalid("inconsistent actor or critic dimensions"));
     }
-    let net = ActorCritic::from_parts(actor, critic, log_std, act_bound, m_log_std, v_log_std);
+    let mut net = ActorCritic::from_parts(actor, critic, log_std, act_bound, m_log_std, v_log_std);
+    if version == VERSION && c.pos != data.len() {
+        if c.take(4)? != b"NORM" {
+            return Err(invalid("invalid checkpoint extension"));
+        }
+        let critic = c.u8()?;
+        if critic > 1 || (critic == 0 && net.actor.layers[0].in_dim != net.critic.layers[0].in_dim)
+        {
+            return Err(invalid("invalid critic normalizer flag"));
+        }
+        net.obs_norm = Some(load_norm(&mut c, net.actor.layers[0].in_dim)?);
+        if critic == 1 {
+            net.critic_obs_norm = Some(load_norm(&mut c, net.critic.layers[0].in_dim)?);
+        }
+    }
+    if c.pos != data.len() {
+        return Err(invalid("trailing bytes in checkpoint"));
+    }
     if !net.parameters_and_optimizer_are_finite()
         || !adam_t.is_finite()
         || adam_t < 1.
@@ -388,6 +460,37 @@ mod tests {
             flow.euler_sample(&[0.; 3], 5, &mut Rng::new(4))
         );
         assert!(VelocityNet::load_flow(&path, 1, 2).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_corrupt_normalization_without_replacing_valid_checkpoint() {
+        let path = tmp_path("norm");
+        let mut net = ActorCritic::new(&mut Rng::new(4), 2, 1, vec![1.]);
+        save(&net, 1., &path).unwrap();
+        let legacy = std::fs::read(&path).unwrap();
+        assert!(load(&path).unwrap().0.obs_norm.is_none());
+        let mut norm = ObsNormalizer::new(2);
+        norm.update(&[3., 4.]);
+        net.obs_norm = Some(norm);
+        save(&net, 1., &path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(&legacy));
+        net.obs_norm.as_mut().unwrap().count = f64::NAN;
+        assert!(save(&net, 1., &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        for n in legacy.len() + 1..bytes.len() {
+            std::fs::write(&path, &bytes[..n]).unwrap();
+            assert!(
+                load(&path).is_err(),
+                "accepted partial extension of length {n}"
+            );
+        }
+        let mut corrupt = bytes;
+        let end = corrupt.len();
+        corrupt[end - 8..].copy_from_slice(&(-1f64).to_le_bytes());
+        std::fs::write(&path, corrupt).unwrap();
+        assert!(load(&path).is_err());
         std::fs::remove_file(path).unwrap();
     }
 
