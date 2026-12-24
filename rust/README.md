@@ -9,8 +9,9 @@ Companion runtime crate: `ferroflow-runtime`.
 
 ## Layout
 
-- `src/env.rs` - SplitMix64-seeded xorshift64* RNG, `Env` trait (`step` + `step_ex` terminated/truncated), analytic `Pendulum` (`[cos, sin, omega/8]`) and `CartPole`.
+- `src/env.rs` - SplitMix64-seeded xorshift64* RNG, `Env` trait with typed actions and separate termination and truncation flags, analytic `Pendulum` (`[cos, sin, omega/8]`) and `CartPole`.
 - `src/hopper.rs` - MuJoCo `Hopper` and `HalfCheetah` via `mujoco-rs` (`--features mujoco`).
+- `src/collector.rs` - `Collector` exposes actor and optional critic observations, including final states before auto-reset.
 - `src/vec_env.rs` - vectorized env wrapper (`VecEnv`) with autoreset and lazy persistent worker thread pool (`VecEnvPool`) for `--par`.
 - `src/mlp.rs` - hand-written MLP (`Tanh` / `ReLU` / `SiLU`), 8-wide SIMD dot products, 4-row blocked matmul, Padé `[7/6]` `fast_tanh`, stack-buffered `forward_eval`, Adam.
 - `src/backend.rs` - `PolicyBackend` trait decoupling PPO from the NN/optimizer implementation, plus `StdBackend`.

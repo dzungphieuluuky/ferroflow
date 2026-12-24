@@ -8,7 +8,7 @@ use ferroflow::fpo::VelocityNet;
 use ferroflow::gen_policy::{FlowPolicy, FlowTrainScratch};
 use ferroflow::storage::{RolloutShape, TrajectoryStorage};
 use ferroflow::telemetry::proc_rss_kb;
-use ferroflow::vec_env::VecEnv;
+use ferroflow::vec_env::{ActionBatch, VecEnv};
 use ferroflow_runtime::{FlowInferencePolicy, SamplerScratch};
 use std::collections::BTreeMap;
 use std::fs;
@@ -263,14 +263,15 @@ fn bench_w1(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
     let mut rng = Rng::new(seed);
     let _ = ve.reset_all(&mut rng);
     let zero = vec![0.0f32; n * ve.act_dim()];
-    let _ = ve.step_batch_par(&zero, &mut rng);
+    let _ = ve.step_batch(ActionBatch::Continuous(&zero), &mut rng, true);
     let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
 
     let mut samples = Vec::with_capacity(reps);
     for _ in 0..reps {
         let t0 = Instant::now();
         for _ in 0..steps {
-            let _ = std::hint::black_box(ve.step_batch_par(&zero, &mut rng));
+            let _ =
+                std::hint::black_box(ve.step_batch(ActionBatch::Continuous(&zero), &mut rng, true));
         }
         samples.push((n * steps) as f64 / t0.elapsed().as_secs_f64());
     }

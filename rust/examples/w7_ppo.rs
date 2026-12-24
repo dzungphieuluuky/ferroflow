@@ -2,7 +2,7 @@
 //! Run with the mujoco feature. Arguments: SEED XML OUTPUT_DIR [--smoke].
 use ferroflow::{
     backend::{PolicyBackend, StdBackend},
-    env::{Env, Rng},
+    env::{ActionRef, Env, ObsMut, Rng, Termination},
     hopper::HalfCheetah,
     ppo::{self, Config},
     vec_env::VecEnv,
@@ -24,10 +24,11 @@ struct Episode {
 
 fn evaluate(policy: &StdBackend, env: &mut dyn Env, seed: u64) -> Episode {
     let mut rng = Rng::new(seed);
-    let mut obs = env.reset(&mut rng);
-    let bounds = env.act_bound();
-    assert_eq!(policy.obs_dim(), env.obs_dim());
-    assert_eq!(policy.act_dim(), env.act_dim());
+    let mut obs = vec![0.; env.obs_spec().actor_dim];
+    env.reset(&mut rng, ObsMut::actor_only(&mut obs));
+    let bounds = env.action_space().bounds();
+    assert_eq!(policy.obs_dim(), obs.len());
+    assert_eq!(policy.act_dim(), bounds.len());
     assert_eq!(policy.act_bound(), bounds.as_slice());
     assert!(bounds.iter().all(|v| v.is_finite() && *v > 0.0));
     let mut reward = 0.0f64;
@@ -50,13 +51,18 @@ fn evaluate(policy: &StdBackend, env: &mut dyn Env, seed: u64) -> Episode {
         for (a, &bound) in action.iter_mut().zip(&bounds) {
             *a = a.clamp(-bound, bound);
         }
-        let (next, r, terminated, truncated) = env.step_ex(&action);
+        let (
+            r,
+            Termination {
+                terminated,
+                truncated,
+            },
+        ) = env.step(ActionRef::Continuous(&action), ObsMut::actor_only(&mut obs));
         assert!(
-            r.is_finite() && next.iter().all(|v| v.is_finite()),
+            r.is_finite() && obs.iter().all(|v| v.is_finite()),
             "invalid evaluation transition"
         );
         reward += r as f64;
-        obs = next;
         if terminated || truncated || steps == EVAL_HORIZON {
             assert!(reward.is_finite());
             return Episode {
@@ -209,7 +215,8 @@ mod tests {
         let xml = format!("{}/assets/half_cheetah.xml", env!("CARGO_MANIFEST_DIR"));
         let mut env = HalfCheetah::new(&xml).expect("load evaluation environment");
         let mut rng = Rng::new(42);
-        let policy = StdBackend::new(&mut rng, env.obs_dim(), env.act_dim(), env.act_bound());
+        let bounds = env.action_space().bounds();
+        let policy = StdBackend::new(&mut rng, env.obs_spec().actor_dim, bounds.len(), bounds);
         let first = evaluate(&policy, &mut env, EVAL_SEED_START);
         let _ = evaluate(&policy, &mut env, EVAL_SEED_START + 1);
         let repeated = evaluate(&policy, &mut env, EVAL_SEED_START);
@@ -222,7 +229,8 @@ mod tests {
     fn evaluation_is_repeatable_with_independent_reset_seeds() {
         let mut env = Pendulum::new(200);
         let mut rng = Rng::new(42);
-        let policy = StdBackend::new(&mut rng, env.obs_dim(), env.act_dim(), env.act_bound());
+        let bounds = env.action_space().bounds();
+        let policy = StdBackend::new(&mut rng, env.obs_spec().actor_dim, bounds.len(), bounds);
         let first = evaluate(&policy, &mut env, EVAL_SEED_START);
         let _ = evaluate(&policy, &mut env, EVAL_SEED_START + 1);
         let repeated = evaluate(&policy, &mut env, EVAL_SEED_START);

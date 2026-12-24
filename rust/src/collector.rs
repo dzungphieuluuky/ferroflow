@@ -1,34 +1,37 @@
-//! Keep scalar Env reset semantics and VecEnv auto-reset behind one rollout loop.
+//! Auto-reset rollout collection with raw episodic returns.
 use crate::{
-    env::{Env, Rng},
-    replay::ReplayBuffer,
-    vec_env::VecEnv,
+    env::{ActionSpace, Env, ObsBatch, ObsSpec, Rng},
+    vec_env::{ActionBatch, Buffers, StepBatch, VecEnv},
 };
 
-pub(crate) enum Envs<'a> {
+pub enum Envs<'a> {
     Single(&'a mut dyn Env),
     Batch(&'a mut VecEnv, bool),
 }
 impl Envs<'_> {
-    pub fn shape(&self) -> (usize, usize, usize) {
+    pub fn obs_spec(&self) -> ObsSpec {
         match self {
-            Self::Single(e) => (e.obs_dim(), e.act_dim(), 1),
-            Self::Batch(e, _) => (e.obs_dim(), e.act_dim(), e.num_envs()),
+            Self::Single(e) => e.obs_spec(),
+            Self::Batch(e, _) => e.obs_spec(),
         }
     }
-    pub fn critic_obs_dim(&self) -> usize {
+    pub fn action_space(&self) -> ActionSpace {
         match self {
-            Self::Single(e) => e.critic_obs_dim(),
-            Self::Batch(e, _) => e.critic_obs_dim(),
+            Self::Single(e) => e.action_space(),
+            Self::Batch(e, _) => e.action_space().clone(),
         }
     }
-    pub fn bounds(&self) -> Vec<f32> {
-        match self {
-            Self::Single(e) => e.act_bound(),
-            Self::Batch(e, _) => e.act_bound(),
-        }
+    pub(crate) fn shape(&self) -> (usize, usize, usize) {
+        let n = match self {
+            Self::Single(_) => 1,
+            Self::Batch(e, _) => e.num_envs(),
+        };
+        (self.obs_spec().actor_dim, self.bounds().len(), n)
     }
-    pub fn single(&self) -> bool {
+    pub(crate) fn bounds(&self) -> Vec<f32> {
+        self.action_space().bounds()
+    }
+    pub(crate) fn single(&self) -> bool {
         matches!(self, Self::Single(_))
     }
 }
@@ -42,41 +45,45 @@ pub(crate) fn complete_batches(total_steps: usize, batch: usize) -> usize {
 }
 
 /// Track raw returns before normalization or timeout bootstrapping.
-pub(crate) struct Collector<'a> {
+pub struct Collector<'a> {
     envs: Envs<'a>,
+    scalar: Option<(ActionSpace, Buffers)>,
     returns: Vec<f32>,
     recent: Vec<f32>,
-    pub rewards: Vec<f32>,
-    pub dones: Vec<f32>,
-    pub timeouts: Vec<(usize, Vec<f32>)>,
-    pub critic_obs: Option<Vec<f32>>,
-    pub critic_timeouts: Vec<(usize, Vec<f32>)>,
+    completed_sum: f64,
+    completed_count: usize,
 }
 impl<'a> Collector<'a> {
-    pub fn start(mut envs: Envs<'a>, rng: &mut Rng) -> (Self, Vec<f32>) {
-        let (n, obs, critic_obs) = match &mut envs {
+    pub fn start(mut envs: Envs<'a>, rng: &mut Rng) -> Self {
+        let (scalar, n) = match &mut envs {
             Envs::Single(e) => {
-                let o = e.reset(rng);
-                (1, o, e.critic_obs())
+                let mut buf = Buffers::new(e.obs_spec(), 1);
+                buf.single(*e, None, rng);
+                (Some((e.action_space(), buf)), 1)
             }
             Envs::Batch(e, _) => {
-                let (o, co) = e.reset_all_with_critic(rng);
-                (e.num_envs(), o, co)
+                e.reset_all(rng);
+                (None, e.num_envs())
             }
         };
-        (
-            Self {
-                envs,
-                returns: vec![0.; n],
-                recent: Vec::with_capacity(21),
-                rewards: vec![0.; n],
-                dones: vec![0.; n],
-                timeouts: Vec::new(),
-                critic_obs,
-                critic_timeouts: Vec::new(),
-            },
-            obs,
-        )
+        Self {
+            envs,
+            scalar,
+            returns: vec![0.; n],
+            recent: Vec::with_capacity(21),
+            completed_sum: 0.,
+            completed_count: 0,
+        }
+    }
+    pub fn obs(&self) -> ObsBatch<'_> {
+        match &self.envs {
+            Envs::Single(_) => self.scalar.as_ref().unwrap().1.view().obs,
+            Envs::Batch(e, _) => e.obs(),
+        }
+    }
+    /// Mean across the full run, as used by TQC.
+    pub fn overall_average(&self) -> f32 {
+        (self.completed_sum / self.completed_count.max(1) as f64) as f32
     }
     pub fn average(&self) -> f32 {
         if self.recent.is_empty() {
@@ -84,55 +91,25 @@ impl<'a> Collector<'a> {
         }
         self.recent.iter().sum::<f32>() / self.recent.len() as f32
     }
-    pub fn step(
-        &mut self,
-        actions: &[f32],
-        rng: &mut Rng,
-        replay: Option<(&mut ReplayBuffer, &[f32])>,
-    ) -> Vec<f32> {
-        let next = match &mut self.envs {
-            Envs::Single(env) => {
-                let (last, r, terminated, truncated) = env.step_ex(actions);
-                self.rewards[0] = r;
-                self.dones[0] = if terminated || truncated { 1. } else { 0. };
-                self.timeouts.clear();
-                self.critic_timeouts.clear();
-                let next_o = if terminated || truncated {
-                    if truncated && !terminated {
-                        if let Some(co) = env.critic_obs() {
-                            self.critic_timeouts.push((0, co));
-                        }
-                        self.timeouts.push((0, last));
-                    }
-                    env.reset(rng)
-                } else {
-                    last
+    pub fn step(&mut self, actions: ActionBatch<'_>, rng: &mut Rng) -> StepBatch<'_> {
+        let step = match &mut self.envs {
+            Envs::Single(e) => {
+                let (space, buf) = self.scalar.as_mut().unwrap();
+                actions.validate(space, 1);
+                let ad = match space {
+                    ActionSpace::Continuous { bounds } => bounds.len(),
+                    ActionSpace::Discrete { .. } => 1,
                 };
-                if let Some((rb, obs)) = replay {
-                    // Match VecEnv auto-reset. Only timeouts bootstrap from the final state.
-                    let next = self.timeouts.first().map_or(&next_o, |(_, last)| last);
-                    rb.push(obs, actions, r, next, terminated);
-                }
-                self.critic_obs = env.critic_obs();
-                next_o
+                buf.single(*e, Some(actions.lane(0, ad)), rng);
+                buf.view()
             }
-            Envs::Batch(env, parallel) => {
-                let ((next, rewards, dones, timeouts), next_crit, trunc_crit) =
-                    env.step_batch_with_critic(actions, rng, *parallel);
-                if let Some((rb, obs)) = replay {
-                    rb.push_vector(obs, actions, &rewards, &next, &dones, &timeouts);
-                }
-                self.rewards = rewards;
-                self.dones = dones;
-                self.timeouts = timeouts;
-                self.critic_obs = next_crit;
-                self.critic_timeouts = trunc_crit;
-                next
-            }
+            Envs::Batch(e, parallel) => e.step_batch(actions, rng, *parallel),
         };
         for (i, ret) in self.returns.iter_mut().enumerate() {
-            *ret += self.rewards[i];
-            if self.dones[i] == 1. {
+            *ret += step.rewards[i];
+            if step.termination(i).is_done() {
+                self.completed_sum += f64::from(*ret);
+                self.completed_count += 1;
                 self.recent.push(*ret);
                 if self.recent.len() > 20 {
                     self.recent.remove(0);
@@ -140,7 +117,7 @@ impl<'a> Collector<'a> {
                 *ret = 0.;
             }
         }
-        next
+        step
     }
 }
 
@@ -154,33 +131,39 @@ mod tests {
         let mut env = Asymmetric::default();
         let mut vec = VecEnv::new(vec![Box::<Asymmetric>::default()]);
         let (mut ra, mut rb) = (Rng::new(3), Rng::new(3));
-        let (mut a, mut x) = Collector::start(Envs::Single(&mut env), &mut ra);
-        let (mut b, mut y) = Collector::start(Envs::Batch(&mut vec, false), &mut rb);
-        let (mut left, mut right) = (ReplayBuffer::new(1, 1, 1), ReplayBuffer::new(1, 1, 1));
-        for step in 1..=4 {
-            x = a.step(&[0.5], &mut ra, Some((&mut left, &x)));
-            y = b.step(&[0.5], &mut rb, Some((&mut right, &y)));
+        let mut a = Collector::start(Envs::Single(&mut env), &mut ra);
+        let mut b = Collector::start(Envs::Batch(&mut vec, false), &mut rb);
+        assert_eq!(a.obs(), b.obs());
+        let (mut left, mut right) = (
+            crate::replay::ReplayBuffer::new(1, 1, 1),
+            crate::replay::ReplayBuffer::new(1, 1, 1),
+        );
+        for i in 1..=4 {
+            let prev = a.obs().actor.to_vec();
+            let actions = ActionBatch::Continuous(&[0.5]);
+            let x = a.step(actions, &mut ra);
+            let y = b.step(actions, &mut rb);
             assert_eq!(x, y);
-            assert_eq!(a.rewards, b.rewards);
-            assert_eq!(a.dones, b.dones);
-            assert_eq!(a.timeouts, b.timeouts);
-            assert_eq!(a.critic_obs, b.critic_obs);
-            assert_eq!(a.critic_timeouts, b.critic_timeouts);
-            assert_eq!(a.average(), b.average());
+            assert_eq!(x.terminated, [i == 2]);
+            assert_eq!(x.truncated, [i == 4]);
+            let last = (i % 2 == 0).then_some(i as f32 + 0.5);
+            assert_eq!(x.final_obs[0], last.map(|v| vec![v]));
+            assert_eq!(x.final_critic_obs.unwrap()[0], last.map(|v| vec![-v]));
+            if last.is_some() {
+                assert_eq!(x.obs.actor, [0.]);
+                assert_eq!(x.obs.critic.unwrap(), [42.]);
+            }
+            left.push_vector(&prev, &[0.5], &x);
+            right.push_vector(&prev, &[0.5], &y);
             let l = left.sample(1, &mut ra);
             let r = right.sample(1, &mut rb);
-            assert_eq!(l.obs, r.obs);
-            assert_eq!(l.act, r.act);
-            assert_eq!(l.rew, r.rew);
             assert_eq!(l.done, r.done);
-            assert_eq!(l.done, [if step == 2 { 1. } else { 0. }]);
+            assert_eq!(l.done, [f32::from(i == 2)]);
             assert_eq!(l.next_obs, r.next_obs);
-            if step == 4 {
-                assert_eq!(l.next_obs, [4.5]);
-                assert_eq!(a.critic_timeouts, [(0, vec![4.5, 4.])]);
-                assert_eq!(a.average(), 6.);
-            }
+            assert_eq!(l.next_obs, [i as f32 + 0.5]);
+            assert_eq!(a.average(), b.average());
         }
+        assert_eq!(a.average(), 6.);
     }
     #[test]
     fn complete_batches_counts_whole_batches() {

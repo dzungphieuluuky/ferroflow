@@ -412,3 +412,21 @@ Bprev `0a0f9196528b3f17086b54c3b3bc0cac2c862235`, local audit plus the PE-72 reg
 
 - Baseline red: the bounded worker-failure test timed out on an archived Bprev; the two deadline-sampler regression tests failed on the original sampler. Candidate: 58 focused test passes across the default and no-default-feature rollout suites, collector/replay/GAE, runtime unit and continuous tests (including diffusion), and Burn Flex PPO/FPO parity. Formatting and strict default-workspace and Burn CPU Clippy passed.
 - PPO uses joined rollouts, retaining the configured parallel simulator pool. The explicit split API remains available and is phase-checked. Before re-enabling automatic PPO split, require an observed split at 32+ supported lanes, fixed actions and controlled per-lane reset randomness against the joined reference, then a seeded learning and separate throughput comparison. Miri/sanitizers, GPU, MuJoCo, and full learning/throughput gates were not run. Revert the PE-73 commit to roll back.
+
+### PE-74 — Typed environment transitions (EXP-068 accepted)
+Bprev e82c67d68a000755458ff7c2aa583f444bb10d41, PE-73 joined reference. W0/W1 deterministic fixtures. Explicit observation specs and termination flags should eliminate lost critic and final states. Target zero transition mismatches across scalar, inline and pooled paths. Check DQN, TQC and continuous callers plus the workspace gates.
+
+The two-worker regression returned an empty critic slice on Bprev instead of two values of 42. Explicit critic presence fixed reset and step outputs. Zero mismatches across 20 eight-lane pooled versus inline steps and four scalar versus one-lane transitions. Both termination and truncation retain final actor and critic states. The collector now drives DQN and Burn TQC. Float DQN replay and legacy on-policy masks remain at storage boundaries.
+
+On AMD Ryzen 7 PRO 7840U, Linux 7.0.0-48-generic x86_64, rustc 1.100.1, all 124 workspace tests and seven optional tests passed. Logs in `artifacts/runs/pe74/{workspace,optional}.log`. Reproduce with
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+export MUJOCO_DOWNLOAD_DIR="$PWD/.mujoco-dl" LD_LIBRARY_PATH="$PWD/.mujoco-dl/mujoco-3.17.0/lib"
+cargo test -p ferroflow --features mujoco --lib hopper::
+cargo test -p ferroflow --features mujoco --example w7_ppo
+cargo check -p gen-burn --features rl,cpu --all-targets
+cargo test -p gen-burn --features rl,cpu --test loops tqc_loop
+```
+Correctness only. No standalone training, GPU, sanitizer or throughput runs. Roll back with `git revert <PE-74-commit>`.

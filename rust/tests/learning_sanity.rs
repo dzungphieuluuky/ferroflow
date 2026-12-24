@@ -1,5 +1,5 @@
 use ferroflow::{
-    env::{Env, Rng},
+    env::{ActionRef, ActionSpace, Env, ObsMut, ObsSpec, Rng, Termination},
     fpo, ppo, sac, td3,
 };
 
@@ -9,27 +9,35 @@ struct Bandit {
     scores: Vec<f32>,
 }
 impl Env for Bandit {
-    fn obs_dim(&self) -> usize {
-        2
+    fn obs_spec(&self) -> ObsSpec {
+        ObsSpec {
+            actor_dim: 2,
+            critic_dim: None,
+        }
     }
-    fn act_dim(&self) -> usize {
-        1
+    fn action_space(&self) -> ActionSpace {
+        ActionSpace::Continuous { bounds: vec![1.] }
     }
-    fn act_bound(&self) -> Vec<f32> {
-        vec![1.]
-    }
-    fn reset(&mut self, _: &mut Rng) -> Vec<f32> {
+    fn reset(&mut self, _: &mut Rng, out: ObsMut<'_>) {
         self.sign = if self.scores.len().is_multiple_of(2) {
             1.
         } else {
             -1.
         };
-        vec![self.sign, 1.]
+        out.actor.copy_from_slice(&[self.sign, 1.]);
     }
-    fn step(&mut self, a: &[f32]) -> (Vec<f32>, f32, bool) {
+    fn step(&mut self, action: ActionRef<'_>, out: ObsMut<'_>) -> (f32, Termination) {
+        let a = action.continuous(1);
         let score = -(a[0] - 0.6 * self.sign).powi(2);
         self.scores.push(score);
-        (vec![self.sign, 1.], score, true)
+        out.actor.copy_from_slice(&[self.sign, 1.]);
+        (
+            score,
+            Termination {
+                terminated: true,
+                truncated: false,
+            },
+        )
     }
 }
 fn check(train: impl FnOnce(&mut Bandit) -> f32) {

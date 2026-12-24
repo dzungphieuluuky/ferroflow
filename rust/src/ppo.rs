@@ -6,6 +6,7 @@ use crate::collector::{Collector, Envs};
 use crate::env::{Env, Rng};
 use crate::mlp::ActorCritic;
 use crate::storage::{RolloutShape, TrajectoryStorage};
+use crate::vec_env::ActionBatch;
 use std::path::Path;
 use std::time::Instant;
 
@@ -203,16 +204,13 @@ pub fn gae(
 
 pub fn bench_single_env(env: &mut dyn Env, steps: usize, seed: u64) -> (f64, f64) {
     let mut rng = Rng::new(seed);
-    let net = ActorCritic::new(&mut rng, env.obs_dim(), env.act_dim(), env.act_bound());
-    let mut obs = env.reset(&mut rng);
+    let bounds = env.action_space().bounds();
+    let net = ActorCritic::new(&mut rng, env.obs_spec().actor_dim, bounds.len(), bounds);
+    let mut rollout = Collector::start(Envs::Single(env), &mut rng);
     let t0 = Instant::now();
     for _ in 0..steps {
-        let (a, _, _, _) = net.act(&mut rng, &obs);
-        let (next, _, done) = env.step(&a);
-        obs = next;
-        if done {
-            obs = env.reset(&mut rng);
-        }
+        let (a, _, _, _) = net.act(&mut rng, rollout.obs().actor);
+        rollout.step(ActionBatch::Continuous(&a), &mut rng);
     }
     let elapsed = t0.elapsed().as_secs_f64();
     (steps as f64 / elapsed, elapsed / steps as f64 * 1000.0)
@@ -220,12 +218,14 @@ pub fn bench_single_env(env: &mut dyn Env, steps: usize, seed: u64) -> (f64, f64
 
 pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
     let mut rng = Rng::new(cfg.seed);
+    let spec = env.obs_spec();
+    let bounds = env.action_space().bounds();
     let mut backend = StdBackend::new_with_arch(
         &mut rng,
-        env.obs_dim(),
-        env.critic_obs_dim(),
-        env.act_dim(),
-        env.act_bound(),
+        spec.actor_dim,
+        spec.critic_dim.unwrap_or(spec.actor_dim),
+        bounds.len(),
+        bounds,
         &cfg.actor_hidden,
         &cfg.critic_hidden,
         cfg.activation,
@@ -393,7 +393,8 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
     mut intrinsic: Option<&mut IntrinsicRewardHook<'_>>,
 ) -> f32 {
     let (od, ad, n_envs) = envs.shape();
-    let cod = envs.critic_obs_dim();
+    let asymmetric = envs.obs_spec().critic_dim.is_some();
+    let cod = envs.obs_spec().critic_dim.unwrap_or(od);
     cfg.validate(n_envs)
         .unwrap_or_else(|e| panic!("invalid PPO config: {e}"));
     let single = envs.single();
@@ -409,9 +410,11 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
             .load_checkpoint(Path::new(p))
             .expect("load checkpoint");
     }
-    let (mut rollout, mut obs) = Collector::start(envs, rng);
-    let asymmetric = rollout.critic_obs.is_some();
-    let mut critic_obs = rollout.critic_obs.clone();
+    let mut rollout = Collector::start(envs, rng);
+    let mut obs = rollout.obs().actor.to_vec();
+    let mut critic_obs = rollout.obs().critic.map(<[f32]>::to_vec);
+    let mut dones = vec![0.; n_envs];
+    let mut rewards = vec![0.; n_envs];
     let mut obs_norm = cfg.norm_obs.then(|| crate::env::ObsNormalizer::new(od));
     let mut critic_obs_norm =
         (cfg.norm_obs && asymmetric).then(|| crate::env::ObsNormalizer::new(cod));
@@ -499,68 +502,60 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
             // Evaluate novelty on the pre-step observation, never on the
             // auto-reset observation returned after a terminal transition.
             let bonuses = intrinsic.as_mut().map(|hook| hook(&obs, n_envs));
-            let mut next = rollout.step(&actions, rng, None);
+            let transition = rollout.step(ActionBatch::Continuous(&actions), rng);
+            let next = transition.obs.actor;
+            rewards.copy_from_slice(transition.rewards);
+            transition.write_dones(&mut dones);
             if let Some(bonuses) = bonuses {
-                add_intrinsic_rewards(&mut rollout.rewards, &bonuses);
+                add_intrinsic_rewards(&mut rewards, &bonuses);
             }
             if CHECK_FINITE {
                 assert!(
-                    next.iter().chain(&rollout.rewards).all(|v| v.is_finite()),
+                    next.iter().chain(&rewards).all(|v| v.is_finite()),
                     "nonfinite environment rollout"
                 );
             }
             if cfg.norm_reward {
-                for (i, r) in rollout.rewards.iter_mut().enumerate() {
-                    *r = rew_norm.normalize(i, *r, rollout.dones[i] == 1.);
+                for (i, r) in rewards.iter_mut().enumerate() {
+                    *r = rew_norm.normalize(i, *r, dones[i] == 1.);
                 }
             }
-            if asymmetric {
-                for (i, last) in &rollout.critic_timeouts {
-                    let v = if let Some(norm) = &critic_obs_norm {
-                        backend.value(&norm.normalize(last))
-                    } else {
-                        backend.value(last)
-                    };
-                    rollout.rewards[*i] += cfg.gamma * v;
-                }
+            let finals = transition.final_critic_obs.unwrap_or(transition.final_obs);
+            let value_norm = if asymmetric {
+                &critic_obs_norm
             } else {
-                for (i, last) in &rollout.timeouts {
-                    let v = if let Some(norm) = &obs_norm {
+                &obs_norm
+            };
+            for (i, last) in finals.iter().enumerate() {
+                if transition.truncated[i] && !transition.terminated[i] {
+                    let last = last.as_deref().unwrap();
+                    let v = if let Some(norm) = value_norm {
                         backend.value(&norm.normalize(last))
                     } else {
                         backend.value(last)
                     };
-                    rollout.rewards[*i] += cfg.gamma * v;
+                    rewards[i] += cfg.gamma * v;
                 }
-            }
-            if let Some(norm) = &mut obs_norm {
-                norm.update(&next);
-                next = norm.normalize(&next);
-            }
-            if asymmetric {
-                let mut next_co = rollout
-                    .critic_obs
-                    .clone()
-                    .expect("asymmetric env must provide critic_obs");
-                if let Some(norm) = &mut critic_obs_norm {
-                    norm.update(&next_co);
-                    next_co = norm.normalize(&next_co);
-                }
-                critic_obs = Some(next_co);
             }
             storage
-                .write_step(
-                    step,
-                    &obs,
-                    &actions,
-                    &logps,
-                    &rollout.rewards,
-                    &rollout.dones,
-                    &vals,
-                )
+                .write_step(step, &obs, &actions, &logps, &rewards, &dones, &vals)
                 .unwrap();
+            if let Some(norm) = &mut obs_norm {
+                norm.update(next);
+                norm.normalize_into(next, &mut obs);
+            } else {
+                obs.copy_from_slice(next);
+            }
+            if let Some(co) = &mut critic_obs {
+                let next = transition.obs.critic.unwrap();
+                if let Some(norm) = &mut critic_obs_norm {
+                    norm.update(next);
+                    norm.normalize_into(next, co);
+                } else {
+                    co.copy_from_slice(next);
+                }
+            }
             global += n_envs;
-            obs = next;
         }
         let val_obs = critic_obs.as_deref().unwrap_or(&obs);
         let last_values = if single {
@@ -981,22 +976,30 @@ mod trainer_contract {
     };
 
     struct OneStep(Arc<AtomicUsize>);
+    use crate::env::{ActionRef, ActionSpace, ObsMut, ObsSpec, Termination};
     impl Env for OneStep {
-        fn obs_dim(&self) -> usize {
-            1
+        fn obs_spec(&self) -> ObsSpec {
+            ObsSpec {
+                actor_dim: 1,
+                critic_dim: None,
+            }
         }
-        fn act_dim(&self) -> usize {
-            1
+        fn action_space(&self) -> ActionSpace {
+            ActionSpace::Continuous { bounds: vec![1.] }
         }
-        fn act_bound(&self) -> Vec<f32> {
-            vec![1.]
+        fn reset(&mut self, _: &mut Rng, out: ObsMut<'_>) {
+            out.actor[0] = self.0.load(Ordering::SeqCst) as f32;
         }
-        fn reset(&mut self, _: &mut Rng) -> Vec<f32> {
-            vec![self.0.load(Ordering::SeqCst) as f32]
-        }
-        fn step(&mut self, _: &[f32]) -> (Vec<f32>, f32, bool) {
+        fn step(&mut self, _: ActionRef<'_>, out: ObsMut<'_>) -> (f32, Termination) {
             self.0.fetch_add(1, Ordering::SeqCst);
-            (vec![-1.], 3., true)
+            out.actor[0] = -1.;
+            (
+                3.,
+                Termination {
+                    terminated: true,
+                    truncated: false,
+                },
+            )
         }
     }
 

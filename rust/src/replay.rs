@@ -79,27 +79,24 @@ impl ReplayBuffer {
 
     /// VecEnv auto-resets before returning. Bootstrap timeouts from the final
     /// observation, while the collector continues from the reset observation.
-    pub(crate) fn push_vector(
+    pub fn push_vector(
         &mut self,
         obs: &[f32],
         actions: &[f32],
-        rewards: &[f32],
-        next: &[f32],
-        dones: &[f32],
-        truncations: &[(usize, Vec<f32>)],
+        step: &crate::vec_env::StepBatch<'_>,
     ) {
         let (od, ad) = (self.obs_dim, self.act_dim);
-        let mut finals = vec![None; rewards.len()];
-        for (e, last) in truncations {
-            finals[*e] = Some(last.as_slice());
-        }
-        for e in 0..rewards.len() {
+        assert_eq!(obs.len(), step.obs.batch_size * od);
+        assert_eq!(actions.len(), step.obs.batch_size * ad);
+        for e in 0..step.obs.batch_size {
             self.push(
                 &obs[e * od..(e + 1) * od],
                 &actions[e * ad..(e + 1) * ad],
-                rewards[e],
-                finals[e].unwrap_or(&next[e * od..(e + 1) * od]),
-                dones[e] == 1.0 && finals[e].is_none(),
+                step.rewards[e],
+                step.final_obs[e]
+                    .as_deref()
+                    .unwrap_or(&step.obs.actor[e * od..(e + 1) * od]),
+                step.terminated[e],
             );
         }
     }
@@ -148,10 +145,18 @@ mod tests {
         replay.push_vector(
             &[0.; 6],
             &[1.; 3],
-            &[0.; 3],
-            &[1., 2., 3., 4., 5., 6.],
-            &[1., 0., 1.],
-            &[(2, vec![7., 8.])],
+            &crate::vec_env::StepBatch {
+                obs: crate::env::ObsBatch {
+                    actor: &[0., 0., 3., 4., 5., 6.],
+                    critic: None,
+                    batch_size: 3,
+                },
+                rewards: &[0.; 3],
+                terminated: &[true, false, false],
+                truncated: &[false, false, true],
+                final_obs: &[Some(vec![1., 2.]), None, Some(vec![7., 8.])],
+                final_critic_obs: None,
+            },
         );
         assert_eq!(replay.next_obs, [1., 2., 3., 4., 7., 8.]);
         assert_eq!(replay.done, [1., 0., 0.]);

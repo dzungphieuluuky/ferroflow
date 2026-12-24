@@ -68,13 +68,13 @@ impl Pendulum {
     pub fn observe(&self) -> [f32; 3] {
         [self.theta.cos(), self.theta.sin(), self.omega / 8.0]
     }
-    pub fn reset(&mut self, rng: &mut Rng) -> [f32; 3] {
+    fn initialize(&mut self, rng: &mut Rng) -> [f32; 3] {
         self.theta = rng.uniform(-std::f32::consts::PI, std::f32::consts::PI);
         self.omega = rng.uniform(-1.0, 1.0);
         self.t = 0;
         self.observe()
     }
-    pub fn step(&mut self, action: f32) -> ([f32; 3], f32, bool) {
+    fn advance(&mut self, action: f32) -> ([f32; 3], f32, bool) {
         let u = action.clamp(-MAX_TORQUE, MAX_TORQUE);
         let new_omega = self.omega
             + (3.0 * G / (2.0 * LENGTH) * self.theta.sin() + 3.0 / (MASS * LENGTH * LENGTH) * u)
@@ -90,36 +90,78 @@ impl Pendulum {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum ActionSpace {
+    Continuous { bounds: Vec<f32> },
+    Discrete { n: usize },
+}
+impl ActionSpace {
+    pub fn bounds(self) -> Vec<f32> {
+        let Self::Continuous { bounds } = self else {
+            panic!("continuous actions required")
+        };
+        bounds
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ActionRef<'a> {
+    Continuous(&'a [f32]),
+    Discrete(usize),
+}
+impl<'a> ActionRef<'a> {
+    pub fn continuous(self, dim: usize) -> &'a [f32] {
+        let Self::Continuous(a) = self else {
+            panic!("continuous action required")
+        };
+        assert_eq!(a.len(), dim);
+        a
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObsSpec {
+    pub actor_dim: usize,
+    pub critic_dim: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ObsBatch<'a> {
+    pub actor: &'a [f32],
+    pub critic: Option<&'a [f32]>,
+    pub batch_size: usize,
+}
+
+/// One lane of caller-owned observation storage.
+pub struct ObsMut<'a> {
+    pub actor: &'a mut [f32],
+    pub critic: Option<&'a mut [f32]>,
+}
+impl<'a> ObsMut<'a> {
+    pub fn actor_only(actor: &'a mut [f32]) -> Self {
+        Self {
+            actor,
+            critic: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Termination {
+    pub terminated: bool,
+    pub truncated: bool,
+}
+impl Termination {
+    pub fn is_done(self) -> bool {
+        self.terminated || self.truncated
+    }
+}
+
 pub trait Env: Send {
-    fn obs_dim(&self) -> usize;
-    fn act_dim(&self) -> usize;
-    fn act_bound(&self) -> Vec<f32>;
-    fn reset(&mut self, rng: &mut Rng) -> Vec<f32>;
-    fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool);
-    /// Extended step returning `(obs, reward, terminated, truncated)`.
-    /// Default treats `done` from `step` as `terminated`.
-    fn step_ex(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool, bool) {
-        let (obs, rew, done) = self.step(action);
-        (obs, rew, done, false)
-    }
-    /// Zero-allocation reset writing observation directly into `out`.
-    fn reset_into(&mut self, rng: &mut Rng, out: &mut [f32]) {
-        out.copy_from_slice(&self.reset(rng));
-    }
-    /// Zero-allocation extended step writing observation directly into `out`.
-    fn step_ex_into(&mut self, action: &[f32], out: &mut [f32]) -> (f32, bool, bool) {
-        let (obs, r, term, trunc) = self.step_ex(action);
-        out.copy_from_slice(&obs);
-        (r, term, trunc)
-    }
-    /// Dimension of privileged critic observations (defaults to `obs_dim()`).
-    fn critic_obs_dim(&self) -> usize {
-        self.obs_dim()
-    }
-    /// Privileged critic observation for the current state, if distinct from actor obs.
-    fn critic_obs(&self) -> Option<Vec<f32>> {
-        None
-    }
+    fn obs_spec(&self) -> ObsSpec;
+    fn action_space(&self) -> ActionSpace;
+    fn reset(&mut self, rng: &mut Rng, out: ObsMut<'_>);
+    fn step(&mut self, action: ActionRef<'_>, out: ObsMut<'_>) -> (f32, Termination);
 }
 
 /// Online Welford observation normalizer (running mean/variance in f64, clipped in f32).
@@ -194,33 +236,31 @@ impl ObsNormalizer {
 }
 
 impl Env for Pendulum {
-    fn obs_dim(&self) -> usize {
-        3
+    fn obs_spec(&self) -> ObsSpec {
+        ObsSpec {
+            actor_dim: 3,
+            critic_dim: None,
+        }
     }
-    fn act_dim(&self) -> usize {
-        1
+    fn action_space(&self) -> ActionSpace {
+        ActionSpace::Continuous {
+            bounds: vec![MAX_TORQUE],
+        }
     }
-    fn act_bound(&self) -> Vec<f32> {
-        vec![MAX_TORQUE]
+    fn reset(&mut self, rng: &mut Rng, out: ObsMut<'_>) {
+        let obs = self.initialize(rng);
+        out.actor.copy_from_slice(&obs[..3]);
     }
-    fn reset(&mut self, rng: &mut Rng) -> Vec<f32> {
-        self.reset(rng).to_vec()
-    }
-    fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool) {
-        let (obs, reward, done) = Pendulum::step(self, action[0]);
-        (obs.to_vec(), reward, done)
-    }
-    fn step_ex(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool, bool) {
-        let (obs, reward, truncated) = Pendulum::step(self, action[0]);
-        (obs.to_vec(), reward, false, truncated)
-    }
-    fn reset_into(&mut self, rng: &mut Rng, out: &mut [f32]) {
-        out.copy_from_slice(&Pendulum::reset(self, rng));
-    }
-    fn step_ex_into(&mut self, action: &[f32], out: &mut [f32]) -> (f32, bool, bool) {
-        let (obs, reward, truncated) = Pendulum::step(self, action[0]);
-        out.copy_from_slice(&obs);
-        (reward, false, truncated)
+    fn step(&mut self, action: ActionRef<'_>, out: ObsMut<'_>) -> (f32, Termination) {
+        let (obs, reward, truncated) = self.advance(action.continuous(1)[0]);
+        out.actor.copy_from_slice(&obs[..3]);
+        (
+            reward,
+            Termination {
+                terminated: false,
+                truncated,
+            },
+        )
     }
 }
 
@@ -239,43 +279,33 @@ impl PrivilegedPendulum {
 }
 
 impl Env for PrivilegedPendulum {
-    fn obs_dim(&self) -> usize {
-        2
+    fn obs_spec(&self) -> ObsSpec {
+        ObsSpec {
+            actor_dim: 2,
+            critic_dim: Some(3),
+        }
     }
-    fn critic_obs_dim(&self) -> usize {
-        3
+    fn action_space(&self) -> ActionSpace {
+        ActionSpace::Continuous {
+            bounds: vec![MAX_TORQUE],
+        }
     }
-    fn critic_obs(&self) -> Option<Vec<f32>> {
-        Some(self.inner.observe().to_vec())
+    fn reset(&mut self, rng: &mut Rng, out: ObsMut<'_>) {
+        let obs = self.inner.initialize(rng);
+        out.actor.copy_from_slice(&obs[..2]);
+        out.critic.unwrap().copy_from_slice(&obs);
     }
-    fn act_dim(&self) -> usize {
-        1
-    }
-    fn act_bound(&self) -> Vec<f32> {
-        vec![MAX_TORQUE]
-    }
-    fn reset(&mut self, rng: &mut Rng) -> Vec<f32> {
-        let full = self.inner.reset(rng);
-        vec![full[0], full[1]]
-    }
-    fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool) {
-        let (full, reward, done) = self.inner.step(action[0]);
-        (vec![full[0], full[1]], reward, done)
-    }
-    fn step_ex(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool, bool) {
-        let (full, reward, truncated) = self.inner.step(action[0]);
-        (vec![full[0], full[1]], reward, false, truncated)
-    }
-    fn reset_into(&mut self, rng: &mut Rng, out: &mut [f32]) {
-        let full = self.inner.reset(rng);
-        out[0] = full[0];
-        out[1] = full[1];
-    }
-    fn step_ex_into(&mut self, action: &[f32], out: &mut [f32]) -> (f32, bool, bool) {
-        let (full, reward, truncated) = self.inner.step(action[0]);
-        out[0] = full[0];
-        out[1] = full[1];
-        (reward, false, truncated)
+    fn step(&mut self, action: ActionRef<'_>, out: ObsMut<'_>) -> (f32, Termination) {
+        let (obs, reward, truncated) = self.inner.advance(action.continuous(1)[0]);
+        out.actor.copy_from_slice(&obs[..2]);
+        out.critic.unwrap().copy_from_slice(&obs);
+        (
+            reward,
+            Termination {
+                terminated: false,
+                truncated,
+            },
+        )
     }
 }
 /// Analytic CartPole-v1 environment (discrete 2-action control for DQN).
@@ -294,14 +324,28 @@ impl CartPole {
             max_steps,
         }
     }
-    pub fn reset(&mut self, rng: &mut Rng) -> [f32; 4] {
-        for s in self.state.iter_mut() {
+}
+impl Env for CartPole {
+    fn obs_spec(&self) -> ObsSpec {
+        ObsSpec {
+            actor_dim: 4,
+            critic_dim: None,
+        }
+    }
+    fn action_space(&self) -> ActionSpace {
+        ActionSpace::Discrete { n: 2 }
+    }
+    fn reset(&mut self, rng: &mut Rng, out: ObsMut<'_>) {
+        for s in &mut self.state {
             *s = rng.uniform(-0.05, 0.05);
         }
         self.t = 0;
-        self.state
+        out.actor.copy_from_slice(&self.state);
     }
-    pub fn step_discrete(&mut self, action: usize) -> ([f32; 4], f32, bool, bool) {
+    fn step(&mut self, action: ActionRef<'_>, out: ObsMut<'_>) -> (f32, Termination) {
+        let ActionRef::Discrete(action @ 0..=1) = action else {
+            panic!("CartPole requires discrete action 0 or 1")
+        };
         let gravity = 9.8f32;
         let masscart = 1.0f32;
         let masspole = 0.1f32;
@@ -331,31 +375,14 @@ impl CartPole {
         let x_threshold = 2.4f32;
         let terminated = x.abs() > x_threshold || theta.abs() > theta_threshold;
         let truncated = !terminated && self.t >= self.max_steps;
-        (self.state, 1.0, terminated, truncated)
-    }
-}
-
-impl Env for CartPole {
-    fn obs_dim(&self) -> usize {
-        4
-    }
-    fn act_dim(&self) -> usize {
-        2
-    }
-    fn act_bound(&self) -> Vec<f32> {
-        vec![1.0, 1.0]
-    }
-    fn reset(&mut self, rng: &mut Rng) -> Vec<f32> {
-        self.reset(rng).to_vec()
-    }
-    fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool) {
-        let (obs, rew, term, trunc) = self.step_ex(action);
-        (obs, rew, term || trunc)
-    }
-    fn step_ex(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool, bool) {
-        let a = if action[0] >= 0.5 { 1 } else { 0 };
-        let (obs, rew, term, trunc) = self.step_discrete(a);
-        (obs.to_vec(), rew, term, trunc)
+        out.actor.copy_from_slice(&self.state);
+        (
+            1.,
+            Termination {
+                terminated,
+                truncated,
+            },
+        )
     }
 }
 
@@ -368,7 +395,7 @@ mod tests {
         let mut e = Pendulum::new(200);
         e.theta = 0.0;
         e.omega = 0.0;
-        let (obs, reward, done) = e.step(0.0);
+        let (obs, reward, done) = e.advance(0.0);
         assert!((obs[0] - 1.0).abs() < 1e-6);
         assert!(obs[1].abs() < 1e-6);
         assert!(reward == 0.0);
@@ -380,7 +407,7 @@ mod tests {
         let mut e = Pendulum::new(200);
         e.theta = 0.1;
         e.omega = 0.0;
-        let (_, _, _) = e.step(0.0);
+        let (_, _, _) = e.advance(0.0);
         assert!(e.omega > 0.0);
     }
 
@@ -389,9 +416,9 @@ mod tests {
         let mut e = Pendulum::new(2);
         e.theta = 0.0;
         e.omega = 0.0;
-        let _ = e.step(100.0);
+        let _ = e.advance(100.0);
         assert!(e.omega > 0.0);
-        let (_, _, done) = e.step(0.0);
+        let (_, _, done) = e.advance(0.0);
         assert!(done);
     }
 

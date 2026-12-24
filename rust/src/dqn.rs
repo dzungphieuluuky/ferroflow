@@ -1,8 +1,12 @@
 //! DQN (Deep Q-Network) for discrete-action environments (e.g. CartPole).
 
-use crate::env::{CartPole, Rng};
 use crate::mlp::{Activation, Net};
 use crate::replay::ReplayBuffer;
+use crate::{
+    collector::{Collector, Envs},
+    env::{ActionSpace, Env, Rng},
+    vec_env::ActionBatch,
+};
 use std::time::Instant;
 
 #[derive(Clone)]
@@ -91,17 +95,22 @@ fn argmax(vals: &[f32]) -> usize {
     best
 }
 
-pub fn run_cartpole(cfg: &Config) -> f32 {
-    run_cartpole_observed(cfg, |_, _| {})
+pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
+    run_observed(cfg, env, |_, _| {})
 }
 
 /// Inspect initial and final Q networks and the completed optimizer step count.
-pub fn run_cartpole_observed(cfg: &Config, mut observe: impl FnMut(&Net, usize)) -> f32 {
+pub fn run_observed(cfg: &Config, env: &mut dyn Env, mut observe: impl FnMut(&Net, usize)) -> f32 {
     cfg.validate();
     let mut rng = Rng::new(cfg.seed);
-    let mut env = CartPole::new(500);
-    let od = 4usize;
-    let n_act = 2usize;
+    let od = env.obs_spec().actor_dim;
+    let ActionSpace::Discrete { n: n_act } = env.action_space() else {
+        panic!("DQN requires discrete actions")
+    };
+    assert!(
+        n_act > 0 && n_act <= 1 + (1 << 24),
+        "DQN action indices must fit f32 replay"
+    );
     let mut q_net = Net::new_with_act(
         &mut rng,
         &[od, cfg.hidden, cfg.hidden, n_act],
@@ -112,9 +121,8 @@ pub fn run_cartpole_observed(cfg: &Config, mut observe: impl FnMut(&Net, usize))
     let mut target_net = q_net.clone();
     let mut rb = ReplayBuffer::new(cfg.buffer_size, od, 1);
 
-    let mut obs = env.reset(&mut rng);
-    let mut ep_ret = 0.0f32;
-    let mut recent: Vec<f32> = Vec::new();
+    let mut rollout = Collector::start(Envs::Single(env), &mut rng);
+    let mut obs = rollout.obs().actor.to_vec();
     let mut adam_t = 1.0f32;
     let exp_dur = (cfg.exploration_fraction * cfg.total_steps as f32) as usize;
     let start = Instant::now();
@@ -127,20 +135,9 @@ pub fn run_cartpole_observed(cfg: &Config, mut observe: impl FnMut(&Net, usize))
             let q = q_net.forward_eval(&obs, 1);
             argmax(&q)
         };
-        let (next_obs, rew, terminated, truncated) = env.step_discrete(action);
-        let done = terminated || truncated;
-        rb.push(&obs, &[action as f32], rew, &next_obs, terminated);
-        ep_ret += rew;
-        obs = if done {
-            recent.push(ep_ret);
-            if recent.len() > 20 {
-                recent.remove(0);
-            }
-            ep_ret = 0.0;
-            env.reset(&mut rng)
-        } else {
-            next_obs
-        };
+        let transition = rollout.step(ActionBatch::Discrete(&[action]), &mut rng);
+        rb.push_vector(&obs, &[action as f32], &transition);
+        obs.copy_from_slice(transition.obs.actor);
 
         if step >= cfg.learning_starts && step % cfg.train_frequency == 0 {
             let batch = rb.sample(cfg.batch_size, &mut rng);
@@ -168,11 +165,7 @@ pub fn run_cartpole_observed(cfg: &Config, mut observe: impl FnMut(&Net, usize))
         }
 
         if (step + 1) % (cfg.total_steps / 5).max(1) == 0 {
-            let avg = if recent.is_empty() {
-                0.0
-            } else {
-                recent.iter().sum::<f32>() / recent.len() as f32
-            };
+            let avg = rollout.average();
             println!(
                 "dqn step {}/{} ep_return {:.1} eps {:.2} elapsed {:.1}s",
                 step + 1,
@@ -184,16 +177,55 @@ pub fn run_cartpole_observed(cfg: &Config, mut observe: impl FnMut(&Net, usize))
         }
     }
     observe(&q_net, (adam_t - 1.) as usize);
-    if recent.is_empty() {
-        0.0
-    } else {
-        recent.iter().sum::<f32>() / recent.len() as f32
-    }
+    rollout.average()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dqn_uses_env_dimensions_and_discrete_actions() {
+        use crate::env::{ActionRef, ObsMut, ObsSpec, Termination};
+        struct ThreeActions(usize);
+        impl Env for ThreeActions {
+            fn obs_spec(&self) -> ObsSpec {
+                ObsSpec {
+                    actor_dim: 1,
+                    critic_dim: None,
+                }
+            }
+            fn action_space(&self) -> ActionSpace {
+                ActionSpace::Discrete { n: 3 }
+            }
+            fn reset(&mut self, _: &mut Rng, out: ObsMut<'_>) {
+                out.actor[0] = 0.;
+            }
+            fn step(&mut self, action: ActionRef<'_>, out: ObsMut<'_>) -> (f32, Termination) {
+                assert!(matches!(action, ActionRef::Discrete(0..=2)));
+                self.0 += 1;
+                out.actor[0] = 1.;
+                (
+                    2.,
+                    Termination {
+                        terminated: true,
+                        truncated: false,
+                    },
+                )
+            }
+        }
+        let mut env = ThreeActions(0);
+        let cfg = Config {
+            total_steps: 3,
+            ..Config::default()
+        };
+        let score = run_observed(&cfg, &mut env, |q, _| {
+            assert_eq!(q.layers[0].in_dim, 1);
+            assert_eq!(q.layers.last().unwrap().out_dim, 3);
+        });
+        assert_eq!(env.0, 3);
+        assert_eq!(score, 2.);
+    }
 
     #[test]
     fn dqn_cartpole_smoke() {
@@ -204,7 +236,7 @@ mod tests {
             hidden: 32,
             ..Default::default()
         };
-        let ret = run_cartpole(&cfg);
+        let ret = run(&cfg, &mut crate::env::CartPole::new(500));
         assert!(ret.is_finite() && ret > 0.0);
     }
 }

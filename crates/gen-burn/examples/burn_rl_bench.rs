@@ -2,10 +2,12 @@
 use burn::prelude::*;
 use ferroflow::{
     backend::StdBackend,
+    collector::{Collector, Envs},
     env::{Env, Pendulum, Rng},
     fpo::{run_vec_with_backend as run_fpo_vec, Config as FpoConfig},
     ppo::{run_vec_with_backend as run_ppo_vec, Config as PpoConfig},
     replay::ReplayBuffer,
+    vec_env::ActionBatch,
     vec_env::VecEnv,
 };
 use gen_burn::{BurnFpoBackend, BurnPpoBackend, BurnTqc, TqcConfig};
@@ -95,16 +97,13 @@ fn bench_tqc(dev_name: &str, device: &Device) {
     let mut tqc = BurnTqc::new(&mut rng, 3, vec![2.0], &cfg, device);
     let mut rb = ReplayBuffer::new(2048, 3, 1);
     let mut env = Pendulum::new(200);
-    let mut obs = Env::reset(&mut env, &mut rng);
+    let mut rollout = Collector::start(Envs::Single(&mut env), &mut rng);
+    let mut obs = rollout.obs().actor.to_vec();
     for _ in 0..1024 {
         let act = vec![rng.uniform(-2.0, 2.0)];
-        let (next, rew, term, trunc) = env.step_ex(&act);
-        rb.push(&obs, &act, rew, &next, term);
-        obs = if term || trunc {
-            Env::reset(&mut env, &mut rng)
-        } else {
-            next
-        };
+        let transition = rollout.step(ActionBatch::Continuous(&act), &mut rng);
+        rb.push_vector(&obs, &act, &transition);
+        obs.copy_from_slice(transition.obs.actor);
     }
     let mut batch = ferroflow::replay::ReplayBatch::with_capacity(cfg.batch_size, 3, 1);
     // Warmup 5 updates

@@ -9,9 +9,11 @@ use burn::{
     tensor::activation::relu,
 };
 use ferroflow::{
+    collector::{Collector, Envs},
     env::{Env, Rng},
     mlp::{Activation, Net},
     replay::{ReplayBatch, ReplayBuffer},
+    vec_env::ActionBatch,
 };
 
 #[derive(Module, Debug)]
@@ -447,17 +449,15 @@ pub fn run_burn_tqc_observed(
 ) -> f32 {
     cfg.validate().expect("valid TQC configuration");
     let mut rng = Rng::new(cfg.seed);
-    let od = env.obs_dim();
-    let bounds = env.act_bound();
+    let od = env.obs_spec().actor_dim;
+    let bounds = env.action_space().bounds();
     let mut learner = BurnTqc::new(&mut rng, od, bounds.clone(), cfg, device);
     let mut replay = ReplayBuffer::new(cfg.capacity, od, bounds.len());
-    let mut obs = env.reset(&mut rng);
+    let mut rollout = Collector::start(Envs::Single(env), &mut rng);
+    let mut obs = rollout.obs().actor.to_vec();
     let mut update_count = 0usize;
     let mut last_loss = 0.0f32;
     observe(&learner, 0, update_count, last_loss);
-    let mut current = 0.;
-    let mut completed_sum = 0.0_f64;
-    let mut completed_count = 0usize;
     for step in 0..cfg.total_steps {
         let actions = if step < cfg.learning_starts {
             bounds
@@ -467,17 +467,9 @@ pub fn run_burn_tqc_observed(
         } else {
             learner.actions(&obs, &mut rng)
         };
-        let (next, reward, terminated, truncated) = env.step_ex(&actions);
-        replay.push(&obs, &actions, reward, &next, terminated);
-        current += reward;
-        if terminated || truncated {
-            completed_sum += f64::from(current);
-            completed_count += 1;
-            current = 0.;
-            obs = env.reset(&mut rng);
-        } else {
-            obs = next;
-        }
+        let transition = rollout.step(ActionBatch::Continuous(&actions), &mut rng);
+        replay.push_vector(&obs, &actions, &transition);
+        obs.copy_from_slice(transition.obs.actor);
         if step >= cfg.learning_starts && replay.len() >= cfg.batch_size {
             let batch = replay.sample(cfg.batch_size, &mut rng);
             let health = learner.update(&batch, &mut rng);
@@ -493,11 +485,7 @@ pub fn run_burn_tqc_observed(
         update_count > 0,
         "replay training completed without an update"
     );
-    if completed_count == 0 {
-        0.
-    } else {
-        (completed_sum / completed_count as f64) as f32
-    }
+    rollout.overall_average()
 }
 
 #[cfg(all(test, feature = "cpu"))]

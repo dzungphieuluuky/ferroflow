@@ -1,4 +1,4 @@
-use ferroflow::env::{Env, Pendulum, Rng};
+use ferroflow::env::{ActionRef, Env, ObsMut, Pendulum, Rng};
 use ferroflow::mlp::ActorCritic;
 use ferroflow::ppo::{self, Config};
 
@@ -72,6 +72,9 @@ fn train(
 }
 
 fn boxed_env(name: &str) -> Box<dyn Env> {
+    if name == "cartpole" {
+        return Box::new(ferroflow::env::CartPole::new(500));
+    }
     if name == "pendulum" {
         return Box::new(Pendulum::new(200));
     }
@@ -271,7 +274,7 @@ fn main() {
             if has_flag("--no-layer-norm") {
                 dcfg.layer_norm = false;
             }
-            let ret = ferroflow::dqn::run_cartpole(&dcfg);
+            let ret = ferroflow::dqn::run(&dcfg, boxed_env(&env_name).as_mut());
             println!("final avg episodic return: {:.1}", ret);
             return;
         }
@@ -403,15 +406,15 @@ fn main() {
         let mut rng = Rng::new(cfg.seed);
         let net = ActorCritic::new(&mut rng, 3, 1, vec![2.0]);
         let mut env = Pendulum::new(200);
-        let mut obs = env.reset(&mut rng);
+        let mut obs = [0.; 3];
+        env.reset(&mut rng, ObsMut::actor_only(&mut obs));
         for i in 0..12 {
             let (a, _lp, mean, val) = net.act(&mut rng, &obs);
             println!(
                 "step{} obs={:?} mean={:.3} act={:.3} val={:.3} raw_theta={:.3} raw_omega={:.3}",
                 i, obs, mean[0], a[0], val, env.theta, env.omega
             );
-            let (next, _r, _d) = env.step(a[0]);
-            obs = next;
+            env.step(ActionRef::Continuous(&a), ObsMut::actor_only(&mut obs));
         }
         return;
     }

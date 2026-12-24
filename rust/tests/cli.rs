@@ -33,6 +33,23 @@ fn invalid_training_options_fail() {
 }
 
 #[test]
+fn dqn_routes_default_and_explicit_cartpole() {
+    for args in [&[][..], &["--env", "cartpole"][..]] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ferroflow"))
+            .args(["--algo", "dqn", "--steps", "4"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("dqn step 4/4"));
+    }
+}
+
+#[test]
 fn valid_flags_and_short_runs_succeed() {
     for args in [
         concat!(

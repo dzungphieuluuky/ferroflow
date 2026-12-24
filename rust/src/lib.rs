@@ -7,7 +7,7 @@
 
 pub mod backend;
 pub mod checkpoint;
-mod collector;
+pub mod collector;
 mod critics;
 pub mod dqn;
 pub mod env;

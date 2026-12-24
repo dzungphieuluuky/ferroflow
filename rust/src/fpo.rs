@@ -6,6 +6,7 @@ use crate::gen_policy::{time_embed, TIME_DIM};
 use crate::mlp::{Activation, Net};
 use crate::ppo::shuffle;
 use crate::storage::{RolloutShape, TrajectoryStorage};
+use crate::vec_env::ActionBatch;
 use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -638,7 +639,8 @@ fn train_backend<B: FpoBackend>(
         "invalid FPO configuration"
     );
 
-    let (mut rollout, mut obs) = Collector::start(envs, &mut rng);
+    let mut rollout = Collector::start(envs, &mut rng);
+    let mut obs = rollout.obs().actor.to_vec();
     let mut obs_norm = cfg.norm_obs.then(|| crate::env::ObsNormalizer::new(od));
     if let Some(norm) = &mut obs_norm {
         norm.update(&obs);
@@ -707,23 +709,31 @@ fn train_backend<B: FpoBackend>(
                     env_acts[idx] = flow_acts[idx].clamp(-1.0, 1.0) * b;
                 }
             }
-            obs = rollout.step(&env_acts, &mut rng, None);
+            let transition = rollout.step(ActionBatch::Continuous(&env_acts), &mut rng);
+            obs.copy_from_slice(transition.obs.actor);
+            let rewards = &mut storage.rew[base..base + n_envs];
+            rewards.copy_from_slice(transition.rewards);
+            let timeouts: Vec<_> = transition
+                .final_obs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| transition.truncated[*i] && !transition.terminated[*i])
+                .map(|(i, last)| {
+                    let last = last.as_ref().unwrap();
+                    (
+                        i,
+                        obs_norm
+                            .as_ref()
+                            .map_or_else(|| last.clone(), |norm| norm.normalize(last)),
+                    )
+                })
+                .collect();
+            backend.bootstrap_timeouts(&timeouts, rewards, cfg.gamma);
             if let Some(norm) = &mut obs_norm {
-                if !rollout.timeouts.is_empty() {
-                    let norm_timeouts: Vec<(usize, Vec<f32>)> = rollout
-                        .timeouts
-                        .iter()
-                        .map(|(i, last)| (*i, norm.normalize(last)))
-                        .collect();
-                    backend.bootstrap_timeouts(&norm_timeouts, &mut rollout.rewards, cfg.gamma);
-                }
                 norm.update(&obs);
                 obs = norm.normalize(&obs);
-            } else {
-                backend.bootstrap_timeouts(&rollout.timeouts, &mut rollout.rewards, cfg.gamma);
             }
-            storage.rew[base..base + n_envs].copy_from_slice(&rollout.rewards);
-            storage.done[base..base + n_envs].copy_from_slice(&rollout.dones);
+            transition.write_dones(&mut storage.done[base..base + n_envs]);
         }
         if let Some(chunk) = deferred_cfm {
             for first in (0..batch).step_by(chunk) {

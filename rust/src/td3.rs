@@ -4,6 +4,7 @@ use crate::collector::{Collector, Envs};
 use crate::env::{Env, Rng};
 use crate::mlp::{Activation, Net};
 use crate::replay::{ReplayBatch, ReplayBuffer};
+use crate::vec_env::ActionBatch;
 use std::time::Instant;
 
 #[derive(Clone)]
@@ -209,7 +210,8 @@ fn learn<P: Policy>(
     let mut target_actor = actor.clone();
     let mut rb = ReplayBuffer::new(cfg.buffer_size, od, ad);
     let mut batch = crate::replay::ReplayBatch::with_capacity(cfg.batch_size, od, ad);
-    let (mut rollout, mut obs) = Collector::start(envs, &mut rng);
+    let mut rollout = Collector::start(envs, &mut rng);
+    let mut obs = rollout.obs().actor.to_vec();
     let start = Instant::now();
     let mut profile = if single {
         crate::telemetry::UpdateProfile::new()
@@ -239,7 +241,9 @@ fn learn<P: Policy>(
                 }
             }
         }
-        obs = rollout.step(&actions, &mut rng, Some((&mut rb, &obs)));
+        let transition = rollout.step(ActionBatch::Continuous(&actions), &mut rng);
+        rb.push_vector(&obs, &actions, &transition);
+        obs.copy_from_slice(transition.obs.actor);
         // Scalar sampling uses replacement even if there are fewer rows than a batch.
         if global >= cfg.learning_starts && (single || rb.len() >= cfg.batch_size) {
             for _ in 0..updates_per_iter {

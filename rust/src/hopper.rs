@@ -1,5 +1,5 @@
 //! MuJoCo locomotion environments. All four tasks use a 1000-step time limit.
-use crate::env::{Env, Rng};
+use crate::env::{ActionRef, ActionSpace, Env, ObsMut, ObsSpec, Rng, Termination};
 use mujoco_rs::prelude::*;
 use std::sync::Arc;
 
@@ -126,34 +126,30 @@ macro_rules! environment {
             }
         }
         impl Env for $name {
-            fn obs_dim(&self) -> usize {
-                $obs
+            fn obs_spec(&self) -> ObsSpec {
+                ObsSpec {
+                    actor_dim: $obs,
+                    critic_dim: None,
+                }
             }
-            fn act_dim(&self) -> usize {
-                $act
+            fn action_space(&self) -> ActionSpace {
+                ActionSpace::Continuous {
+                    bounds: vec![1.; $act],
+                }
             }
-            fn act_bound(&self) -> Vec<f32> {
-                vec![1.; $act]
+            fn reset(&mut self, rng: &mut Rng, out: ObsMut<'_>) {
+                self.sim.reset_into(rng, out.actor);
             }
-            fn reset(&mut self, rng: &mut Rng) -> Vec<f32> {
-                let mut out = vec![0.0f32; $obs];
-                self.sim.reset_into(rng, &mut out);
-                out
-            }
-            fn reset_into(&mut self, rng: &mut Rng, out: &mut [f32]) {
-                self.sim.reset_into(rng, out);
-            }
-            fn step(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool) {
-                let (obs, r, term, trunc) = self.step_ex(action);
-                (obs, r, term || trunc)
-            }
-            fn step_ex(&mut self, action: &[f32]) -> (Vec<f32>, f32, bool, bool) {
-                let mut out = vec![0.0f32; $obs];
-                let (r, term, trunc) = self.sim.advance_into(action, &mut out);
-                (out, r, term, trunc)
-            }
-            fn step_ex_into(&mut self, action: &[f32], out: &mut [f32]) -> (f32, bool, bool) {
-                self.sim.advance_into(action, out)
+            fn step(&mut self, action: ActionRef<'_>, out: ObsMut<'_>) -> (f32, Termination) {
+                let (reward, terminated, truncated) =
+                    self.sim.advance_into(action.continuous($act), out.actor);
+                (
+                    reward,
+                    Termination {
+                        terminated,
+                        truncated,
+                    },
+                )
             }
         }
     };
@@ -166,18 +162,28 @@ environment!(Ant, 27, 8);
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn reset(env: &mut dyn Env, rng: &mut Rng) -> Vec<f32> {
+        let mut obs = vec![0.; env.obs_spec().actor_dim];
+        env.reset(rng, ObsMut::actor_only(&mut obs));
+        obs
+    }
+    fn step(env: &mut dyn Env, action: &[f32]) -> (Vec<f32>, f32, Termination) {
+        let mut obs = vec![0.; env.obs_spec().actor_dim];
+        let (r, end) = env.step(ActionRef::Continuous(action), ObsMut::actor_only(&mut obs));
+        (obs, r, end)
+    }
 
     #[test]
     fn hopper_reset_and_step_shapes() {
         let mut rng = Rng::new(1);
         let xml = format!("{}/assets/hopper.xml", env!("CARGO_MANIFEST_DIR"));
         let mut env = Hopper::new(&xml).expect("load hopper");
-        let obs = env.reset(&mut rng);
+        let obs = reset(&mut env, &mut rng);
         assert!(obs.len() == 11);
         for v in obs.iter() {
             assert!(v.is_finite());
         }
-        let (next, reward, _) = env.step(&[0.0, 0.0, 0.0]);
+        let (next, reward, _) = step(&mut env, &[0.0, 0.0, 0.0]);
         assert!(next.len() == 11);
         assert!(reward.is_finite());
     }
@@ -187,12 +193,12 @@ mod tests {
         let mut rng = Rng::new(1);
         let xml = format!("{}/assets/half_cheetah.xml", env!("CARGO_MANIFEST_DIR"));
         let mut env = HalfCheetah::new(&xml).expect("load halfcheetah");
-        let obs = env.reset(&mut rng);
+        let obs = reset(&mut env, &mut rng);
         assert_eq!(obs.len(), 17);
-        let (next, reward, term, _trunc) = env.step_ex(&[0.0; 6]);
+        let (next, reward, end) = step(&mut env, &[0.0; 6]);
         assert_eq!(next.len(), 17);
         assert!(reward.is_finite());
-        assert!(!term);
+        assert!(!end.terminated);
     }
 
     #[test]
@@ -202,7 +208,7 @@ mod tests {
         let mut b = Hopper::new(&xml).expect("hopper b");
         let mut ra = Rng::new(77);
         let mut rb = Rng::new(77);
-        assert_eq!(a.reset(&mut ra), b.reset(&mut rb));
+        assert_eq!(reset(&mut a, &mut ra), reset(&mut b, &mut rb));
         let mut act_rng = Rng::new(99);
         for _ in 0..1000 {
             let act = [
@@ -210,16 +216,16 @@ mod tests {
                 act_rng.uniform(-1.0, 1.0),
                 act_rng.uniform(-1.0, 1.0),
             ];
-            let (oa, wa, ta, tra) = a.step_ex(&act);
-            let (ob, wb, tb, trb) = b.step_ex(&act);
+            let (oa, wa, ta) = step(&mut a, &act);
+            let (ob, wb, tb) = step(&mut b, &act);
             assert_eq!(ta, tb);
-            assert_eq!(tra, trb);
+
             assert!((wa - wb).abs() <= 1e-8);
             for (x, y) in oa.iter().zip(ob.iter()) {
                 assert!((x - y).abs() <= 1e-8);
             }
-            if ta || tra {
-                assert_eq!(a.reset(&mut ra), b.reset(&mut rb));
+            if ta.is_done() {
+                assert_eq!(reset(&mut a, &mut ra), reset(&mut b, &mut rb));
             }
         }
     }
@@ -232,14 +238,14 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         ))
         .unwrap();
-        assert_eq!(w.reset(&mut rng).len(), 17);
-        let (wo, wr, _, _) = w.step_ex(&[0.0; 6]);
+        assert_eq!(reset(&mut w, &mut rng).len(), 17);
+        let (wo, wr, _) = step(&mut w, &[0.0; 6]);
         assert_eq!(wo.len(), 17);
         assert!(wr.is_finite());
 
         let mut a = Ant::new(&format!("{}/assets/ant.xml", env!("CARGO_MANIFEST_DIR"))).unwrap();
-        assert_eq!(a.reset(&mut rng).len(), 27);
-        let (ao, ar, _, _) = a.step_ex(&[0.0; 8]);
+        assert_eq!(reset(&mut a, &mut rng).len(), 27);
+        let (ao, ar, _) = step(&mut a, &[0.0; 8]);
         assert_eq!(ao.len(), 27);
         assert!(ar.is_finite());
     }
