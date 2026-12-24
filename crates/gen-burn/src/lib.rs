@@ -263,30 +263,11 @@ mod ppo_backend;
 #[cfg(feature = "rl")]
 pub use ppo_backend::{BurnPpoBackend, UpdateHealth};
 
-/// Adapt the common PPO hyperparameter container to A2C's synchronous
-/// one-epoch, full-rollout, unclipped optimization semantics.
-#[cfg(feature = "rl")]
-pub fn a2c_configuration(
-    cfg: &ferroflow::ppo::Config,
-    environments: usize,
-) -> ferroflow::ppo::Config {
-    assert!(environments > 0);
-    let mut config = cfg.clone();
-    config.epochs = 1;
-    config.minibatch = config
-        .rollout_steps
-        .checked_mul(environments)
-        .expect("A2C rollout size overflow");
-    config.target_kl = None;
-    config.clip_vloss = false;
-    config
-}
-
 /// Run continuous-action A2C with Burn trainable weights and Adam, while the
 /// existing native collector handles deterministic environment interaction.
 #[cfg(feature = "rl")]
 pub fn run_burn_a2c(
-    cfg: &ferroflow::ppo::Config,
+    cfg: &ferroflow::ppo::A2cConfig,
     venv: &mut ferroflow::vec_env::VecEnv,
     device: &Device,
 ) -> f32 {
@@ -296,14 +277,13 @@ pub fn run_burn_a2c(
 /// A2C learning-health snapshots measure real Burn optimizer updates.
 #[cfg(feature = "rl")]
 pub fn run_burn_a2c_observed(
-    cfg: &ferroflow::ppo::Config,
+    cfg: &ferroflow::ppo::A2cConfig,
     venv: &mut ferroflow::vec_env::VecEnv,
     device: &Device,
     mut observe: impl FnMut(&BurnPpoBackend, usize, usize, f32),
 ) -> f32 {
-    let a2c_cfg = a2c_configuration(cfg, venv.num_envs());
-    let mut rng = ferroflow::env::Rng::new(a2c_cfg.seed);
-    let rollout = if a2c_cfg.ortho_init {
+    let mut rng = ferroflow::env::Rng::new(cfg.seed);
+    let rollout = if cfg.ortho_init {
         ferroflow::backend::StdBackend::new_orthogonal(
             &mut rng,
             venv.obs_dim(),
@@ -321,38 +301,15 @@ pub fn run_burn_a2c_observed(
     let mut backend = BurnPpoBackend::new(rollout, device);
     let mut updates = 0usize;
     let mut last_loss = 0.0f32;
-    ferroflow::ppo::run_vec_a2c_observed(
-        &a2c_cfg,
-        venv,
-        &mut backend,
-        &mut rng,
-        |backend, steps, _| {
-            for health in backend.take_health() {
-                assert!(health.actor.is_finite() && health.critic.is_finite());
-                assert!(health.actor_grad.is_finite() && health.critic_grad.is_finite());
-                last_loss = health.actor + health.critic;
-                updates += 1;
-            }
-            observe(backend, steps, updates, last_loss);
-        },
-    )
-}
-
-#[cfg(all(test, feature = "cpu", feature = "rl"))]
-mod a2c_config_tests {
-    #[test]
-    fn ppo_defaults_are_adapted_to_a2c_full_batch_update() {
-        let ppo = ferroflow::ppo::Config::default();
-        let cfg = super::a2c_configuration(&ppo, 4);
-        assert_eq!(cfg.epochs, 1);
-        assert_eq!(cfg.minibatch, cfg.rollout_steps * 4);
-        assert_eq!(cfg.target_kl, None);
-        assert!(!cfg.clip_vloss);
-        assert_eq!(cfg.lr, ppo.lr);
-        assert_eq!(cfg.total_steps, ppo.total_steps);
-        assert_eq!(cfg.gamma, ppo.gamma);
-        assert!(cfg.validate(4).is_ok());
-    }
+    ferroflow::ppo::run_vec_observed(cfg, venv, &mut backend, &mut rng, |backend, steps, _| {
+        for health in backend.take_health() {
+            assert!(health.actor.is_finite() && health.critic.is_finite());
+            assert!(health.actor_grad.is_finite() && health.critic_grad.is_finite());
+            last_loss = health.actor + health.critic;
+            updates += 1;
+        }
+        observe(backend, steps, updates, last_loss);
+    })
 }
 
 #[cfg(all(test, feature = "rl"))]

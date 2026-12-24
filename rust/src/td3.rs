@@ -76,20 +76,6 @@ impl Config {
 }
 
 use crate::critics::{concat_obs_act, TwinQ};
-pub(crate) trait Policy: Clone {
-    const NAME: &'static str;
-    fn sample(&self, obs: &[f32], b: usize, rng: &mut Rng) -> Vec<f32>;
-    fn update(
-        &mut self,
-        batch: &ReplayBatch,
-        bound: &[f32],
-        critic: &mut Net,
-        rng: &mut Rng,
-        lr: f32,
-        t: f32,
-    );
-    fn polyak_from(&mut self, src: &Self, tau: f32);
-}
 
 /// Gradient of negative mean Q with respect to actions in physical units.
 pub(crate) fn action_gradient(critic: &mut Net, batch: &ReplayBatch, act: &[f32]) -> Vec<f32> {
@@ -104,43 +90,34 @@ pub(crate) fn action_gradient(critic: &mut Net, batch: &ReplayBatch, act: &[f32]
         .collect()
 }
 
-impl Policy for Net {
-    const NAME: &'static str = "td3";
-    fn sample(&self, obs: &[f32], b: usize, _: &mut Rng) -> Vec<f32> {
-        self.forward_eval(obs, b)
-            .into_iter()
-            .map(f32::tanh)
-            .collect()
+fn sample(actor: &Net, obs: &[f32], b: usize) -> Vec<f32> {
+    actor
+        .forward_eval(obs, b)
+        .into_iter()
+        .map(f32::tanh)
+        .collect()
+}
+fn update_actor(
+    actor: &mut Net,
+    batch: &ReplayBatch,
+    bound: &[f32],
+    critic: &mut Net,
+    lr: f32,
+    t: f32,
+) {
+    let b = batch.rew.len();
+    let (mut raw, cache) = actor.forward(&batch.obs, b);
+    for x in &mut raw {
+        *x = x.tanh();
     }
-    fn update(
-        &mut self,
-        batch: &ReplayBatch,
-        bound: &[f32],
-        critic: &mut Net,
-        _: &mut Rng,
-        lr: f32,
-        t: f32,
-    ) {
-        let b = batch.rew.len();
-        let (mut raw, cache) = self.forward(&batch.obs, b);
-        for x in &mut raw {
-            *x = x.tanh();
-        }
-        let act: Vec<_> = raw
-            .iter()
-            .zip(bound.iter().cycle())
-            .map(|(x, s)| x * s)
-            .collect();
-        let mut grad = action_gradient(critic, batch, &act);
-        for ((g, x), s) in grad.iter_mut().zip(raw).zip(bound.iter().cycle()) {
-            *g *= *s * (1. - x * x);
-        }
-        self.backward_parameters(&cache, b, &grad);
-        self.adam_zero(lr, t);
+    let mut act = raw.clone();
+    crate::env::scale_to_env(&mut act, bound);
+    let mut grad = action_gradient(critic, batch, &act);
+    for ((g, x), s) in grad.iter_mut().zip(raw).zip(bound.iter().cycle()) {
+        *g *= *s * (1. - x * x);
     }
-    fn polyak_from(&mut self, src: &Self, tau: f32) {
-        Net::polyak_from(self, src, tau);
-    }
+    actor.backward_parameters(&cache, b, &grad);
+    actor.adam_zero(lr, t);
 }
 
 fn deterministic(rng: &mut Rng, od: usize, ad: usize, cfg: &Config) -> Net {
@@ -154,50 +131,19 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
 
 /// Inspect the deterministic actor before and after training, with its optimizer step count.
 pub fn run_observed(cfg: &Config, env: &mut dyn Env, observe: impl FnMut(&Net, usize)) -> f32 {
-    train(
-        cfg,
-        env,
-        |rng, od, ad| deterministic(rng, od, ad, cfg),
-        observe,
-    )
-    .0
+    learn(cfg, Envs::Single(env), observe)
 }
-pub(crate) fn train<P: Policy>(
-    cfg: &Config,
-    env: &mut dyn Env,
-    make: impl FnOnce(&mut Rng, usize, usize) -> P,
-    observe: impl FnMut(&P, usize),
-) -> (f32, P) {
-    learn(cfg, Envs::Single(env), make, observe)
-}
-
 /// Vectorized TD3 over `VecEnv` (supports persistent thread pool with `parallel_steps`).
 pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv, parallel_steps: bool) -> f32 {
-    train_vec(cfg, venv, parallel_steps, |rng, od, ad| {
-        deterministic(rng, od, ad, cfg)
-    })
+    learn(cfg, Envs::Batch(venv, parallel_steps), |_, _| {})
 }
-pub(crate) fn train_vec<P: Policy>(
-    cfg: &Config,
-    venv: &mut crate::vec_env::VecEnv,
-    parallel_steps: bool,
-    make: impl FnOnce(&mut Rng, usize, usize) -> P,
-) -> f32 {
-    learn(cfg, Envs::Batch(venv, parallel_steps), make, |_, _| {}).0
-}
-fn learn<P: Policy>(
-    cfg: &Config,
-    envs: Envs<'_>,
-    make: impl FnOnce(&mut Rng, usize, usize) -> P,
-    observe: impl FnMut(&P, usize),
-) -> (f32, P) {
+fn learn(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> f32 {
     let single = envs.single();
     let (od, ad, n_envs) = envs.shape();
     let iters = crate::collector::complete_batches(cfg.total_steps, n_envs);
     let bound = envs.bounds();
     let mut rng = Rng::new(cfg.seed);
-    let mut actor = make(&mut rng, od, ad);
-    let mut observe = observe;
+    let mut actor = deterministic(&mut rng, od, ad, cfg);
     observe(&actor, 0);
     cfg.validate();
     let mut critics = TwinQ::new_with_arch(
@@ -224,23 +170,16 @@ fn learn<P: Policy>(
 
     for step in 0..iters {
         let global = step * n_envs;
-        let mut actions = vec![0.0f32; n_envs * ad];
-        if global < cfg.learning_starts {
-            for e in 0..n_envs {
-                for (d, &bd) in bound.iter().enumerate() {
-                    actions[e * ad + d] = rng.uniform(-bd, bd);
-                }
-            }
+        let mut actions = if global < cfg.learning_starts {
+            (0..n_envs * ad).map(|_| rng.uniform(-1., 1.)).collect()
         } else {
-            let raw = actor.sample(&obs, n_envs, &mut rng);
-            for e in 0..n_envs {
-                for (d, &bd) in bound.iter().enumerate() {
-                    let idx = e * ad + d;
-                    actions[idx] =
-                        (raw[idx] * bd + rng.normal() * cfg.exploration_noise * bd).clamp(-bd, bd);
-                }
+            let mut actions = sample(&actor, &obs, n_envs);
+            for x in &mut actions {
+                *x += rng.normal() * cfg.exploration_noise;
             }
-        }
+            actions
+        };
+        crate::env::scale_to_env(&mut actions, &bound);
         let transition = rollout.step(ActionBatch::Continuous(&actions), &mut rng);
         rb.push_batch(&obs, &actions, &transition);
         obs.copy_from_slice(transition.obs.actor);
@@ -252,26 +191,21 @@ fn learn<P: Policy>(
                 let b = cfg.batch_size;
 
                 // Target policy smoothing
-                let next_raw = target_actor.sample(&batch.next_obs, b, &mut rng);
-                let mut next_act = vec![0.0f32; b * ad];
-                for k in 0..b {
-                    for (d, &bd) in bound.iter().enumerate() {
-                        let idx = k * ad + d;
-                        let noise = (rng.normal() * cfg.policy_noise * bd)
-                            .clamp(-cfg.noise_clip * bd, cfg.noise_clip * bd);
-                        next_act[idx] = (next_raw[idx] * bd + noise).clamp(-bd, bd);
-                    }
+                let mut next_act = sample(&target_actor, &batch.next_obs, b);
+                for x in &mut next_act {
+                    *x += (rng.normal() * cfg.policy_noise).clamp(-cfg.noise_clip, cfg.noise_clip);
                 }
+                crate::env::scale_to_env(&mut next_act, &bound);
                 critics.update(&batch, &next_act, cfg.gamma, cfg.lr, |_, q| q);
                 profile.critic(tick);
 
                 if grad_step.is_multiple_of(cfg.policy_frequency) {
                     let tick = profile.now();
-                    actor.update(
+                    update_actor(
+                        &mut actor,
                         &batch,
                         &bound,
                         &mut critics.online[0],
-                        &mut rng,
                         cfg.lr,
                         a_adam_t,
                     );
@@ -288,8 +222,7 @@ fn learn<P: Policy>(
         if single && (step + 1) % (cfg.total_steps / 5).max(1) == 0 {
             let avg = rollout.average();
             println!(
-                "{} step {}/{} ep_return {:.1} elapsed {:.1}s",
-                P::NAME,
+                "td3 step {}/{} ep_return {:.1} elapsed {:.1}s",
                 step + 1,
                 cfg.total_steps,
                 avg,
@@ -299,7 +232,7 @@ fn learn<P: Policy>(
     }
     profile.report();
     observe(&actor, (a_adam_t - 1.) as usize);
-    (rollout.average(), actor)
+    rollout.average()
 }
 
 #[cfg(test)]

@@ -1,7 +1,9 @@
 // PPO for continuous control over any Env and any PolicyBackend.
 // Single-env and VecEnv rollouts, GAE, clipped surrogate, optional clipped value loss.
 
-use crate::backend::{PolicyBackend, PpoBatch, PpoUpdateParams, StdBackend};
+use crate::backend::{
+    OnPolicyUpdate, PolicyBackend, PpoBatch, PpoHyperparams, StdBackend, UpdateParams,
+};
 use crate::collector::{Collector, Envs};
 use crate::env::{Env, Rng};
 use crate::mlp::ActorCritic;
@@ -40,23 +42,17 @@ impl MinibatchScratch {
 }
 
 #[derive(Clone)]
-pub struct Config {
+pub struct PolicyConfig<S> {
+    pub update: S,
     pub seed: u64,
     pub total_steps: usize,
     pub lr: f32,
     pub gamma: f32,
     pub gae_lambda: f32,
     pub rollout_steps: usize,
-    pub epochs: usize,
-    pub minibatch: usize,
-    pub clip: f32,
     pub vf_coef: f32,
     pub ent_coef: f32,
     pub max_grad_norm: f32,
-    pub clip_vloss: bool,
-    pub target_kl: Option<f32>,
-    /// RSL-RL KL-adaptive learning rate target; overrides linear LR decay when set.
-    pub desired_kl: Option<f32>,
     pub norm_obs: bool,
     pub norm_reward: bool,
     pub ortho_init: bool,
@@ -69,24 +65,21 @@ pub struct Config {
     pub parallel_steps: bool,
 }
 
-impl Default for Config {
+pub type Config = PolicyConfig<PpoHyperparams>;
+pub type A2cConfig = PolicyConfig<crate::backend::A2cHyperparams>;
+impl<S: Default> Default for PolicyConfig<S> {
     fn default() -> Self {
-        Config {
+        Self {
+            update: S::default(),
             seed: 1,
             total_steps: 100_000,
             lr: 3e-4,
             gamma: 0.99,
             gae_lambda: 0.95,
             rollout_steps: 2048,
-            epochs: 10,
-            minibatch: 64,
-            clip: 0.2,
             vf_coef: 0.5,
             ent_coef: 0.0,
             max_grad_norm: 0.5,
-            clip_vloss: false,
-            target_kl: Some(0.02),
-            desired_kl: None,
             norm_obs: false,
             norm_reward: true,
             ortho_init: false,
@@ -101,13 +94,26 @@ impl Default for Config {
     }
 }
 
-impl Config {
+impl<S: Copy + Into<OnPolicyUpdate>> PolicyConfig<S> {
     /// Reject invalid or unrepresentable PPO schedules before collecting data.
     pub fn validate(&self, n_envs: usize) -> Result<(), String> {
-        if n_envs == 0 || self.rollout_steps == 0 || self.minibatch == 0 || self.epochs == 0 {
+        if n_envs == 0 || self.rollout_steps == 0 {
             return Err(
                 "PPO environment count, rollout, minibatch and epochs must be positive".into(),
             );
+        }
+        if let OnPolicyUpdate::Ppo(p) = self.update.into() {
+            if p.epochs == 0
+                || p.minibatch == 0
+                || !(0.0..1.).contains(&p.clip)
+                || p.clip == 0.
+                || [p.target_kl, p.desired_kl]
+                    .into_iter()
+                    .flatten()
+                    .any(|x| !x.is_finite() || x <= 0.)
+            {
+                return Err("invalid PPO epochs, minibatch, clipping or KL target".into());
+            }
         }
         if self.total_steps == 0 || !self.total_steps.is_multiple_of(n_envs) {
             return Err(
@@ -123,16 +129,12 @@ impl Config {
             || !(0.0..=1.0).contains(&self.gamma)
             || !self.gae_lambda.is_finite()
             || !(0.0..=1.0).contains(&self.gae_lambda)
-            || !self.clip.is_finite()
-            || !(0.0..1.0).contains(&self.clip)
             || !self.vf_coef.is_finite()
             || self.vf_coef < 0.0
             || !self.ent_coef.is_finite()
             || self.ent_coef < 0.0
             || !self.max_grad_norm.is_finite()
             || self.max_grad_norm < 0.0
-            || self.target_kl.is_some_and(|v| !v.is_finite() || v <= 0.0)
-            || self.desired_kl.is_some_and(|v| !v.is_finite() || v <= 0.0)
         {
             return Err("PPO hyperparameters must be finite and within supported ranges".into());
         }
@@ -216,7 +218,7 @@ pub fn bench_single_env(env: &mut dyn Env, steps: usize, seed: u64) -> (f64, f64
     (steps as f64 / elapsed, elapsed / steps as f64 * 1000.0)
 }
 
-pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
+pub fn run(cfg: &PolicyConfig<impl Copy + Into<OnPolicyUpdate>>, env: &mut dyn Env) -> f32 {
     let mut rng = Rng::new(cfg.seed);
     let spec = env.obs_spec();
     let bounds = env.action_space().bounds();
@@ -236,7 +238,7 @@ pub fn run(cfg: &Config, env: &mut dyn Env) -> f32 {
 }
 
 pub fn run_with_backend<B: PolicyBackend>(
-    cfg: &Config,
+    cfg: &PolicyConfig<impl Copy + Into<OnPolicyUpdate>>,
     env: &mut dyn Env,
     backend: &mut B,
     rng: &mut Rng,
@@ -247,7 +249,10 @@ pub fn run_with_backend<B: PolicyBackend>(
 // Batched PPO over a VecEnv. cfg.rollout_steps is steps per env per
 // iteration, so each iteration collects rollout_steps by num_envs samples.
 // cfg.total_steps counts env steps across all envs.
-pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv) -> f32 {
+pub fn run_vec(
+    cfg: &PolicyConfig<impl Copy + Into<OnPolicyUpdate>>,
+    venv: &mut crate::vec_env::VecEnv,
+) -> f32 {
     let mut rng = Rng::new(cfg.seed);
     let mut backend = StdBackend::new_with_arch(
         &mut rng,
@@ -265,7 +270,7 @@ pub fn run_vec(cfg: &Config, venv: &mut crate::vec_env::VecEnv) -> f32 {
 }
 
 pub fn run_vec_with_backend<B: PolicyBackend>(
-    cfg: &Config,
+    cfg: &PolicyConfig<impl Copy + Into<OnPolicyUpdate>>,
     venv: &mut crate::vec_env::VecEnv,
     backend: &mut B,
     rng: &mut Rng,
@@ -275,7 +280,7 @@ pub fn run_vec_with_backend<B: PolicyBackend>(
 
 /// Report the initial policy and each complete rollout without consuming trainer RNG.
 pub fn run_vec_observed<B: PolicyBackend>(
-    cfg: &Config,
+    cfg: &PolicyConfig<impl Copy + Into<OnPolicyUpdate>>,
     venv: &mut crate::vec_env::VecEnv,
     backend: &mut B,
     rng: &mut Rng,
@@ -291,7 +296,7 @@ pub fn run_vec_observed<B: PolicyBackend>(
 }
 /// W7 reports cumulative training seconds, excluding observer evaluation and checkpoint I/O.
 pub fn run_vec_timed(
-    cfg: &Config,
+    cfg: &PolicyConfig<impl Copy + Into<OnPolicyUpdate>>,
     venv: &mut crate::vec_env::VecEnv,
     backend: &mut StdBackend,
     rng: &mut Rng,
@@ -312,46 +317,25 @@ pub fn run_vec_timed(
             observe(policy, steps, elapsed.as_secs_f64());
             last = Instant::now();
         },
-        false,
-        None,
-    )
-}
-
-/// A2C: n-step GAE rollout, one synchronous full-batch update, no policy
-/// clipping, constant learning rate, and no advantage normalization.
-pub fn run_vec_a2c_observed<B: PolicyBackend>(
-    cfg: &Config,
-    venv: &mut crate::vec_env::VecEnv,
-    backend: &mut B,
-    rng: &mut Rng,
-    observe: impl FnMut(&B, usize, f32),
-) -> f32 {
-    train_impl::<_, false>(
-        cfg,
-        Envs::Batch(venv, cfg.parallel_steps),
-        backend,
-        rng,
-        observe,
-        true,
         None,
     )
 }
 
 fn train<B: PolicyBackend>(
-    cfg: &Config,
+    cfg: &PolicyConfig<impl Copy + Into<OnPolicyUpdate>>,
     envs: Envs<'_>,
     backend: &mut B,
     rng: &mut Rng,
     observe: impl FnMut(&B, usize, f32),
 ) -> f32 {
-    train_impl::<_, false>(cfg, envs, backend, rng, observe, false, None)
+    train_impl::<_, false>(cfg, envs, backend, rng, observe, None)
 }
 
 /// PPO with an opt-in state-novelty reward hook. Called before each environment
 /// step with the current observation batch; return one intrinsic bonus per env.
 /// By default PPO does not allocate or evaluate intrinsic rewards.
 pub fn run_vec_with_backend_and_intrinsic_observed<B: PolicyBackend>(
-    cfg: &Config,
+    cfg: &PolicyConfig<impl Copy + Into<OnPolicyUpdate>>,
     venv: &mut crate::vec_env::VecEnv,
     backend: &mut B,
     rng: &mut Rng,
@@ -364,7 +348,6 @@ pub fn run_vec_with_backend_and_intrinsic_observed<B: PolicyBackend>(
         backend,
         rng,
         observe,
-        false,
         Some(&mut intrinsic),
     )
 }
@@ -384,12 +367,11 @@ fn add_intrinsic_rewards(rewards: &mut [f32], bonuses: &[f32]) {
 type IntrinsicRewardHook<'a> = dyn FnMut(&[f32], usize) -> Vec<f32> + 'a;
 
 fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
-    cfg: &Config,
+    cfg: &PolicyConfig<impl Copy + Into<OnPolicyUpdate>>,
     envs: Envs<'_>,
     backend: &mut B,
     rng: &mut Rng,
     mut observe: impl FnMut(&B, usize, f32),
-    a2c: bool,
     mut intrinsic: Option<&mut IntrinsicRewardHook<'_>>,
 ) -> f32 {
     let (od, ad, n_envs) = envs.shape();
@@ -424,16 +406,11 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
         },
     );
     let full_batch = cfg.rollout_steps * n_envs;
-    if a2c {
-        assert!(
-            cfg.epochs == 1 && cfg.minibatch >= full_batch,
-            "A2C requires exactly one update over a full rollout"
-        );
-        assert!(
-            cfg.target_kl.is_none() && !cfg.clip_vloss,
-            "A2C does not use PPO clipping or target KL"
-        );
-    }
+    let update = cfg.update.into();
+    let (epochs, minibatch, target_kl, desired_kl) = match update {
+        OnPolicyUpdate::Ppo(p) => (p.epochs, p.minibatch, p.target_kl, p.desired_kl),
+        OnPolicyUpdate::A2c(_) => (1, full_batch, None, None),
+    };
     let total_iters = (cfg.total_steps / n_envs).div_ceil(cfg.rollout_steps);
     let mut global = 0usize;
     let mut adaptive_lr = cfg.lr;
@@ -448,8 +425,7 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
     let mut extra = PpoRolloutExtra {
         logp: vec![0.; full_batch],
     };
-    let mut mb_scratch =
-        MinibatchScratch::new(cfg.minibatch.min(full_batch), od, cod, ad, asymmetric);
+    let mut mb_scratch = MinibatchScratch::new(minibatch.min(full_batch), od, cod, ad, asymmetric);
     let mut order: Vec<usize> = (0..full_batch).collect();
     let (mut logps, mut vals) = (vec![0.], vec![0.]);
     let start = Instant::now();
@@ -567,29 +543,25 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
                 "nonfinite PPO targets"
             );
         }
-        let lr_now = if a2c {
-            cfg.lr
-        } else if cfg.desired_kl.is_some() {
-            adaptive_lr
-        } else {
-            cfg.lr * (1.0 - iter as f32 / total_iters as f32)
+        let lr_now = match update {
+            OnPolicyUpdate::A2c(_) => cfg.lr,
+            OnPolicyUpdate::Ppo(_) if desired_kl.is_some() => adaptive_lr,
+            OnPolicyUpdate::Ppo(_) => cfg.lr * (1. - iter as f32 / total_iters as f32),
         };
-        let mut params = PpoUpdateParams {
-            a2c,
+        let mut params = UpdateParams {
+            update,
             lr: lr_now,
-            clip: cfg.clip,
             vf_coef: cfg.vf_coef,
             ent_coef: cfg.ent_coef,
             max_grad_norm: cfg.max_grad_norm,
-            clip_vloss: cfg.clip_vloss,
         };
-        for _epoch in 0..cfg.epochs {
+        for _epoch in 0..epochs {
             shuffle(&mut order, rng);
             let mut start_idx = 0usize;
             let mut kl_sum = 0.0f32;
             let mut mb_count = 0usize;
             while start_idx != batch {
-                let end = start_idx.saturating_add(cfg.minibatch).min(batch);
+                let end = start_idx.saturating_add(minibatch).min(batch);
                 let mb = &order[start_idx..end];
                 let st = update_minibatch(backend, &storage, &extra, &mut mb_scratch, mb, &params);
                 if CHECK_FINITE {
@@ -600,21 +572,19 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
                         "nonfinite PPO update"
                     );
                 }
-                if let Some(dkl) = cfg.desired_kl {
-                    if !a2c {
-                        if st.approx_kl > dkl * 2.0 {
-                            adaptive_lr = (adaptive_lr / 1.5).max(1e-5);
-                        } else if st.approx_kl < dkl * 0.5 && st.approx_kl > 0.0 {
-                            adaptive_lr = (adaptive_lr * 1.5).min(1e-2);
-                        }
-                        params.lr = adaptive_lr;
+                if let Some(dkl) = desired_kl {
+                    if st.approx_kl > dkl * 2.0 {
+                        adaptive_lr = (adaptive_lr / 1.5).max(1e-5);
+                    } else if st.approx_kl < dkl * 0.5 && st.approx_kl > 0.0 {
+                        adaptive_lr = (adaptive_lr * 1.5).min(1e-2);
                     }
+                    params.lr = adaptive_lr;
                 }
                 kl_sum += st.approx_kl;
                 mb_count += 1;
                 start_idx = end;
             }
-            if let Some(tkl) = cfg.target_kl {
+            if let Some(tkl) = target_kl {
                 if mb_count > 0 && kl_sum / mb_count as f32 > tkl {
                     break;
                 }
@@ -665,7 +635,7 @@ fn update_minibatch<B: PolicyBackend>(
     extra: &PpoRolloutExtra,
     sc: &mut MinibatchScratch,
     mb: &[usize],
-    params: &PpoUpdateParams,
+    params: &UpdateParams,
 ) -> crate::backend::UpdateStats {
     let b = mb.len();
     let critic_obs = st
@@ -686,7 +656,7 @@ fn update_minibatch<B: PolicyBackend>(
         sc.ret[k] = st.ret[i];
     }
     let adv_b = &mut sc.adv[..b];
-    if !params.a2c {
+    if matches!(params.update, OnPolicyUpdate::Ppo(_)) {
         let mean_a: f32 = adv_b.iter().sum::<f32>() / b as f32;
         let var_a: f32 = adv_b
             .iter()
@@ -746,7 +716,7 @@ mod tests {
         }
         for change in [(0, 64, 10), (128, 0, 10), (128, 64, 0)] {
             let mut cfg = defaults.clone();
-            (cfg.rollout_steps, cfg.minibatch, cfg.epochs) = change;
+            (cfg.rollout_steps, cfg.update.minibatch, cfg.update.epochs) = change;
             assert!(cfg.validate(1).is_err());
         }
         for bad in [f32::NAN, f32::INFINITY, -1.0, 0.0] {
@@ -755,7 +725,7 @@ mod tests {
             assert!(cfg.validate(1).is_err());
         }
         let mut cfg = defaults.clone();
-        cfg.target_kl = Some(f32::NAN);
+        cfg.update.target_kl = Some(f32::NAN);
         assert!(cfg.validate(1).is_err());
         let mut cfg = defaults;
         cfg.rollout_steps = usize::MAX;
@@ -773,9 +743,12 @@ mod tests {
         let cfg = Config {
             total_steps: 33,
             rollout_steps: 4,
-            epochs: 1,
-            minibatch: 3,
             norm_reward: false,
+            update: crate::backend::PpoHyperparams {
+                epochs: 1,
+                minibatch: 3,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut rng = Rng::new(113);
@@ -799,8 +772,11 @@ mod tests {
         let cfg = Config {
             total_steps: 4096,
             rollout_steps: 64,
-            epochs: 2,
-            minibatch: 32,
+            update: crate::backend::PpoHyperparams {
+                epochs: 2,
+                minibatch: 32,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let ret = run_vec(&cfg, &mut venv);
@@ -821,8 +797,11 @@ mod tests {
         let cfg = Config {
             total_steps: 128,
             rollout_steps: 16,
-            epochs: 1,
-            minibatch: 16,
+            update: crate::backend::PpoHyperparams {
+                epochs: 1,
+                minibatch: 16,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut a = observed_test_env();
@@ -868,8 +847,11 @@ mod tests {
         let cfg = Config {
             total_steps: 132,
             rollout_steps: 16,
-            epochs: 1,
-            minibatch: 16,
+            update: crate::backend::PpoHyperparams {
+                epochs: 1,
+                minibatch: 16,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut env = observed_test_env();
@@ -898,7 +880,7 @@ mod tests {
 
     #[test]
     fn old_policy_ratio_is_one_at_unchanged_params() {
-        use crate::backend::{PolicyBackend, PpoBatch, PpoUpdateParams, StdBackend};
+        use crate::backend::{OnPolicyUpdate, PolicyBackend, PpoBatch, StdBackend, UpdateParams};
         let mut rng = Rng::new(7);
         let mut be = StdBackend::new(&mut rng, 3, 1, vec![2.0]);
         let obs = vec![0.1, -0.2, 0.3, -0.4, 0.5, -0.6];
@@ -913,14 +895,12 @@ mod tests {
             adv: &[1.0, -1.0],
             ret: &val,
         };
-        let params = PpoUpdateParams {
-            a2c: false,
+        let params = UpdateParams {
+            update: OnPolicyUpdate::Ppo(Default::default()),
             lr: 0.0,
-            clip: 0.2,
             vf_coef: 0.5,
             ent_coef: 0.0,
             max_grad_norm: 0.5,
-            clip_vloss: false,
         };
         let st = be.ppo_update(&batch, &params);
         let stale = PpoBatch {
@@ -930,8 +910,8 @@ mod tests {
         };
         let a2c = be.ppo_update(
             &stale,
-            &PpoUpdateParams {
-                a2c: true,
+            &UpdateParams {
+                update: OnPolicyUpdate::A2c(Default::default()),
                 ..params
             },
         );
@@ -1020,7 +1000,7 @@ mod trainer_contract {
     }
 
     #[derive(Default)]
-    struct Recorder(Vec<(PpoUpdateParams, Vec<f32>, Vec<f32>)>);
+    struct Recorder(Vec<(UpdateParams, Vec<f32>, Vec<f32>)>);
     impl PolicyBackend for Recorder {
         fn obs_dim(&self) -> usize {
             1
@@ -1043,7 +1023,7 @@ mod trainer_contract {
         fn value_batch(&self, _: &[f32], n: usize) -> Vec<f32> {
             vec![1.; n]
         }
-        fn ppo_update_prepared(&mut self, b: &PpoBatch<'_>, p: &PpoUpdateParams) -> UpdateStats {
+        fn ppo_update_prepared(&mut self, b: &PpoBatch<'_>, p: &UpdateParams) -> UpdateStats {
             self.0.push((*p, b.adv.to_vec(), b.ret.to_vec()));
             UpdateStats::default()
         }
@@ -1062,21 +1042,30 @@ mod trainer_contract {
         let cfg = Config {
             total_steps: 4,
             rollout_steps: 2,
-            minibatch: 2,
-            epochs: 1,
             norm_reward: false,
-            target_kl: None,
-            clip_vloss: false,
+            update: crate::backend::PpoHyperparams {
+                minibatch: 2,
+                epochs: 1,
+                target_kl: None,
+                clip_vloss: false,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut rng = Rng::new(77);
         let steps = Arc::new(AtomicUsize::new(0));
         let mut env = VecEnv::new(vec![Box::new(OneStep(steps.clone()))]);
         let mut backend = Recorder::default();
-        run_vec_a2c_observed(&cfg, &mut env, &mut backend, &mut rng, |_, _, _| {});
+        let a2c = A2cConfig {
+            total_steps: 4,
+            rollout_steps: 2,
+            norm_reward: false,
+            ..Default::default()
+        };
+        run_vec_observed(&a2c, &mut env, &mut backend, &mut rng, |_, _, _| {});
         assert_eq!(backend.0.len(), 2);
         for (p, adv, ret) in backend.0.drain(..) {
-            assert!(p.a2c);
+            assert!(matches!(p.update, OnPolicyUpdate::A2c(_)));
             assert_eq!(p.lr, cfg.lr);
             assert_eq!(adv, [2.; 2]);
             assert_eq!(ret, [3.; 2]);
@@ -1098,7 +1087,7 @@ mod trainer_contract {
         assert_eq!(seen, 8);
         assert_eq!(backend.0.len(), 2);
         for (p, _, ret) in backend.0 {
-            assert!(!p.a2c);
+            assert!(matches!(p.update, OnPolicyUpdate::Ppo(_)));
             assert_eq!(ret, [3.5; 2]);
         }
     }
@@ -1133,11 +1122,7 @@ mod trainer_contract {
             fn value_batch(&self, _: &[f32], b: usize) -> Vec<f32> {
                 vec![0.; b]
             }
-            fn ppo_update_prepared(
-                &mut self,
-                _: &PpoBatch<'_>,
-                p: &PpoUpdateParams,
-            ) -> UpdateStats {
+            fn ppo_update_prepared(&mut self, _: &PpoBatch<'_>, p: &UpdateParams) -> UpdateStats {
                 self.1.push(p.lr);
                 UpdateStats {
                     approx_kl: self.0,
@@ -1157,12 +1142,15 @@ mod trainer_contract {
         let cfg = Config {
             total_steps: 4,
             rollout_steps: 2,
-            minibatch: 2,
-            epochs: 2,
             lr: 1e-3,
-            desired_kl: Some(0.01),
-            target_kl: None,
             norm_reward: false,
+            update: crate::backend::PpoHyperparams {
+                minibatch: 2,
+                epochs: 2,
+                desired_kl: Some(0.01),
+                target_kl: None,
+                ..Default::default()
+            },
             ..Default::default()
         };
         // High KL (> 2 * 0.01) shrinks LR by 1.5x per minibatch.
@@ -1190,11 +1178,14 @@ mod trainer_contract {
             seed: 7,
             total_steps: 256,
             rollout_steps: 32,
-            minibatch: 32,
-            epochs: 2,
             norm_obs: true,
             ortho_init: true,
-            desired_kl: Some(0.01),
+            update: crate::backend::PpoHyperparams {
+                minibatch: 32,
+                epochs: 2,
+                desired_kl: Some(0.01),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut rng = Rng::new(cfg.seed);

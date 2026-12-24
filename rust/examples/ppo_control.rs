@@ -18,8 +18,11 @@ fn main() {
                         seed,
                         lr: 0.0005,
                         total_steps: 102400,
-                        minibatch: mb,
                         rollout_steps: 128,
+                        update: ferroflow::backend::PpoHyperparams {
+                            minibatch: mb,
+                            ..Default::default()
+                        },
                         ..Default::default()
                     };
                     let mut env = VecEnv::new(

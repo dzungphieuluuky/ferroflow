@@ -2,7 +2,7 @@
 //! workload runner (W0/W4) and paired bootstrap comparator (ROADMAP.md §2.3).
 
 mod learning;
-use ferroflow::backend::{PolicyBackend, PpoBatch, PpoUpdateParams, StdBackend};
+use ferroflow::backend::{OnPolicyUpdate, PolicyBackend, PpoBatch, StdBackend, UpdateParams};
 use ferroflow::env::{Env, Pendulum, Rng};
 use ferroflow::fpo::VelocityNet;
 use ferroflow::gen_policy::{FlowPolicy, FlowTrainScratch};
@@ -350,14 +350,12 @@ fn bench_w2(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
         adv: &adv,
         ret: &ret,
     };
-    let params = PpoUpdateParams {
-        a2c: false,
+    let params = UpdateParams {
+        update: OnPolicyUpdate::Ppo(Default::default()),
         lr: 3e-4,
-        clip: 0.2,
         vf_coef: 0.5,
         ent_coef: 0.0,
         max_grad_norm: 0.5,
-        clip_vloss: false,
     };
 
     let t_cold = Instant::now();

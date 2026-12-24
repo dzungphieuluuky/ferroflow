@@ -12,7 +12,7 @@ impl Progress {
             self.0.push((t, n));
         }
     }
-    fn check(self, ret: f32) {
+    fn check(&self, ret: f32) {
         assert!(ret.is_finite());
         assert_eq!(self.0.iter().map(|x| x.0).collect::<Vec<_>>(), [0, 2, 4, 5]);
         assert_eq!(self.0[0].1, 0);
@@ -20,12 +20,10 @@ impl Progress {
     }
 }
 
-fn ppo() -> ferroflow::ppo::Config {
-    ferroflow::ppo::Config {
+fn a2c() -> ferroflow::ppo::A2cConfig {
+    ferroflow::ppo::A2cConfig {
         total_steps: 5,
         rollout_steps: 2,
-        minibatch: 2,
-        epochs: 1,
         ..Default::default()
     }
 }
@@ -37,8 +35,12 @@ fn env() -> VecEnv {
 #[test]
 fn a2c_loop() {
     let mut progress = Progress::default();
-    let ret = run_burn_a2c_observed(&ppo(), &mut env(), &Device::flex(), progress.observe());
+    let ret = run_burn_a2c_observed(&a2c(), &mut env(), &Device::flex(), progress.observe());
     progress.check(ret);
+    assert_eq!(
+        progress.0.iter().map(|x| x.1).collect::<Vec<_>>(),
+        [0, 1, 2, 3]
+    );
 }
 
 #[test]

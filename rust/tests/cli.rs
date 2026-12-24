@@ -57,6 +57,7 @@ fn valid_flags_and_short_runs_succeed() {
             "--minibatch 32 --epochs 1 --steps 64 --desired-kl 0.01"
         ),
         "--algo td3 --steps 128",
+        "--algo a2c --steps 5 --rollout 2",
         "--algo fpo++ --rollout 32 --minibatch 32 --epochs 1 --steps 64",
     ] {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_ferroflow"))
@@ -114,5 +115,29 @@ fn fpo_pp_rejects_zero_update_budgets() {
             .output()
             .unwrap();
         assert!(!out.status.success(), "{flag} ignored");
+    }
+}
+
+#[test]
+fn mismatched_options_fail_before_collection() {
+    for (algo, flag) in [
+        ("dqn", "--epochs"),
+        ("dqn", "--clip-eps"),
+        ("sac", "--clip-eps"),
+        ("td3", "--target-kl"),
+        ("fpo", "--utd"),
+        ("fpo++", "--activation"),
+        ("a2c", "--minibatch"),
+        ("ppo", "--utd"),
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ferroflow"))
+            .args(["--algo", algo, "--steps", "1", flag, "2"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains(flag) && err.contains(algo),
+            "{algo} {flag} {err}"
+        );
     }
 }

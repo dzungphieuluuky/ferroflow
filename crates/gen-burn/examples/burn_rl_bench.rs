@@ -4,7 +4,7 @@ use ferroflow::{
     backend::StdBackend,
     collector::{Collector, Envs},
     env::{Env, Pendulum, Rng},
-    fpo::{run_vec_with_backend as run_fpo_vec, Config as FpoConfig},
+    fpo::{run_vec_with_backend as run_fpo_vec, FpoPpConfig as FpoConfig},
     ppo::{run_vec_with_backend as run_ppo_vec, Config as PpoConfig},
     replay::ReplayBuffer,
     vec_env::ActionBatch,
@@ -29,12 +29,15 @@ fn bench_ppo(dev_name: &str, device: &Device) {
         seed: 42,
         total_steps,
         rollout_steps: 128,
-        minibatch: 256,
-        epochs: 4,
         parallel_steps: true,
         actor_hidden: vec![64, 64],
         critic_hidden: vec![64, 64],
         layer_norm: false,
+        update: ferroflow::backend::PpoHyperparams {
+            minibatch: 256,
+            epochs: 4,
+            ..Default::default()
+        },
         ..Default::default()
     };
     cfg.norm_reward = false;
@@ -64,7 +67,7 @@ fn bench_ppo(dev_name: &str, device: &Device) {
 
     // Zero-flush fast path (without per-minibatch diagnostic health readbacks).
     let mut cfg_fast = cfg.clone();
-    cfg_fast.target_kl = None;
+    cfg_fast.update.target_kl = None;
     let envs_f: Vec<Box<dyn Env>> = (0..n_envs)
         .map(|_| Box::new(Pendulum::new(200)) as _)
         .collect();
@@ -133,7 +136,10 @@ fn bench_tqc(dev_name: &str, device: &Device) {
 
 fn bench_fpo(dev_name: &str, device: &Device) {
     let n_envs = 64;
-    let mut cfg = FpoConfig::for_env(true, true);
+    let mut cfg = FpoConfig {
+        lr: 2e-3,
+        ..Default::default()
+    };
     cfg.seed = 42;
     cfg.total_steps = 8192;
     cfg.rollout_steps = 64;

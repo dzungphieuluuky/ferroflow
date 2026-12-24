@@ -1,6 +1,6 @@
 //! FPO++ objective matching the native driver's sample-major MC groups.
 use burn::prelude::*;
-use ferroflow::fpo::{Config, Surrogate};
+use ferroflow::fpo::{FpoPpConfig as Config, Surrogate};
 
 /// Predictions and paired targets are [batch, num_mc, action_dim]; old losses
 /// are [batch, num_mc], and normalized advantages are [batch]. The forward
@@ -25,16 +25,16 @@ pub(crate) fn loss_and_ratio(
     advantages: Tensor<1>,
 ) -> (Tensor<1>, Tensor<2>) {
     let [b, m, ad] = prediction.dims();
-    assert!(cfg.fpo_pp && b > 0 && m > 0 && ad > 0);
+    assert!(b > 0 && m > 0 && ad > 0);
     assert_eq!(m, cfg.num_mc);
     assert_eq!(target.dims(), [b, m, ad]);
     assert_eq!(old_losses.dims(), [b, m]);
     assert_eq!(advantages.dims(), [b]);
     assert!(cfg.clip > 0. && cfg.clip < 1.);
     assert!(cfg.cfm_clamp.is_finite() && cfg.cfm_clamp > 0.);
-    assert!(cfg.neg_adv_clamp.is_finite() && cfg.neg_adv_clamp > 0.);
+    assert!(cfg.mode.neg_adv_clamp.is_finite() && cfg.mode.neg_adv_clamp > 0.);
     assert!(cfg.cfm_diff_clamp.is_finite() && cfg.cfm_diff_clamp > 0.);
-    let group = cfg.group_size.max(1).min(m);
+    let group = cfg.mode.group_size.max(1).min(m);
     assert_eq!(m % group, 0, "group_size must divide num_mc");
     let ng = m / group;
     let device = prediction.device();
@@ -48,7 +48,7 @@ pub(crate) fn loss_and_ratio(
     let positive = advantage.clone().greater_elem(0.);
     let limit = Tensor::full([b, ng], cfg.cfm_clamp, &device).mask_fill(
         positive.clone().bool_not(),
-        cfg.cfm_clamp.min(cfg.neg_adv_clamp),
+        cfg.cfm_clamp.min(cfg.mode.neg_adv_clamp),
     );
     let raw_delta = old.clone() - new.clone();
     // FPO++ has no lower clamp on the log-ratio.
@@ -106,14 +106,14 @@ mod tests {
     ) -> (f32, Vec<f32>) {
         let b = adv.len();
         let m = cfg.num_mc;
-        let group = cfg.group_size.max(1).min(m);
+        let group = cfg.mode.group_size.max(1).min(m);
         let ng = m / group;
         let denom = (ad as f32).sqrt();
         let mut total = 0.;
         let mut gradients = vec![0.; pred.len()];
         for (k, &a) in adv.iter().enumerate() {
             let limit = if a <= 0. {
-                cfg.cfm_clamp.min(cfg.neg_adv_clamp)
+                cfg.cfm_clamp.min(cfg.mode.neg_adv_clamp)
             } else {
                 cfg.cfm_clamp
             };
@@ -206,10 +206,14 @@ mod tests {
                 for ad in [1, 3, 6] {
                     let cfg = Config {
                         surrogate,
-                        group_size,
+                        mode: ferroflow::fpo::FpoPpParams {
+                            group_size,
+                            neg_adv_clamp: 0.75,
+                            ..Default::default()
+                        },
                         num_mc: 4,
                         cfm_clamp: 2.,
-                        neg_adv_clamp: 0.75,
+
                         cfm_diff_clamp: 0.4,
                         ..Config::default()
                     };
@@ -232,9 +236,13 @@ mod tests {
             let cfg = Config {
                 surrogate,
                 num_mc: 1,
-                group_size: 1,
+                mode: ferroflow::fpo::FpoPpParams {
+                    group_size: 1,
+                    neg_adv_clamp: 1.,
+                    ..Default::default()
+                },
                 cfm_clamp: 2.,
-                neg_adv_clamp: 1.,
+
                 cfm_diff_clamp: 0.5,
                 ..Config::default()
             };

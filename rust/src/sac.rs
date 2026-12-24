@@ -90,7 +90,6 @@ struct SampledBatch {
     log_prob: Vec<f32>,
     eps: Vec<f32>,
     std: Vec<f32>,
-    y_t: Vec<f32>,
     ls_tanh: Vec<f32>,
     cache: Vec<Vec<f32>>,
 }
@@ -108,7 +107,6 @@ fn sample_actor(
     let mut log_prob = vec![0.0f32; batch];
     let mut eps = vec![0.0f32; batch * ad];
     let mut std_v = vec![0.0f32; batch * ad];
-    let mut y_t = vec![0.0f32; batch * ad];
     let mut ls_tanh = vec![0.0f32; batch * ad];
 
     for k in 0..batch {
@@ -123,14 +121,12 @@ fn sample_actor(
             let e = rng.normal();
             let xt = mean + std * e;
             let yt = xt.tanh();
-            let a = yt * bound[d];
             let jac = (bound[d] * (1.0 - yt * yt) + 1e-6).ln();
             lp += -0.5 * e * e - log_std - HALF_LN_2PI - jac;
 
-            action[idx] = a;
+            action[idx] = yt;
             eps[idx] = e;
             std_v[idx] = std;
-            y_t[idx] = yt;
             ls_tanh[idx] = lt;
         }
         log_prob[k] = lp;
@@ -140,7 +136,6 @@ fn sample_actor(
         log_prob,
         eps,
         std: std_v,
-        y_t,
         ls_tanh,
         cache,
     }
@@ -200,13 +195,14 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
 
     for step in 0..iters {
         let global = step * n_envs;
-        let actions = if global < cfg.learning_starts {
+        let mut actions = if global < cfg.learning_starts {
             (0..n_envs * ad)
-                .map(|i| rng.uniform(-bound[i % ad], bound[i % ad]))
+                .map(|_| rng.uniform(-1., 1.))
                 .collect::<Vec<f32>>()
         } else {
             sample_actor(&actor, &obs, n_envs, &bound, &mut rng).action
         };
+        crate::env::scale_to_env(&mut actions, &bound);
         let transition = rollout.step(ActionBatch::Continuous(&actions), &mut rng);
         rb.push_batch(&obs, &actions, &transition);
         obs.copy_from_slice(transition.obs.actor);
@@ -218,7 +214,8 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
                 let b = cfg.batch_size;
 
                 // Critic update (fused with Polyak target blend when updating targets this step)
-                let next_pi = sample_actor(&actor, &batch.next_obs, b, &bound, &mut rng);
+                let mut next_pi = sample_actor(&actor, &batch.next_obs, b, &bound, &mut rng);
+                crate::env::scale_to_env(&mut next_pi.action, &bound);
                 let do_polyak = grad_step.is_multiple_of(cfg.target_network_frequency);
                 if do_polyak {
                     critics.update_and_polyak(
@@ -240,7 +237,9 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
                 if grad_step.is_multiple_of(cfg.policy_frequency) {
                     let tick = profile.now();
                     let pi = sample_actor(&actor, &batch.obs, b, &bound, &mut rng);
-                    let pi_sa = concat_obs_act(&batch.obs, &pi.action, b, od, ad);
+                    let mut physical = pi.action.clone();
+                    crate::env::scale_to_env(&mut physical, &bound);
+                    let pi_sa = concat_obs_act(&batch.obs, &physical, b, od, ad);
                     let [qf1, qf2] = &mut critics.online;
                     let ((q1_pi, q1_c), (q2_pi, q2_c)) =
                         if let Some(runner) = critics.runner.as_mut() {
@@ -277,7 +276,7 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
                             let idx = k * ad + d;
                             let sa_idx = k * (od + ad) + od + d;
                             let dq_da = grad_sa1[sa_idx] + grad_sa2[sa_idx];
-                            let yt = pi.y_t[idx];
+                            let yt = pi.action[idx];
                             let one_m_y2 = 1.0 - yt * yt;
                             let sc = bound[d];
                             // d(alpha * log_prob / B) / d(x_t) via tanh Jacobian term

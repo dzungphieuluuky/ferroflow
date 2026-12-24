@@ -39,15 +39,59 @@ pub struct PpoBatch<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub struct PpoUpdateParams {
-    /// Use the on-policy log-probability objective instead of the clipped ratio.
-    pub a2c: bool,
-    pub lr: f32,
+pub struct PpoHyperparams {
+    pub epochs: usize,
+    pub minibatch: usize,
     pub clip: f32,
+    pub clip_vloss: bool,
+    pub target_kl: Option<f32>,
+    pub desired_kl: Option<f32>,
+}
+impl Default for PpoHyperparams {
+    fn default() -> Self {
+        Self {
+            epochs: 10,
+            minibatch: 64,
+            clip: 0.2,
+            clip_vloss: false,
+            target_kl: Some(0.02),
+            desired_kl: None,
+        }
+    }
+}
+#[derive(Clone, Copy, Default)]
+/// A2C uses a single full-rollout update at constant learning rate.
+pub struct A2cHyperparams;
+#[derive(Clone, Copy)]
+pub enum OnPolicyUpdate {
+    Ppo(PpoHyperparams),
+    A2c(A2cHyperparams),
+}
+impl From<PpoHyperparams> for OnPolicyUpdate {
+    fn from(p: PpoHyperparams) -> Self {
+        Self::Ppo(p)
+    }
+}
+impl From<A2cHyperparams> for OnPolicyUpdate {
+    fn from(p: A2cHyperparams) -> Self {
+        Self::A2c(p)
+    }
+}
+impl OnPolicyUpdate {
+    pub fn value_clip(self) -> Option<f32> {
+        match self {
+            Self::Ppo(p) if p.clip_vloss => Some(p.clip),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub struct UpdateParams {
+    pub update: OnPolicyUpdate,
+    pub lr: f32,
     pub vf_coef: f32,
     pub ent_coef: f32,
     pub max_grad_norm: f32,
-    pub clip_vloss: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -88,7 +132,7 @@ pub trait PolicyBackend {
     fn value(&self, obs: &[f32]) -> f32;
     fn value_batch(&self, obs: &[f32], batch: usize) -> Vec<f32>;
     /// Raw external batches use the current moments. Rollouts retain their collection-time inputs.
-    fn ppo_update(&mut self, batch: &PpoBatch<'_>, params: &PpoUpdateParams) -> UpdateStats {
+    fn ppo_update(&mut self, batch: &PpoBatch<'_>, params: &UpdateParams) -> UpdateStats {
         let (obs, critic_obs) = self.inputs(batch.obs, batch.critic_obs);
         self.ppo_update_prepared(
             &PpoBatch {
@@ -99,11 +143,7 @@ pub trait PolicyBackend {
             params,
         )
     }
-    fn ppo_update_prepared(
-        &mut self,
-        batch: &PpoBatch<'_>,
-        params: &PpoUpdateParams,
-    ) -> UpdateStats;
+    fn ppo_update_prepared(&mut self, batch: &PpoBatch<'_>, params: &UpdateParams) -> UpdateStats;
     fn inputs<'a>(&self, actor: &'a [f32], critic: &'a [f32]) -> (Cow<'a, [f32]>, Cow<'a, [f32]>) {
         (actor.into(), critic.into())
     }
@@ -303,11 +343,7 @@ impl PolicyBackend for StdBackend {
             .critic
             .forward_eval(&self.net.critic_input(obs), batch)
     }
-    fn ppo_update_prepared(
-        &mut self,
-        batch: &PpoBatch<'_>,
-        params: &PpoUpdateParams,
-    ) -> UpdateStats {
+    fn ppo_update_prepared(&mut self, batch: &PpoBatch<'_>, params: &UpdateParams) -> UpdateStats {
         let b = batch.batch_size;
         let ad = self.act_dim();
         // `clip_adam_zero` zeroes gradients at the end of every update; keep initial state clean.
@@ -351,14 +387,19 @@ impl PolicyBackend for StdBackend {
                 new_logp += -0.5 * z * z - log_stds[d] - half_ln_2pi;
             }
             let log_ratio = new_logp - batch.old_logp[k];
-            let (loss, grad, kl) = ppo_surrogate(log_ratio, batch.adv[k], params.clip);
-            approx_kl_sum += kl;
-            let dlogp = if params.a2c {
-                pg_loss_sum -= new_logp * batch.adv[k];
-                -batch.adv[k] / b as f32
-            } else {
-                pg_loss_sum += loss;
-                grad / b as f32
+            let dlogp = match params.update {
+                OnPolicyUpdate::A2c(_) => {
+                    pg_loss_sum -= new_logp * batch.adv[k];
+                    let delta = log_ratio.clamp(f32::NEG_INFINITY, MAX_LOG_RATIO);
+                    approx_kl_sum += delta.exp() - 1. - delta;
+                    -batch.adv[k] / b as f32
+                }
+                OnPolicyUpdate::Ppo(p) => {
+                    let (loss, grad, kl) = ppo_surrogate(log_ratio, batch.adv[k], p.clip);
+                    approx_kl_sum += kl;
+                    pg_loss_sum += loss;
+                    grad / b as f32
+                }
             };
             for (d, &m) in means.iter().enumerate() {
                 let idx = k * ad + d;
@@ -394,13 +435,12 @@ impl PolicyBackend for StdBackend {
         let mut vf_loss_sum = 0.0f32;
         for k in 0..b {
             let e = vals[k] - batch.ret[k];
-            let dval = if params.clip_vloss {
-                let vc = batch.old_val[k]
-                    + (vals[k] - batch.old_val[k]).clamp(-params.clip, params.clip);
+            let dval = if let Some(clip) = params.update.value_clip() {
+                let vc = batch.old_val[k] + (vals[k] - batch.old_val[k]).clamp(-clip, clip);
                 let ec = vc - batch.ret[k];
                 vf_loss_sum += 0.5 * (e * e).max(ec * ec);
                 if ec * ec > e * e {
-                    if (vals[k] - batch.old_val[k]).abs() > params.clip {
+                    if (vals[k] - batch.old_val[k]).abs() > clip {
                         0.0
                     } else {
                         ec
@@ -508,14 +548,12 @@ mod ppo_scratch_tests {
     fn scratch_reuses_buffers_and_grows_for_larger_minibatches() {
         let mut rng = Rng::new(71);
         let mut backend = StdBackend::new(&mut rng, 17, 6, vec![1.; 6]);
-        let params = PpoUpdateParams {
-            a2c: false,
+        let params = UpdateParams {
+            update: OnPolicyUpdate::Ppo(Default::default()),
             lr: 0.0003,
-            clip: 0.2,
             vf_coef: 0.5,
             ent_coef: 0.,
             max_grad_norm: 0.5,
-            clip_vloss: false,
         };
         let mut addresses = None;
         for (i, b) in [64, 17, 256, 9].into_iter().enumerate() {
@@ -570,14 +608,12 @@ fn extreme_ppo_ratio() {
             adv: &[1.],
             ret: &val,
         },
-        &PpoUpdateParams {
-            a2c: false,
+        &UpdateParams {
+            update: OnPolicyUpdate::Ppo(Default::default()),
             lr: 1e-4,
-            clip: 0.2,
             vf_coef: 0.5,
             ent_coef: 0.,
             max_grad_norm: 0.5,
-            clip_vloss: false,
         },
     );
     assert_eq!(stats.pg_loss, -1.2);
@@ -609,14 +645,12 @@ fn per_dim_log_std_updates_independently() {
             adv: &[1.],
             ret: &[0.],
         },
-        &PpoUpdateParams {
-            a2c: false,
+        &UpdateParams {
+            update: OnPolicyUpdate::Ppo(Default::default()),
             lr: 1e-2,
-            clip: 0.2,
             vf_coef: 0.5,
             ent_coef: 0.,
             max_grad_norm: 0.,
-            clip_vloss: false,
         },
     );
     assert!(
@@ -666,14 +700,12 @@ fn raw_observations_roundtrip_with_updated_moments() {
         adv: &[1.],
         ret: &[expected.3],
     };
-    let params = PpoUpdateParams {
-        a2c: false,
+    let params = UpdateParams {
+        update: OnPolicyUpdate::Ppo(Default::default()),
         lr: 1e-4,
-        clip: 0.2,
         vf_coef: 0.5,
         ent_coef: 0.,
         max_grad_norm: 0.5,
-        clip_vloss: false,
     };
     let normalized = policy.net.actor_input(&raw).into_owned();
     let stats = policy.ppo_update(&batch, &params);

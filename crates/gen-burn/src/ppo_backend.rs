@@ -8,7 +8,7 @@ use burn::{
     prelude::*,
 };
 use ferroflow::{
-    backend::{PolicyBackend, PpoBatch, PpoUpdateParams, StdBackend, UpdateStats},
+    backend::{OnPolicyUpdate, PolicyBackend, PpoBatch, StdBackend, UpdateParams, UpdateStats},
     env::Rng,
     mlp::Net,
 };
@@ -286,7 +286,7 @@ impl PolicyBackend for BurnPpoBackend {
     fn load_checkpoint(&mut self, _: &Path) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
-    fn ppo_update_prepared(&mut self, batch: &PpoBatch<'_>, p: &PpoUpdateParams) -> UpdateStats {
+    fn ppo_update_prepared(&mut self, batch: &PpoBatch<'_>, p: &UpdateParams) -> UpdateStats {
         let (b, od, a, d) = (
             batch.batch_size,
             self.obs_dim(),
@@ -295,7 +295,13 @@ impl PolicyBackend for BurnPpoBackend {
         );
         // Pack [obs | act | old_logp | adv | ret | (old_val)] into ONE contiguous H2D upload
         // instead of 6 separate GPU buffer creations per minibatch.
-        let cols = od + a + if p.clip_vloss { 4 } else { 3 };
+        let cols = od
+            + a
+            + if p.update.value_clip().is_some() {
+                4
+            } else {
+                3
+            };
         self.stage.resize(b * cols, 0.0);
         for k in 0..b {
             let row = &mut self.stage[k * cols..(k + 1) * cols];
@@ -304,7 +310,7 @@ impl PolicyBackend for BurnPpoBackend {
             row[od + a] = batch.old_logp[k];
             row[od + a + 1] = batch.adv[k];
             row[od + a + 2] = batch.ret[k];
-            if p.clip_vloss {
+            if p.update.value_clip().is_some() {
                 row[od + a + 3] = batch.old_val[k];
             }
         }
@@ -333,10 +339,9 @@ impl PolicyBackend for BurnPpoBackend {
         let ratio = delta.clone().exp();
         let kl_t = (ratio.clone() - 1. - delta).mean();
         let entropy_t = (ls.clone() + 1.418_938_5).sum();
-        let pg = if p.a2c {
-            (logp * adv_t.detach()).mean().neg()
-        } else {
-            crate::ppo_clip_loss(ratio.clone(), adv_t, p.clip)
+        let pg = match p.update {
+            OnPolicyUpdate::A2c(_) => (logp * adv_t.detach()).mean().neg(),
+            OnPolicyUpdate::Ppo(h) => crate::ppo_clip_loss(ratio.clone(), adv_t, h.clip),
         };
         let cx = if std::ptr::eq(batch.critic_obs.as_ptr(), batch.obs.as_ptr())
             && self.critic_obs_dim() == od
@@ -347,9 +352,9 @@ impl PolicyBackend for BurnPpoBackend {
         };
         let v = self.model.critic.forward(cx).reshape([b]);
         let mut err = (v.clone() - ret.clone()).square();
-        if p.clip_vloss {
+        if let Some(clip) = p.update.value_clip() {
             let old = packed_in.slice([0..b, od + a + 3..od + a + 4]).reshape([b]);
-            let vc = old.clone() + (v - old).clamp(-p.clip, p.clip);
+            let vc = old.clone() + (v - old).clamp(-clip, clip);
             err = err.max_pair((vc - ret).square());
         }
         let vf = err.mean() * 0.5;
@@ -432,12 +437,15 @@ impl PolicyBackend for BurnPpoBackend {
 
         let ls_p2 = ls.detach().square().sum();
         let r_det = ratio.detach();
-        let outside = r_det
-            .clone()
-            .lower_elem(1. - p.clip)
-            .bool_or(r_det.clone().greater_elem(1. + p.clip))
-            .float()
-            .mean();
+        let outside = match p.update {
+            OnPolicyUpdate::Ppo(h) => r_det
+                .clone()
+                .lower_elem(1. - h.clip)
+                .bool_or(r_det.clone().greater_elem(1. + h.clip))
+                .float()
+                .mean(),
+            OnPolicyUpdate::A2c(_) => Tensor::zeros([1], d),
+        };
         let r_sum = r_det.sum();
         let m = read(Tensor::cat(
             vec![
@@ -523,19 +531,17 @@ fn a2c_unclipped_update_keeps_gradient_when_ppo_clips() {
         adv: &[1.],
         ret: &[0.],
     };
-    let params = PpoUpdateParams {
-        a2c: false,
+    let params = UpdateParams {
+        update: OnPolicyUpdate::Ppo(Default::default()),
         lr: 1e-4,
-        clip: 0.2,
         vf_coef: 0.,
         ent_coef: 0.,
         max_grad_norm: 0.,
-        clip_vloss: false,
     };
     let a = a2c.ppo_update(
         &batch,
-        &PpoUpdateParams {
-            a2c: true,
+        &UpdateParams {
+            update: OnPolicyUpdate::A2c(Default::default()),
             ..params
         },
     );
@@ -573,14 +579,16 @@ fn gaussian_updates_match_native() {
             adv: &[1., -1., 0.5],
             ret: &[0.1, 0.5, -0.8],
         };
-        let params = PpoUpdateParams {
-            a2c: false,
+        let params = UpdateParams {
+            update: OnPolicyUpdate::Ppo(ferroflow::backend::PpoHyperparams {
+                clip: 0.2,
+                clip_vloss,
+                ..Default::default()
+            }),
             lr: 0.0005,
-            clip: 0.2,
             vf_coef: 0.5,
             ent_coef: 0.01,
             max_grad_norm: 0.05,
-            clip_vloss,
         };
         for _ in 0..4 {
             let n = native.ppo_update(&batch, &params);
@@ -649,14 +657,12 @@ fn normalized_raw_inputs_match_native_after_update() {
         adv: &[1., -1.],
         ret: &[0.5, -0.5],
     };
-    let params = PpoUpdateParams {
-        a2c: false,
+    let params = UpdateParams {
+        update: OnPolicyUpdate::Ppo(Default::default()),
         lr: 0.0005,
-        clip: 0.2,
         vf_coef: 0.5,
         ent_coef: 0.,
         max_grad_norm: 0.5,
-        clip_vloss: false,
     };
     let b = burn.ppo_update(&batch, &params);
     let n = native.ppo_update(

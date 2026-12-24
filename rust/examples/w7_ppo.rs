@@ -111,13 +111,16 @@ fn main() {
         seed,
         total_steps,
         rollout_steps,
-        minibatch,
-        epochs,
-        target_kl,
         norm_obs: improved,
         ortho_init: improved,
-        clip_vloss: improved,
         parallel_steps: true,
+        update: ferroflow::backend::PpoHyperparams {
+            minibatch,
+            epochs,
+            target_kl,
+            clip_vloss: improved,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let envs: Vec<Box<dyn Env>> = (0..n_envs)
@@ -149,8 +152,8 @@ fn main() {
     println!(
         "W7_CONFIG,{seed},{total_steps},{n_envs},{},{},{},{episodes},{}",
         cfg.rollout_steps,
-        cfg.minibatch,
-        cfg.epochs,
+        cfg.update.minibatch,
+        cfg.update.epochs,
         cfg!(feature = "gemm")
     );
     let rolling_return = ppo::run_vec_timed(

@@ -17,8 +17,63 @@ pub enum Surrogate {
     Aspo,
 }
 
+#[derive(Clone, Copy)]
+pub struct FpoParams {
+    pub min_t: f32,
+    pub max_t: f32,
+    pub huber_delta: f32,
+}
+impl Default for FpoParams {
+    fn default() -> Self {
+        Self {
+            min_t: 0.1,
+            max_t: 0.9,
+            huber_delta: 0.,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub struct FpoPpParams {
+    pub group_size: usize,
+    pub t_beta: f32,
+    pub neg_adv_clamp: f32,
+}
+impl Default for FpoPpParams {
+    fn default() -> Self {
+        Self {
+            group_size: 1,
+            t_beta: 1.,
+            neg_adv_clamp: 20.,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub enum FpoMode {
+    Standard(FpoParams),
+    PlusPlus(FpoPpParams),
+}
+impl From<FpoPpParams> for FpoMode {
+    fn from(p: FpoPpParams) -> Self {
+        Self::PlusPlus(p)
+    }
+}
+impl Default for FpoMode {
+    fn default() -> Self {
+        Self::PlusPlus(Default::default())
+    }
+}
+impl FpoMode {
+    fn reduction(self, ad: usize) -> (f32, f32) {
+        match self {
+            Self::Standard(p) => (ad as f32, p.huber_delta),
+            Self::PlusPlus(_) => ((ad as f32).sqrt(), 0.),
+        }
+    }
+}
+pub type Config = FpoConfig<FpoMode>;
+pub type FpoPpConfig = FpoConfig<FpoPpParams>;
 #[derive(Clone)]
-pub struct Config {
+pub struct FpoConfig<M> {
     pub seed: u64,
     pub total_steps: usize,
     pub lr: f32,
@@ -31,24 +86,18 @@ pub struct Config {
     pub vf_coef: f32,
     pub max_grad_norm: f32,
     pub surrogate: Surrogate,
-    pub fpo_pp: bool,
+    pub mode: M,
     pub integration_steps: usize,
     pub num_mc: usize,
-    pub group_size: usize,
-    pub t_beta: f32,
-    pub min_t: f32,
-    pub max_t: f32,
     pub hidden_dim: usize,
     pub cfm_clamp: f32,
-    pub neg_adv_clamp: f32,
     pub cfm_diff_clamp: f32,
-    pub huber_delta: f32,
     pub norm_obs: bool,
 }
 
-impl Default for Config {
+impl<M: Default> Default for FpoConfig<M> {
     fn default() -> Self {
-        Config {
+        Self {
             seed: 1,
             total_steps: 40_960,
             lr: 3e-4,
@@ -61,18 +110,12 @@ impl Default for Config {
             vf_coef: 0.5,
             max_grad_norm: 0.5,
             surrogate: Surrogate::Aspo,
-            fpo_pp: true,
+            mode: M::default(),
             integration_steps: 10,
             num_mc: 8,
-            group_size: 1,
-            t_beta: 1.0,
-            min_t: 0.1,
-            max_t: 0.9,
             hidden_dim: 64,
             cfm_clamp: 20.0,
-            neg_adv_clamp: 20.0,
             cfm_diff_clamp: 10.0,
-            huber_delta: 0.0,
             norm_obs: false,
         }
     }
@@ -80,11 +123,11 @@ impl Default for Config {
 
 impl Config {
     /// The larger learning rate was screened on analytic Pendulum only.
-    pub fn for_env(fpo_pp: bool, pendulum: bool) -> Self {
+    pub fn for_env(mode: FpoMode, pendulum: bool) -> Self {
         let defaults = Self::default();
         Self {
-            fpo_pp,
-            surrogate: if fpo_pp {
+            mode,
+            surrogate: if matches!(mode, FpoMode::PlusPlus(_)) {
                 Surrogate::Aspo
             } else {
                 Surrogate::Ppo
@@ -235,8 +278,8 @@ fn cfm_eval(
     eps_draw: &[f32],
     b: usize,
     m: usize,
-    huber_delta: f32,
-    sqrt_reduction: bool,
+
+    mode: FpoMode,
 ) -> (Vec<f32>, Vec<f32>, Vec<Vec<f32>>) {
     let ad = vel.act_dim;
     let od = vel.obs_dim;
@@ -258,11 +301,7 @@ fn cfm_eval(
     let (v_out, cache) = vel.forward(&x_t, t_draw, &obs_flat, bm);
     let mut diff = vec![0.0f32; bm * ad];
     let mut losses = vec![0.0f32; bm];
-    let denom = if sqrt_reduction {
-        (ad as f32).sqrt()
-    } else {
-        ad as f32
-    };
+    let (denom, huber_delta) = mode.reduction(ad);
     for k in 0..b {
         for j in 0..m {
             let row = k * m + j;
@@ -310,7 +349,10 @@ fn surrogate_grad_ratio(ratio: f32, adv: f32, clip: f32, surr: Surrogate) -> f32
 // Chain rule through both clamps, then through exp(old_loss - new_loss).
 fn loss_gradient(cfg: &Config, old: f32, new: f32, limit: f32, advantage: f32) -> f32 {
     let delta = old - new;
-    if new > limit || delta > cfg.cfm_diff_clamp || (!cfg.fpo_pp && delta < -cfg.cfm_diff_clamp) {
+    if new > limit
+        || delta > cfg.cfm_diff_clamp
+        || (matches!(cfg.mode, FpoMode::Standard(_)) && delta < -cfg.cfm_diff_clamp)
+    {
         return 0.0;
     }
     let ratio = delta.exp();
@@ -327,26 +369,18 @@ fn velocity_gradient(
 ) -> Vec<f32> {
     let b = adv_b.len();
     let m = cfg.num_mc;
-    let sqrt_red = cfg.fpo_pp;
-    let huber = if cfg.fpo_pp { 0. } else { cfg.huber_delta };
-    let group = if cfg.fpo_pp {
-        cfg.group_size.max(1).min(m)
-    } else {
-        m
+    let group = match cfg.mode {
+        FpoMode::Standard(_) => m,
+        FpoMode::PlusPlus(p) => p.group_size.max(1).min(m),
     };
     assert_eq!(m % group, 0, "group_size must divide num_mc");
     let n_groups = m / group;
-    let denom = if sqrt_red {
-        (ad as f32).sqrt()
-    } else {
-        ad as f32
-    };
+    let (denom, huber) = cfg.mode.reduction(ad);
     let mut grad_vout = vec![0.0f32; b * m * ad];
     for (k, &advantage) in adv_b.iter().enumerate() {
-        let max_new = if cfg.fpo_pp && advantage <= 0.0 {
-            cfg.cfm_clamp.min(cfg.neg_adv_clamp)
-        } else {
-            cfg.cfm_clamp
+        let max_new = match cfg.mode {
+            FpoMode::PlusPlus(p) if advantage <= 0. => cfg.cfm_clamp.min(p.neg_adv_clamp),
+            _ => cfg.cfm_clamp,
         };
         for g in 0..n_groups {
             let g_start = k * m + g * group;
@@ -408,6 +442,7 @@ pub struct FpoBatch<'a> {
 
 /// Device-specific FPO computation. The driver owns all stochastic draws and environment state.
 pub trait FpoBackend {
+    type Mode: Copy + Into<FpoMode>;
     fn normalizer(&self) -> Option<&ObsNormalizer>;
     fn observe(&mut self, raw: &[f32], batch: usize, enabled: bool, out: &mut [f32]);
     fn input<'a>(&self, raw: &'a [f32]) -> std::borrow::Cow<'a, [f32]> {
@@ -443,10 +478,15 @@ pub trait FpoBackend {
     }
     /// Opt-in bound for deferred cached FPO++ loss evaluation, in transitions.
     /// The collector still generates time/noise at the original RNG call sites.
-    fn deferred_cfm_batch_size(&self, _cfg: &Config) -> Option<usize> {
+    fn deferred_cfm_batch_size(&self, _cfg: &FpoConfig<Self::Mode>) -> Option<usize> {
         None
     }
-    fn cfm_losses(&self, cfg: &Config, samples: FpoSamples<'_>, frozen: bool) -> Vec<f32> {
+    fn cfm_losses(
+        &self,
+        cfg: &FpoConfig<Self::Mode>,
+        samples: FpoSamples<'_>,
+        frozen: bool,
+    ) -> Vec<f32> {
         let obs = self.input(samples.observations);
         self.cfm_losses_prepared(
             cfg,
@@ -458,7 +498,12 @@ pub trait FpoBackend {
         )
     }
     /// Cached rollout inputs already reflect the moments at action selection.
-    fn cfm_losses_prepared(&self, cfg: &Config, samples: FpoSamples<'_>, frozen: bool) -> Vec<f32>;
+    fn cfm_losses_prepared(
+        &self,
+        cfg: &FpoConfig<Self::Mode>,
+        samples: FpoSamples<'_>,
+        frozen: bool,
+    ) -> Vec<f32>;
     fn freeze_old(&mut self);
     /// Complete queued backend work before timing or evaluation boundaries.
     fn synchronize(&self) {}
@@ -466,7 +511,7 @@ pub trait FpoBackend {
     /// Return false to use the original host minibatch path.
     fn prepare_updates(
         &mut self,
-        _cfg: &Config,
+        _cfg: &FpoConfig<Self::Mode>,
         _samples: FpoSamples<'_>,
         _old_losses: &[f32],
         _returns: &[f32],
@@ -474,12 +519,18 @@ pub trait FpoBackend {
         false
     }
     /// Only called after successful prepare_updates. Indices preserve shuffle order.
-    fn update_indexed(&mut self, _cfg: &Config, _indices: &[usize], _advantages: &[f32], _lr: f32) {
+    fn update_indexed(
+        &mut self,
+        _cfg: &FpoConfig<Self::Mode>,
+        _indices: &[usize],
+        _advantages: &[f32],
+        _lr: f32,
+    ) {
         panic!("indexed updates unsupported")
     }
     /// Release immutable rollout inputs before starting another rollout.
     fn finish_updates(&mut self) {}
-    fn update(&mut self, cfg: &Config, batch: FpoBatch<'_>, lr: f32) {
+    fn update(&mut self, cfg: &FpoConfig<Self::Mode>, batch: FpoBatch<'_>, lr: f32) {
         let obs = self.input(batch.samples.observations);
         let samples = FpoSamples {
             observations: &obs,
@@ -487,7 +538,7 @@ pub trait FpoBackend {
         };
         self.update_prepared(cfg, FpoBatch { samples, ..batch }, lr);
     }
-    fn update_prepared(&mut self, cfg: &Config, batch: FpoBatch<'_>, lr: f32);
+    fn update_prepared(&mut self, cfg: &FpoConfig<Self::Mode>, batch: FpoBatch<'_>, lr: f32);
 }
 
 pub struct NativeFpoBackend {
@@ -509,6 +560,7 @@ impl NativeFpoBackend {
     }
 }
 impl FpoBackend for NativeFpoBackend {
+    type Mode = FpoMode;
     fn normalizer(&self) -> Option<&ObsNormalizer> {
         self.norm.as_ref()
     }
@@ -536,7 +588,6 @@ impl FpoBackend for NativeFpoBackend {
         } else {
             &self.velocity
         };
-        let huber = if cfg.fpo_pp { 0. } else { cfg.huber_delta };
         cfm_eval(
             vel,
             samples.actions,
@@ -545,8 +596,7 @@ impl FpoBackend for NativeFpoBackend {
             samples.noise,
             samples.batch_size,
             cfg.num_mc,
-            huber,
-            cfg.fpo_pp,
+            cfg.mode,
         )
         .0
     }
@@ -571,9 +621,7 @@ impl FpoBackend for NativeFpoBackend {
         let critic = &mut self.critic;
         let m = cfg.num_mc;
         let ad = vel.act_dim;
-        let huber = if cfg.fpo_pp { 0. } else { cfg.huber_delta };
-        let (new_l_b, diff, vcache) =
-            cfm_eval(vel, act_b, obs_b, t_b, eps_b, b, m, huber, cfg.fpo_pp);
+        let (new_l_b, diff, vcache) = cfm_eval(vel, act_b, obs_b, t_b, eps_b, b, m, cfg.mode);
         let grad_vout = velocity_gradient(cfg, adv_b, old_l_b, &new_l_b, &diff, ad);
         vel.net.zero_grad();
         vel.net.backward_parameters(&vcache, b * m, &grad_vout);
@@ -606,7 +654,7 @@ pub struct FpoTrainingReport {
 
 /// Exact full-rollout budget for external backends; initialize from the same native weights.
 pub fn run_with_backend<B: FpoBackend>(
-    cfg: &Config,
+    cfg: &FpoConfig<B::Mode>,
     env: &mut dyn Env,
     create: impl FnOnce(VelocityNet, Net) -> B,
     observe: impl FnMut(&B, usize, usize, f32),
@@ -616,7 +664,7 @@ pub fn run_with_backend<B: FpoBackend>(
 
 /// Vectorized counterpart; observer sees initial and completed-rollout model states.
 pub fn run_vec_with_backend<B: FpoBackend>(
-    cfg: &Config,
+    cfg: &FpoConfig<B::Mode>,
     venv: &mut crate::vec_env::VecEnv,
     parallel_steps: bool,
     create: impl FnOnce(VelocityNet, Net) -> B,
@@ -630,7 +678,7 @@ fn train(cfg: &Config, envs: Envs<'_>) -> f32 {
 }
 
 fn train_backend<B: FpoBackend>(
-    cfg: &Config,
+    cfg: &FpoConfig<B::Mode>,
     envs: Envs<'_>,
     create: impl FnOnce(VelocityNet, Net) -> B,
     mut observe: impl FnMut(&B, usize, usize, f32),
@@ -643,6 +691,7 @@ fn train_backend<B: FpoBackend>(
     let total_iters = crate::collector::complete_batches(cfg.total_steps, batch);
     assert!(cfg.minibatch > 0 && cfg.epochs > 0);
     let bound = envs.bounds();
+    let mode = cfg.mode.into();
     let suffix = if envs.single() { "" } else { "(vec)" };
     let mut rng = Rng::new(cfg.seed);
 
@@ -657,19 +706,19 @@ fn train_backend<B: FpoBackend>(
             && cfg.epochs > 0
             && cfg.minibatch > 0
             && cfg.hidden_dim > 0
-            && cfg.group_size > 0
-            && (!cfg.fpo_pp || m.is_multiple_of(cfg.group_size))
+            && (0.0..=1.0).contains(&cfg.gamma)
             && cfg.lr.is_finite()
             && cfg.lr > 0.0
             && cfg.clip.is_finite()
             && cfg.clip > 0.0
-            && cfg.t_beta.is_finite()
-            && cfg.t_beta > 0.0
-            && cfg.min_t.is_finite()
-            && cfg.max_t.is_finite()
-            && cfg.min_t >= 0.0
-            && cfg.max_t <= 1.0
-            && cfg.min_t < cfg.max_t,
+            && match mode {
+                FpoMode::Standard(p) => p.min_t >= 0. && p.max_t <= 1. && p.min_t < p.max_t,
+                FpoMode::PlusPlus(p) =>
+                    p.group_size > 0
+                        && m.is_multiple_of(p.group_size)
+                        && p.t_beta.is_finite()
+                        && p.t_beta > 0.,
+            },
         "invalid FPO configuration"
     );
 
@@ -689,7 +738,7 @@ fn train_backend<B: FpoBackend>(
     observe(&backend, 0, 0, 0.);
     observer_time += t.elapsed();
 
-    let samples = if cfg.fpo_pp {
+    let samples = if matches!(mode, FpoMode::PlusPlus(_)) {
         batch.checked_mul(m).expect("FPO sample overflow")
     } else {
         0
@@ -700,7 +749,7 @@ fn train_backend<B: FpoBackend>(
         cfm_old: vec![0.; samples],
     };
 
-    let deferred_cfm = if cfg.fpo_pp {
+    let deferred_cfm = if matches!(mode, FpoMode::PlusPlus(_)) {
         backend.deferred_cfm_batch_size(cfg)
     } else {
         None
@@ -718,11 +767,11 @@ fn train_backend<B: FpoBackend>(
                 cfg.integration_steps,
             );
 
-            if cfg.fpo_pp {
+            if let FpoMode::PlusPlus(p) = mode {
                 let t_base = base * m;
                 let eps_base = base * m * ad;
                 for i in 0..n_envs * m {
-                    extra.t[t_base + i] = sample_t_beta(cfg.t_beta, &mut rng);
+                    extra.t[t_base + i] = sample_t_beta(p.t_beta, &mut rng);
                     for d in 0..ad {
                         extra.eps[eps_base + i * ad + d] = rng.normal();
                     }
@@ -743,13 +792,8 @@ fn train_backend<B: FpoBackend>(
                 }
             }
 
-            let mut env_acts = vec![0.0f32; n_envs * ad];
-            for e in 0..n_envs {
-                for (d, &b) in bound.iter().enumerate() {
-                    let idx = e * ad + d;
-                    env_acts[idx] = flow_acts[idx].clamp(-1.0, 1.0) * b;
-                }
-            }
+            let mut env_acts = flow_acts.clone();
+            crate::env::scale_to_env(&mut env_acts, &bound);
             let transition = rollout.step(ActionBatch::Continuous(&env_acts), &mut rng);
             let timeouts: Vec<_> = transition
                 .final_obs
@@ -802,10 +846,10 @@ fn train_backend<B: FpoBackend>(
                 cfg.gae_lambda,
             )
             .unwrap();
-        if !cfg.fpo_pp {
+        if matches!(mode, FpoMode::Standard(_)) {
             backend.freeze_old();
         }
-        let resident = cfg.fpo_pp
+        let resident = matches!(mode, FpoMode::PlusPlus(_))
             && backend.prepare_updates(
                 cfg,
                 FpoSamples {
@@ -858,17 +902,21 @@ fn train_backend<B: FpoBackend>(
                         .copy_from_slice(&storage.act[idx * ad..(idx + 1) * ad]);
                     raw_adv_b[k] = storage.adv[idx];
                     ret_b[k] = storage.ret[idx];
-                    if cfg.fpo_pp {
-                        t_b[k * m..(k + 1) * m].copy_from_slice(&extra.t[idx * m..(idx + 1) * m]);
-                        eps_b[k * m * ad..(k + 1) * m * ad]
-                            .copy_from_slice(&extra.eps[idx * m * ad..(idx + 1) * m * ad]);
-                        old_l_b[k * m..(k + 1) * m]
-                            .copy_from_slice(&extra.cfm_old[idx * m..(idx + 1) * m]);
-                    } else {
-                        for j in 0..m {
-                            t_b[k * m + j] = rng.uniform(cfg.min_t, cfg.max_t);
-                            for d in 0..ad {
-                                eps_b[(k * m + j) * ad + d] = rng.normal();
+                    match mode {
+                        FpoMode::PlusPlus(_) => {
+                            t_b[k * m..(k + 1) * m]
+                                .copy_from_slice(&extra.t[idx * m..(idx + 1) * m]);
+                            eps_b[k * m * ad..(k + 1) * m * ad]
+                                .copy_from_slice(&extra.eps[idx * m * ad..(idx + 1) * m * ad]);
+                            old_l_b[k * m..(k + 1) * m]
+                                .copy_from_slice(&extra.cfm_old[idx * m..(idx + 1) * m]);
+                        }
+                        FpoMode::Standard(p) => {
+                            for j in 0..m {
+                                t_b[k * m + j] = rng.uniform(p.min_t, p.max_t);
+                                for d in 0..ad {
+                                    eps_b[(k * m + j) * ad + d] = rng.normal();
+                                }
                             }
                         }
                     }
@@ -890,7 +938,7 @@ fn train_backend<B: FpoBackend>(
                     noise: &eps_b,
                     batch_size: b,
                 };
-                if !cfg.fpo_pp {
+                if matches!(mode, FpoMode::Standard(_)) {
                     old_l_b = backend.cfm_losses_prepared(cfg, samples, true);
                 }
                 backend.update_prepared(
@@ -917,7 +965,11 @@ fn train_backend<B: FpoBackend>(
         observer_time += t.elapsed();
         if iter % 5 == 4 || iter + 1 == total_iters {
             let avg = rollout.average();
-            let tag = if cfg.fpo_pp { "fpo++" } else { "fpo" };
+            let tag = if matches!(mode, FpoMode::PlusPlus(_)) {
+                "fpo++"
+            } else {
+                "fpo"
+            };
             println!(
                 "{}{suffix} iter {}/{} steps {} ep_return {:.1} elapsed {:.1}s",
                 tag,
@@ -1002,13 +1054,13 @@ mod tests {
 
     #[test]
     fn ratio_reduction_and_clamps_match_surrogate() {
-        let mut cfg = Config::for_env(false, true);
+        let mut cfg = Config::for_env(FpoMode::Standard(Default::default()), true);
         cfg.num_mc = 2;
         let gradient =
             |cfg: &Config| velocity_gradient(cfg, &[1.], &[1., 0.], &[0., 1.], &[1., 1.], 1);
         // Opposite loss changes cancel before exponentiation for FPO.
         assert_eq!(gradient(&cfg), [1., 1.]);
-        cfg.fpo_pp = true;
+        cfg.mode = FpoMode::default();
         cfg.surrogate = Surrogate::Aspo;
         // In FPO++ the high ratio clips independently.
         assert_eq!(gradient(&cfg), [0., (-1f32).exp()]);
@@ -1037,14 +1089,14 @@ mod tests {
             num_mc: 4,
             hidden_dim: 32,
             integration_steps: 4,
-            fpo_pp: false,
+            mode: FpoMode::Standard(Default::default()),
             ..Default::default()
         };
 
         let r1 = run(&cfg, &mut env);
         assert!(r1.is_finite());
 
-        cfg.fpo_pp = true;
+        cfg.mode = FpoMode::default();
         let r2 = run(&cfg, &mut env);
         assert!(r2.is_finite());
     }
@@ -1065,7 +1117,10 @@ mod shared_driver_tests {
             hidden_dim: 16,
             integration_steps: 3,
             num_mc: 4,
-            group_size: 2,
+            mode: FpoMode::PlusPlus(FpoPpParams {
+                group_size: 2,
+                ..Default::default()
+            }),
             ..Config::default()
         };
         let mut observations = Vec::new();

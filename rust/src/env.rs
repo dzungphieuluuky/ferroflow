@@ -95,6 +95,15 @@ pub enum ActionSpace {
     Continuous { bounds: Vec<f32> },
     Discrete { n: usize },
 }
+/// Clip normalized actions and map each row to the environment's physical units.
+pub fn scale_to_env(actions: &mut [f32], bounds: &[f32]) {
+    assert!(!bounds.is_empty() && bounds.iter().all(|&b| b.is_finite() && b > 0.));
+    assert!(actions.len().is_multiple_of(bounds.len()));
+    for (a, bound) in actions.iter_mut().zip(bounds.iter().cycle()) {
+        *a = a.clamp(-1., 1.) * bound;
+    }
+}
+
 impl ActionSpace {
     pub fn bounds(self) -> Vec<f32> {
         let Self::Continuous { bounds } = self else {
@@ -415,6 +424,99 @@ impl Env for CartPole {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn continuous_policies_scale_once_per_axis() {
+        use crate::{fpo, sac, td3};
+        struct Capture {
+            bounds: [f32; 2],
+            action: [f32; 2],
+        }
+        impl Env for Capture {
+            fn obs_spec(&self) -> ObsSpec {
+                ObsSpec {
+                    actor_dim: 1,
+                    critic_dim: None,
+                }
+            }
+            fn action_space(&self) -> ActionSpace {
+                ActionSpace::Continuous {
+                    bounds: self.bounds.to_vec(),
+                }
+            }
+            fn reset(&mut self, _: &mut Rng, out: ObsMut<'_>) {
+                out.actor[0] = 1.;
+            }
+            fn step(&mut self, a: ActionRef<'_>, out: ObsMut<'_>) -> (f32, Termination) {
+                self.action.copy_from_slice(a.continuous(2));
+                out.actor[0] = 1.;
+                (0., Termination::default())
+            }
+        }
+        fn check(run: impl Fn(&mut dyn Env) -> f32) {
+            let sample = |bounds| {
+                let mut env = Capture {
+                    bounds,
+                    action: [f32::NAN; 2],
+                };
+                run(&mut env);
+                env.action
+            };
+            let unit = sample([1., 1.]);
+            assert!(unit.iter().all(|x| x.abs() > 0. && x.abs() <= 1.));
+            assert_eq!(sample([2., 0.25]), [unit[0] * 2., unit[1] * 0.25]);
+        }
+        check(|env| {
+            fpo::run(
+                &fpo::Config {
+                    total_steps: 1,
+                    rollout_steps: 1,
+                    epochs: 1,
+                    minibatch: 1,
+                    hidden_dim: 8,
+                    ..Default::default()
+                },
+                env,
+            )
+        });
+        check(|env| {
+            td3::run(
+                &td3::Config {
+                    total_steps: 1,
+                    learning_starts: 0,
+                    buffer_size: 1,
+                    batch_size: 1,
+                    hidden: 8,
+                    ..Default::default()
+                },
+                env,
+            )
+        });
+        check(|env| {
+            sac::run(
+                &sac::Config {
+                    total_steps: 1,
+                    learning_starts: 0,
+                    buffer_size: 1,
+                    batch_size: 1,
+                    hidden: 8,
+                    ..Default::default()
+                },
+                env,
+            )
+        });
+    }
+    #[test]
+    fn scale_batched_actions_per_axis() {
+        let mut a = [-2., 0.5, 0.25, 3.];
+        super::scale_to_env(&mut a, &[2., 0.25]);
+        assert_eq!(a, [-2., 0.125, 0.5, 0.25]);
+    }
+    #[test]
+    #[should_panic]
+    fn reject_invalid_action_bounds() {
+        super::scale_to_env(&mut [0.], &[f32::NAN]);
+    }
+
     use super::*;
 
     #[test]

@@ -448,3 +448,21 @@ cargo clippy -p gen-burn --features rl,cpu --all-targets -- -D warnings
 cargo test -p gen-burn --features rl,cpu
 ```
 Correctness only. No standalone training, GPU, sanitizer or throughput runs. Roll back with `git revert <PE-75-commit>` and keep a pre-extension checkpoint for older readers.
+
+### PE-76 — Algorithm and action boundaries (EXP-070 accepted)
+Bprev 63119f44ab86df60cd41ef156fc4716184f76456, EXP-069. W0/W1 CPU fixtures. Typed update modes, algorithm-specific CLI parsing and a shared action codec should prevent ignored options and divergent scaling. Target zero parser and mapping mismatches across seven algorithms, native and Burn CPU tests.
+
+Baseline DQN accepted `--epochs 2` and collected a transition. All eight incompatible option cases now fail before collection. The parser preserved each of seven algorithms and the `fpo_pp` alias. A2C update counts were 0, 1, 2, 3 at transitions 0, 2, 4, 5. FPO, TD3 and SAC produced zero per-axis error under bounds [2, 0.25] against seeded unit-bound controls. Flow losses retain the original latent samples and replay critics retain physical units.
+
+AMD Ryzen 7 PRO 7840U, Linux 7.0.0-48-generic x86_64, rustc 1.100.1. Passed 134 workspace and 33 optional tests. Logs in `artifacts/runs/pe76/{workspace,optional}.log`. Reproduce with
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+export MUJOCO_DOWNLOAD_DIR="$PWD/.mujoco-dl" LD_LIBRARY_PATH="$PWD/.mujoco-dl/mujoco-3.17.0/lib"
+cargo clippy -p gen-burn --features rl,cpu --all-targets -- -D warnings
+cargo test -p gen-burn --features rl,cpu
+cargo test -p ferroflow --features mujoco --example w7_ppo
+cargo test -p ferroflow --no-default-features --lib continuous_policies_scale_once_per_axis
+```
+Correctness only. No standalone training, GPU or performance runs. Roll back with `git revert <PE-76-commit>`.

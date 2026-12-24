@@ -61,12 +61,15 @@ fn ppo_improves_return_on_quadratic_bandit() {
                 seed: 1,
                 total_steps: 2048,
                 rollout_steps: 64,
-                minibatch: 32,
-                epochs: 4,
                 actor_hidden: vec![8],
                 critic_hidden: vec![8],
                 layer_norm: false,
                 lr: 0.01,
+                update: ferroflow::backend::PpoHyperparams {
+                    minibatch: 32,
+                    epochs: 4,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             env,
@@ -128,7 +131,6 @@ fn fpo_pp_improves_return_on_quadratic_bandit() {
                 integration_steps: 4,
                 num_mc: 2,
                 lr: 0.005,
-                fpo_pp: true,
                 ..Default::default()
             },
             env,

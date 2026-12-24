@@ -8,7 +8,7 @@ use burn::{
     prelude::*,
 };
 use ferroflow::{
-    fpo::{Config, FpoBackend, FpoBatch, FpoSamples, VelocityNet},
+    fpo::{FpoBackend, FpoBatch, FpoPpConfig as Config, FpoPpParams, FpoSamples, VelocityNet},
     mlp::{Activation, Net},
 };
 use ferroflow_runtime::{FlowInferencePolicy, InferenceLayer};
@@ -110,7 +110,7 @@ fn cfm_inputs(
 ) -> (Tensor<2>, Tensor<3>) {
     let b = s.batch_size;
     let m = cfg.num_mc;
-    assert!(cfg.fpo_pp && b > 0 && m > 0);
+    assert!(b > 0 && m > 0);
     let eps = upload(s.noise, [b, m, ad], d);
     let act = upload(s.actions, [b, 1, ad], d);
     let t = upload(s.times, [b, m, 1], d);
@@ -233,11 +233,10 @@ pub struct BurnFpoBackend {
 }
 impl BurnFpoBackend {
     pub fn new(cfg: &Config, velocity: VelocityNet, critic: Net, device: &Device) -> Self {
-        assert!(cfg.fpo_pp, "Burn RL backend currently supports FPO++ only");
         assert!(matches!(velocity.net.act, Activation::SiLU));
         assert!(matches!(critic.act, Activation::Tanh));
         assert!(cfg.num_mc > 0 && cfg.integration_steps > 0);
-        assert_eq!(cfg.num_mc % cfg.group_size.max(1).min(cfg.num_mc), 0);
+        assert_eq!(cfg.num_mc % cfg.mode.group_size.max(1).min(cfg.num_mc), 0);
         let od = velocity.obs_dim;
         let ad = velocity.act_dim;
         let train_device = device.clone().autodiff();
@@ -395,6 +394,7 @@ impl BurnFpoBackend {
     }
 }
 impl FpoBackend for BurnFpoBackend {
+    type Mode = FpoPpParams;
     fn normalizer(&self) -> Option<&ferroflow::env::ObsNormalizer> {
         self.norm.as_ref()
     }
@@ -470,7 +470,7 @@ impl FpoBackend for BurnFpoBackend {
         }
     }
     fn deferred_cfm_batch_size(&self, cfg: &Config) -> Option<usize> {
-        (self.batched_rollout && cfg.fpo_pp).then(|| (4096 / cfg.num_mc).max(1))
+        self.batched_rollout.then(|| (4096 / cfg.num_mc).max(1))
     }
     fn sample_from_noise(
         &self,
@@ -506,7 +506,7 @@ impl FpoBackend for BurnFpoBackend {
     }
     fn cfm_losses_prepared(&self, cfg: &Config, samples: FpoSamples<'_>, frozen: bool) -> Vec<f32> {
         assert!(
-            cfg.fpo_pp && !frozen,
+            !frozen,
             "Burn RL backend supports cached FPO++ targets only"
         );
         let valid;
@@ -537,7 +537,6 @@ impl FpoBackend for BurnFpoBackend {
         let b = samples.batch_size;
         let m = cfg.num_mc;
         if !self.resident_updates
-            || !cfg.fpo_pp
             || resident_bytes(b, m, self.od, self.ad).is_none_or(|n| n > RESIDENT_BYTES_LIMIT)
         {
             return false;
@@ -629,7 +628,10 @@ mod tests {
             for surrogate in [Surrogate::Ppo, Surrogate::Spo, Surrogate::Aspo] {
                 let cfg = Config {
                     num_mc: m,
-                    group_size: 2,
+                    mode: FpoPpParams {
+                        group_size: 2,
+                        ..Default::default()
+                    },
                     hidden_dim: 16,
                     max_grad_norm,
                     surrogate,
@@ -658,7 +660,15 @@ mod tests {
                     noise: &noise,
                     batch_size: b,
                 };
-                let old = native.cfm_losses(&cfg, samples, false);
+                let native_cfg = ferroflow::fpo::Config {
+                    num_mc: m,
+                    mode: cfg.mode.into(),
+                    hidden_dim: 16,
+                    max_grad_norm,
+                    surrogate,
+                    ..Default::default()
+                };
+                let old = native.cfm_losses(&native_cfg, samples, false);
                 compare(
                     &old,
                     &burn.cfm_losses(&cfg, samples, false),
@@ -686,7 +696,7 @@ mod tests {
                         "critic_value",
                     );
                     let grads = burn.gradients(&cfg, batch);
-                    native.update(&cfg, batch, 0.0003);
+                    native.update(&native_cfg, batch, 0.0003);
                     for (n, l) in native
                         .velocity
                         .net
@@ -750,7 +760,10 @@ mod tests {
             minibatch: 48,
             epochs: 2,
             num_mc: 4,
-            group_size: 2,
+            mode: FpoPpParams {
+                group_size: 2,
+                ..Default::default()
+            },
             hidden_dim: 16,
             integration_steps: 4,
             ..Config::default()
@@ -794,7 +807,10 @@ mod tests {
             let m = 4;
             let cfg = Config {
                 num_mc: m,
-                group_size: 2,
+                mode: FpoPpParams {
+                    group_size: 2,
+                    ..Default::default()
+                },
                 hidden_dim: 16,
                 integration_steps: 4,
                 ..Config::default()
@@ -917,7 +933,10 @@ mod tests {
             let (n, od, ad, m) = (9 + case % 7, 3 + case % 3, 1 + case % 3, 4);
             let cfg = Config {
                 num_mc: m,
-                group_size: 2,
+                mode: FpoPpParams {
+                    group_size: 2,
+                    ..Default::default()
+                },
                 hidden_dim: 16,
                 max_grad_norm: if case % 2 == 0 { 0.05 } else { 0. },
                 surrogate: [Surrogate::Ppo, Surrogate::Spo, Surrogate::Aspo][case % 3],
