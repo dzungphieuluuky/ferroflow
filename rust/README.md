@@ -13,10 +13,10 @@ Companion runtime crate: `ferroflow-runtime`.
 - `src/hopper.rs` - MuJoCo `Hopper` and `HalfCheetah` via `mujoco-rs` (`--features mujoco`).
 - `src/collector.rs` - `Collector` exposes actor and optional critic observations, including final states before auto-reset.
 - `src/vec_env.rs` - vectorized env wrapper (`VecEnv`) with autoreset and lazy persistent worker thread pool (`VecEnvPool`) for `--par`.
-- `src/mlp.rs` - hand-written MLP (`Tanh` / `ReLU` / `SiLU`), 8-wide SIMD dot products, 4-row blocked matmul, Padé `[7/6]` `fast_tanh`, stack-buffered `forward_eval`, Adam.
+- `src/mlp.rs` implements portable `MlpSpec` networks with Tanh, ReLU, SiLU, ELU and optional LayerNorm. `src/adam.rs` owns optimizer moments separately. Read the number of completed native PPO updates with `backend.optimizer.steps()`.
 - `src/backend.rs` - `PolicyBackend` trait decoupling PPO from the NN/optimizer implementation, plus `StdBackend`.
 - `src/replay.rs` - flat ring-buffer `ReplayBuffer` for off-policy algorithms.
-- `src/checkpoint.rs` - binary checkpoint save/load (weights, Adam moments, `adam_t`, optional actor and critic observation statistics). FFCK v4 checkpoints without statistics still load. Older readers reject the optional `NORM` extension.
+- `src/checkpoint.rs` writes FFCK v5 with the model spec, weights, observation statistics and optional Adam state. It reads FFCK v1–4 and imports FFVW v1–2 flow weights. Keep older files for older binaries.
 - `src/storage.rs` - shared `RolloutCore` with separate PPO and FPO buffers. GAE uses final values for time limits and stops recursion at either episode boundary.
 - `src/ppo.rs` - PPO (single-env & `VecEnv`, truncation bootstrapping, running return norm, `target_kl` early stopping, generic over `PolicyBackend`).
 - `src/dqn.rs` - DQN (discrete control, CartPole).

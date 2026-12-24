@@ -1,6 +1,7 @@
 //! Synchronous learning reference. Burn owns parameters, gradients and Adam.
 //! Native snapshots retain the original collection RNG and Gaussian convention.
-use super::fpo_backend::{import_linear, read, upload, Critic};
+use super::fpo_backend::{read, upload};
+use crate::BurnMlp;
 use burn::{
     module::Param,
     nn::Linear,
@@ -63,7 +64,7 @@ impl UpdateHealth {
 
     pub(crate) fn measure(
         actor: &[Linear],
-        critic: &[Linear],
+        critic: &BurnMlp,
         g: &GradientsParams,
         pg: Tensor<1>,
         vf: Tensor<1>,
@@ -72,7 +73,7 @@ impl UpdateHealth {
     ) -> Self {
         let device = pg.device();
         let (actor_p2, actor_g2) = Self::layer_norm_sqs(actor, g, &device);
-        let (critic_p2, critic_g2) = Self::layer_norm_sqs(critic, g, &device);
+        let (critic_p2, critic_g2) = critic.norm_sqs(g, &device);
         let r = ratio.detach();
         let outside = r
             .clone()
@@ -130,13 +131,13 @@ impl UpdateHealth {
 }
 #[derive(Module, Debug)]
 struct Gaussian {
-    actor: Critic,
-    critic: Critic,
+    actor: BurnMlp,
+    critic: BurnMlp,
     log_std: Param<Tensor<1>>,
 }
 
 /// Instrumented Gaussian PPO reference. Drain `take_health` at rollout boundaries.
-/// Initializes fresh Adam state from rollout weights. Checkpoint I/O is unsupported.
+/// Burn starts a fresh optimizer when importing a portable policy snapshot.
 pub struct BurnPpoBackend {
     model: Gaussian,
     optimizer: ModuleOptimizer,
@@ -152,15 +153,23 @@ pub struct BurnPpoBackend {
     /// Reusable host staging buffer for single-transfer minibatch H2D upload.
     stage: Vec<f32>,
 }
+impl BurnMlp {
+    fn norm_sqs(&self, g: &GradientsParams, d: &Device) -> (Tensor<1>, Tensor<1>) {
+        let (mut ps, mut gs) = UpdateHealth::layer_norm_sqs(&self.layers, g, d);
+        for p in self.affine() {
+            ps = ps + p.val().detach().square().sum();
+            gs = gs + g.get::<1>(p.id).unwrap().square().sum();
+        }
+        (ps, gs)
+    }
+}
 impl BurnPpoBackend {
-    pub fn new(rollout: StdBackend, device: &Device) -> Self {
+    pub fn new(mut rollout: StdBackend, device: &Device) -> Self {
+        // The host snapshot never steps the device optimizer.
+        rollout.optimizer = Default::default();
         let device = device.clone().autodiff();
-        let import = |net: &Net| Critic {
-            layers: net
-                .layers
-                .iter()
-                .map(|l| import_linear(l, &device))
-                .collect(),
+        let import = |net: &Net| {
+            BurnMlp::from_weights(&net.weights(), &device).expect("invalid Gaussian network")
         };
         let obs_dim = rollout.obs_dim();
         let critic_obs_dim = rollout.critic_obs_dim();
@@ -208,11 +217,7 @@ impl BurnPpoBackend {
             (&mut n.actor, &self.model.actor),
             (&mut n.critic, &self.model.critic),
         ] {
-            for (dst, src) in net.layers.iter_mut().zip(&m.layers) {
-                dst.w = read(src.weight.val().transpose());
-                dst.b = read(src.bias.as_ref().unwrap().val());
-                assert!(dst.w.iter().chain(&dst.b).all(|v| v.is_finite()));
-            }
+            *net = Net::from_weights(m.weights()).expect("invalid Burn weights");
         }
         n.log_std = read(self.model.log_std.val());
         assert!(n.log_std.iter().all(|v| v.is_finite()));
@@ -280,11 +285,16 @@ impl PolicyBackend for BurnPpoBackend {
     ) -> (std::borrow::Cow<'a, [f32]>, std::borrow::Cow<'a, [f32]>) {
         self.rollout.borrow().inputs(actor, critic)
     }
-    fn save_checkpoint(&self, _: &Path) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn save_checkpoint(&self, path: &Path) -> io::Result<()> {
+        self.sync_rollout();
+        ferroflow::checkpoint::save(&self.rollout.borrow().net, &Default::default(), path)
     }
-    fn load_checkpoint(&mut self, _: &Path) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn load_checkpoint(&mut self, path: &Path) -> io::Result<()> {
+        let loaded = self.rollout.borrow().read_checkpoint(path)?;
+        let mut replacement = Self::new(loaded, &self.device);
+        replacement.record_health = self.record_health;
+        *self = replacement;
+        Ok(())
     }
     fn ppo_update_prepared(&mut self, batch: &PpoBatch<'_>, p: &UpdateParams) -> UpdateStats {
         let (b, od, a, d) = (
@@ -367,11 +377,14 @@ impl PolicyBackend for BurnPpoBackend {
         let id = self.model.log_std.id;
         let grad = g.remove::<1>(id).unwrap();
         let (actor_p2, actor_g2, critic_p2, critic_g2, ls_g2) = if self.record_health {
-            let (ap2, ag2) = UpdateHealth::layer_norm_sqs(&self.model.actor.layers, &g, d);
-            let (cp2, cg2) = UpdateHealth::layer_norm_sqs(&self.model.critic.layers, &g, d);
+            let (ap2, ag2) = self.model.actor.norm_sqs(&g, d);
+            let (cp2, cg2) = self.model.critic.norm_sqs(&g, d);
             (Some(ap2), ag2, Some(cp2), cg2, grad.clone().square().sum())
         } else {
             let mut g_sq = grad.clone().square().sum();
+            for p in self.model.actor.affine().chain(self.model.critic.affine()) {
+                g_sq = g_sq + g.get::<1>(p.id).unwrap().square().sum();
+            }
             for l in self
                 .model
                 .actor
@@ -400,6 +413,10 @@ impl PolicyBackend for BurnPpoBackend {
                 / total_g_t.clone().clamp_min(p.max_grad_norm);
             let scale_2d = scale_t.clone().reshape([1, 1]);
             g.register(id, grad * scale_t.clone());
+            for p in self.model.actor.affine().chain(self.model.critic.affine()) {
+                let gg = g.remove::<1>(p.id).unwrap();
+                g.register(p.id, gg * scale_t.clone());
+            }
             for l in self
                 .model
                 .actor
@@ -628,7 +645,20 @@ fn gaussian_updates_match_native() {
 #[test]
 fn normalized_raw_inputs_match_native_after_update() {
     use ferroflow::env::{ObsBatch, ObsMut};
-    let init = || StdBackend::new(&mut Rng::new(72), 2, 1, vec![1.]);
+    let init = || {
+        StdBackend::new_with_arch(
+            &mut Rng::new(72),
+            2,
+            2,
+            1,
+            vec![1.],
+            &[8, 6],
+            &[7],
+            ferroflow::mlp::Activation::Elu,
+            false,
+            true,
+        )
+    };
     let mut native = init();
     let mut burn = BurnPpoBackend::new(init(), &Device::flex());
     let raw = [4., -3., 7., 10.];
@@ -665,6 +695,25 @@ fn normalized_raw_inputs_match_native_after_update() {
         max_grad_norm: 0.5,
     };
     let b = burn.ppo_update(&batch, &params);
+    let path = std::env::temp_dir().join(format!("ffck-burn-{}", std::process::id()));
+    burn.save_checkpoint(&path).unwrap();
+    let mut restored = BurnPpoBackend::new(
+        StdBackend::new(&mut Rng::new(1), 2, 1, vec![1.]),
+        &Device::flex(),
+    );
+    restored.load_checkpoint(&path).unwrap();
+    let mut cpu = init();
+    cpu.load_checkpoint(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(burn.model.actor.weights(), restored.model.actor.weights());
+    assert_eq!(burn.model.critic.weights(), restored.model.critic.weights());
+    assert_eq!(cpu.net.actor.weights(), restored.model.actor.weights());
+    assert_eq!(cpu.net.obs_norm, burn.rollout.borrow().net.obs_norm);
+    assert_eq!(
+        restored.act_batch(&mut Rng::new(9), &raw, 2),
+        burn.act_batch(&mut Rng::new(9), &raw, 2)
+    );
+    assert_eq!(restored.value_batch(&raw, 2), cpu.value_batch(&raw, 2));
     let n = native.ppo_update(
         &PpoBatch {
             obs: &prepared,

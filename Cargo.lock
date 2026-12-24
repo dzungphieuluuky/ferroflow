@@ -2643,6 +2643,7 @@ dependencies = [
 name = "ferroflow"
 version = "0.0.1"
 dependencies = [
+ "ferroflow-kernels",
  "matrixmultiply",
  "mujoco-rs",
 ]

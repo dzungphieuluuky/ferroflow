@@ -466,3 +466,27 @@ cargo test -p ferroflow --features mujoco --example w7_ppo
 cargo test -p ferroflow --no-default-features --lib continuous_policies_scale_once_per_axis
 ```
 Correctness only. No standalone training, GPU or performance runs. Roll back with `git revert <PE-76-commit>`.
+
+### PE-77 — Model, Adam and checkpoint interoperability (EXP-071 accepted)
+Bprev 4b4e616055b6de2551481946cbf095d70bf2944e, EXP-070. W2/W3/W4 CPU. Shared model specs and weight tables should preserve model outputs across native, Burn and runtime. Target maximum ELU with LayerNorm error below 1e-5, true gradients, scalar and matrix Adam reference agreement, FFCK and FFIF round trips and legacy readers.
+
+The previous Gaussian forward calculation on the same deterministic fixture had a maximum absolute error of 0.5317655. Burn Flex now matches native ELU and LayerNorm to 2.9802322e-7 forward and 3.5762787e-7 for input gradients. All four activation cases passed the finite difference check. Scalar and six-element Adam matched an independent f64 reference within 1e-6 over four steps. TQC temperature autotuning and normalized cross-backend flow sampling passed.
+
+Native FFCK v5 includes Adam state when present. Burn restores the policy, LayerNorm and observation statistics with fresh device Adam state. FFIF v2 contains inference tensors and optional statistics. The runtime dependency tree contains only ferroflow-kernels. FFCK v1–4, FFVW v1–2 and FFIF v1 migration tests passed. Preserve older files when older binaries must still read them.
+
+AMD Ryzen 7 PRO 7840U, Linux 7.0.0-48-generic x86_64, rustc 1.100.1. Passed 138 workspace and 68 optional test runs. Logs in `artifacts/runs/pe77/{comparison,parity,workspace,optional}.log`. Reproduce with
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+export MUJOCO_DOWNLOAD_DIR="$PWD/.mujoco-dl" LD_LIBRARY_PATH="$PWD/.mujoco-dl/mujoco-3.17.0/lib"
+cargo clippy -p gen-burn --features rl,cpu --all-targets -- -D warnings
+cargo test -p gen-burn --features rl,cpu
+cargo test -p gen-burn --features rl,cpu --lib native_forward_and_autograd_agree -- --nocapture
+cargo test -p ferroflow --features mujoco --example w7_ppo
+cargo test -p ferroflow --no-default-features --lib checkpoint::
+cargo test -p ferroflow --features gemm --lib adam
+cargo test -p ferroflow-runtime --features diffusion
+cargo tree -p ferroflow-runtime
+```
+Correctness only. No standalone training, GPU, sanitizer or throughput runs. Roll back with `git revert <PE-77-commit>` and use the pre-upgrade checkpoints.

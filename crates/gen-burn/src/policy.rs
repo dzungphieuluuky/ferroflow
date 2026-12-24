@@ -1,7 +1,7 @@
 use burn::{module::Param, nn::Linear, prelude::*, tensor::activation::silu};
 use ferroflow_runtime::{
-    check_buffers, time_frequencies, validate_model, EngineError, FlowInferencePolicy,
-    InferenceLayer, Layout, ModelRunner, TIME_DIM,
+    check_buffers, time_frequencies, validate_model, EngineError, FlowInferencePolicy, FlowWeights,
+    InferenceLayer, Layout, ModelRunner, ObsNormalizer, TIME_DIM,
 };
 
 /// External-noise sampling, independent of access to a differentiable field.
@@ -46,6 +46,10 @@ pub struct FlowMlp {
     observation: usize,
     latent: usize,
     frequencies: Tensor<2>,
+    #[module(skip)]
+    norm: Option<ObsNormalizer>,
+    mean: Option<Tensor<2>>,
+    inv_std: Option<Tensor<2>>,
 }
 
 fn values<const D: usize>(t: Tensor<D>) -> Vec<f32> {
@@ -53,31 +57,60 @@ fn values<const D: usize>(t: Tensor<D>) -> Vec<f32> {
         .try_to_vec::<f32>()
         .expect("FP32 FFIF weights")
 }
+// The only layout conversion between portable [out, in] and Burn [in, out].
+pub(crate) fn import_linear(l: &InferenceLayer, device: &Device) -> Linear {
+    let mut data = vec![0.; l.w.len()];
+    for (j, row) in l.w.chunks_exact(l.in_dim).enumerate() {
+        for (i, &v) in row.iter().enumerate() {
+            data[i * l.out_dim + j] = v;
+        }
+    }
+    Linear {
+        weight: Param::from_data(TensorData::new(data, [l.in_dim, l.out_dim]), device),
+        bias: Some(Param::from_data(
+            TensorData::new(l.b.clone(), [l.out_dim]),
+            device,
+        )),
+    }
+}
+pub(crate) fn export_linear(l: &Linear) -> InferenceLayer {
+    let weight = l.weight.val();
+    let [in_dim, out_dim] = weight.dims();
+    let w = values(weight.transpose());
+    let b = values(l.bias.as_ref().unwrap().val());
+    assert!(
+        w.iter().chain(&b).all(|x| x.is_finite()),
+        "nonfinite weights cannot be exported"
+    );
+    InferenceLayer {
+        in_dim,
+        out_dim,
+        w,
+        b,
+    }
+}
 impl FlowMlp {
     /// Import a validated FFIF checkpoint without changing the initialization.
     pub fn from_ffif(p: &FlowInferencePolicy, device: &Device) -> Result<Self, EngineError> {
         validate_model(p, 1)?;
-        let layers = p
-            .layers
-            .iter()
-            .map(|l| {
-                let mut data = vec![0.; l.w.len()];
-                for (j, row) in l.w.chunks_exact(l.in_dim).enumerate() {
-                    for (i, &v) in row.iter().enumerate() {
-                        data[i * l.out_dim + j] = v;
-                    }
-                }
-                Linear {
-                    weight: Param::from_data(TensorData::new(data, [l.in_dim, l.out_dim]), device),
-                    bias: Some(Param::from_data(
-                        TensorData::new(l.b.clone(), [l.out_dim]),
-                        device,
-                    )),
-                }
-            })
-            .collect();
+        let layers = p.layers.iter().map(|l| import_linear(l, device)).collect();
+        let tensor = |v: Vec<f32>| Tensor::from_data(TensorData::new(v, [1, p.obs_dim]), device);
+        let mean = p
+            .obs_norm
+            .as_ref()
+            .map(|n| tensor(n.mean.iter().map(|x| *x as f32).collect()));
+        let inv_std = p.obs_norm.as_ref().map(|n| {
+            tensor(
+                n.m2.iter()
+                    .map(|&v| (1. / ((v / n.count).max(1e-8).sqrt() + 1e-8)) as f32)
+                    .collect(),
+            )
+        });
         Ok(Self {
             layers,
+            norm: p.obs_norm.clone(),
+            mean,
+            inv_std,
             observation: p.obs_dim,
             latent: p.chunk_dim,
             frequencies: Tensor::from_data([time_frequencies()], device),
@@ -85,34 +118,27 @@ impl FlowMlp {
     }
     /// Snapshot trained FP32 parameters for the native CPU or resident Vulkan runner.
     pub fn to_ffif(&self) -> FlowInferencePolicy {
-        let layers = self
-            .layers
-            .iter()
-            .map(|l| {
-                let w = l.weight.val();
-                let [in_dim, out_dim] = w.dims();
-                let w_vals = values(w.transpose());
-                let b_vals = values(l.bias.as_ref().unwrap().val());
-                assert!(
-                    w_vals.iter().chain(&b_vals).all(|v| v.is_finite()),
-                    "nonfinite FlowMlp weights cannot be exported to FFIF"
-                );
-                InferenceLayer {
-                    in_dim,
-                    out_dim,
-                    w: w_vals,
-                    b: b_vals,
-                }
-            })
-            .collect();
-        FlowInferencePolicy {
+        FlowInferencePolicy(FlowWeights {
             obs_dim: self.observation,
             chunk_dim: self.latent,
-            layers,
-        }
+            layers: self.layers.iter().map(export_linear).collect(),
+            obs_norm: self.norm.clone(),
+        })
     }
     pub fn forward(&self, mut packed: Tensor<2>) -> Tensor<2> {
         assert_eq!(packed.dims()[1], self.observation + TIME_DIM + self.latent);
+        if let (Some(n), Some(mean), Some(inv)) = (&self.norm, &self.mean, &self.inv_std) {
+            let [rows, width] = packed.dims();
+            let start = width - self.observation;
+            let obs = (packed.clone().slice([0..rows, start..width]) - mean.clone()) * inv.clone();
+            packed = Tensor::cat(
+                vec![
+                    packed.slice([0..rows, 0..start]),
+                    obs.clamp(-n.clip, n.clip),
+                ],
+                1,
+            );
+        }
         let (last, hidden) = self.layers.split_last().unwrap();
         for l in hidden {
             packed = silu(l.forward(packed));
@@ -255,5 +281,62 @@ impl PreparedEuler {
             x = x + v * self.dt;
         }
         x
+    }
+}
+
+#[cfg(all(test, feature = "cpu", feature = "rl"))]
+#[test]
+fn normalized_flow_weights_interoperate() {
+    use ferroflow::{env::Rng, fpo::VelocityNet, gen_policy::FlowPolicy};
+    use ferroflow_runtime::{CpuRunner, SamplerScratch};
+    let mut native = FlowPolicy::new(&mut Rng::new(17), 2, 2, 8);
+    let mut norm = ObsNormalizer::new(2);
+    norm.update(&[1., -3., 5., 1.]);
+    native.obs_norm = Some(norm);
+    let w = native.weights();
+    let velocity = VelocityNet::from_weights(w.clone()).unwrap();
+    let obs = [2., -1.];
+    let z = [0.25, -0.5];
+    let expected = native.sample_chunk(&obs, &z, 3);
+    let compare = |x: &[f32]| {
+        assert_eq!(x.len(), 2);
+        for (a, b) in x.iter().zip(&expected) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+    };
+    compare(&velocity.decode_from_noise(&obs, 1, 3, z.to_vec()));
+    let path = std::env::temp_dir().join(format!("ffif-normalized-{}", std::process::id()));
+    FlowInferencePolicy(w.clone())
+        .save_checkpoint(&path)
+        .unwrap();
+    let policy = FlowInferencePolicy::load_checkpoint(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let mut out = [0.; 2];
+    policy.sample_batch_in_place(
+        &obs,
+        &z,
+        1,
+        3,
+        &mut out,
+        &mut SamplerScratch::new(&policy, 1),
+    );
+    compare(&out);
+    let d = Device::flex();
+    let model = FlowMlp::from_ffif(&policy, &d).unwrap();
+    assert_eq!(model.to_ffif().0, w);
+    compare(&values(model.sample_from_noise(
+        &Tensor::from_data([obs], &d),
+        Tensor::from_data([[z]], &d),
+        3,
+    )));
+    let mut cpu = CpuRunner::new(&policy, 1).unwrap();
+    let mut burn = model.runner(1).unwrap();
+    let mut row = vec![0.; 12];
+    row[10..].copy_from_slice(&obs);
+    cpu.evaluate(1, &row, &mut out).unwrap();
+    let mut other = [0.; 2];
+    burn.evaluate(1, &row, &mut other).unwrap();
+    for (a, b) in out.iter().zip(other) {
+        assert!((a - b).abs() < 1e-5);
     }
 }

@@ -49,28 +49,18 @@ impl std::error::Error for EngineError {}
 
 /// Check FFIF layer connectivity and batch storage bounds before importing weights.
 pub fn validate_model(policy: &FlowInferencePolicy, batch: usize) -> Result<Layout, EngineError> {
+    policy.0.validate().map_err(|_| EngineError::Layout)?;
     let layout = Layout {
         observation: policy.obs_dim,
         latent: policy.chunk_dim,
         batch,
     };
     layout.validate(batch)?;
-    let mut width = layout.width();
-    for l in &policy.layers {
-        if l.in_dim != width
-            || l.out_dim == 0
-            || l.b.len() != l.out_dim
-            || l.in_dim.checked_mul(l.out_dim) != Some(l.w.len())
-            || !l.w.iter().chain(&l.b).all(|x| x.is_finite())
-            || l.out_dim
-                .checked_mul(batch)
-                .is_none_or(|n| n > isize::MAX as usize / 4)
-        {
-            return Err(EngineError::Layout);
-        }
-        width = l.out_dim;
-    }
-    if width != layout.latent {
+    if policy.layers.iter().any(|l| {
+        l.out_dim
+            .checked_mul(batch)
+            .is_none_or(|n| n > isize::MAX as usize / 4)
+    }) {
         return Err(EngineError::Layout);
     }
     Ok(layout)
@@ -103,6 +93,18 @@ impl ModelRunner for CpuRunner<'_> {
     }
     fn evaluate(&mut self, rows: usize, input: &[f32], out: &mut [f32]) -> Result<(), EngineError> {
         check_buffers(self.layout, rows, input, out)?;
+        let input = if let Some(n) = &self.policy.obs_norm {
+            let width = self.layout.width();
+            let start = width - self.layout.observation;
+            let buf = &mut self.scratch.cond_inp[..input.len()];
+            for (src, dst) in input.chunks_exact(width).zip(buf.chunks_exact_mut(width)) {
+                dst[..start].copy_from_slice(&src[..start]);
+                n.normalize_into(&src[start..], &mut dst[start..]);
+            }
+            buf
+        } else {
+            input
+        };
         self.policy.forward_layers(
             rows,
             input,

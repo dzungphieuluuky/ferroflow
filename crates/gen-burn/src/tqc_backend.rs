@@ -1,7 +1,8 @@
 //! Truncated Quantile Critics (TQC): Burn reparameterized stochastic actor,
 //! independent distributional critics and target-truncated entropy Bellman
 //! backups. Training is invoked explicitly on the approved remote host.
-use crate::fpo_backend::{import_linear, read, upload};
+use crate::fpo_backend::{read, upload};
+use crate::policy::import_linear;
 use burn::{
     nn::Linear,
     optim::{AdamConfig, GradientsParams, ModuleOptimizer},
@@ -23,9 +24,10 @@ pub(crate) struct Network {
 
 impl Network {
     pub(crate) fn new(rng: &mut Rng, dims: &[usize], device: &Device) -> Self {
-        let net = Net::new_with_act(rng, dims, Activation::ReLU);
+        let net = Net::new_with_act(rng, dims, Activation::Relu);
         Self {
             layers: net
+                .weights()
                 .layers
                 .iter()
                 .map(|l| import_linear(l, device))
@@ -184,9 +186,7 @@ pub struct BurnTqc {
     config: TqcConfig,
     alpha: f32,
     log_alpha: f32,
-    m_alpha: f32,
-    v_alpha: f32,
-    alpha_t: f32,
+    alpha_optimizer: ferroflow::mlp::Adam,
     target_entropy: f32,
     /// Reusable host staging buffer for single-transfer TQC minibatch H2D upload.
     stage: Vec<f32>,
@@ -248,9 +248,7 @@ impl BurnTqc {
             config: config.clone(),
             alpha,
             log_alpha,
-            m_alpha: 0.,
-            v_alpha: 0.,
-            alpha_t: 1.,
+            alpha_optimizer: Default::default(),
             target_entropy: -(action as f32),
             stage: Vec::new(),
         }
@@ -417,15 +415,13 @@ impl BurnTqc {
         assert!(actor_value.is_finite(), "nonfinite TQC actor loss");
         if self.config.autotune_alpha && self.config.entropy_alpha > 0. {
             let g_la = -(lp_mean + self.target_entropy);
-            self.m_alpha = 0.9 * self.m_alpha + 0.1 * g_la;
-            self.v_alpha = 0.999 * self.v_alpha + 0.001 * g_la * g_la;
-            let bc1 = 1.0 - 0.9f32.powf(self.alpha_t);
-            let bc2 = 1.0 - 0.999f32.powf(self.alpha_t);
-            self.log_alpha -= self.config.learning_rate * (self.m_alpha / bc1)
-                / ((self.v_alpha / bc2).sqrt() + 1e-5);
-            self.log_alpha = self.log_alpha.clamp(-5.0, 2.0);
+            self.alpha_optimizer.step(
+                std::slice::from_mut(&mut self.log_alpha),
+                &[g_la],
+                self.config.learning_rate,
+            );
+            self.log_alpha = self.log_alpha.clamp(-5., 2.);
             self.alpha = self.log_alpha.exp();
-            self.alpha_t += 1.0;
         }
         TqcHealth {
             actor_loss: actor_value,

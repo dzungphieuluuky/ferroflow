@@ -74,9 +74,9 @@ fn evaluate(policy: &StdBackend, env: &mut dyn Env, seed: u64) -> Episode {
 }
 
 fn check_policy(policy: &StdBackend) {
-    assert!(policy.adam_t.is_finite() && policy.adam_t >= 1.0);
     assert!(
-        policy.net.parameters_and_optimizer_are_finite(),
+        policy.net.parameters_are_finite()
+            && policy.optimizer.is_valid(policy.net.parameter_count()),
         "nonfinite policy or optimizer state"
     );
 }
@@ -191,7 +191,7 @@ fn main() {
             let checkpoint_s = checkpoint_start.elapsed().as_secs_f64();
             println!(
                 "W7_POINT,{steps},{train_s:.9},{eval_s:.9},{checkpoint_s:.9},{mean:.9},{:.0}",
-                policy.adam_t - 1.0
+                policy.optimizer.steps()
             );
             points += 1;
         },
@@ -200,7 +200,7 @@ fn main() {
     assert!(rolling_return.is_finite());
     println!(
         "W7_DONE,{last_steps},{points},{rolling_return:.9},{:.0}",
-        policy.adam_t - 1.0
+        policy.optimizer.steps()
     );
 }
 

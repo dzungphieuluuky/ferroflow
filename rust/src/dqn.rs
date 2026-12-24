@@ -111,7 +111,7 @@ pub fn run_observed(cfg: &Config, env: &mut dyn Env, mut observe: impl FnMut(&Ne
     let mut q_net = Net::new_with_act(
         &mut rng,
         &[od, cfg.hidden, cfg.hidden, n_act],
-        Activation::ELU,
+        Activation::Elu,
     )
     .with_layer_norm(cfg.layer_norm);
     observe(&q_net, 0);
@@ -121,7 +121,7 @@ pub fn run_observed(cfg: &Config, env: &mut dyn Env, mut observe: impl FnMut(&Ne
 
     let mut rollout = Collector::start(Envs::Single(env), &mut rng);
     let mut obs = rollout.obs().actor.to_vec();
-    let mut adam_t = 1.0f32;
+    let mut optimizer = crate::mlp::Adam::default();
     let exp_dur = (cfg.exploration_fraction * cfg.total_steps as f32) as usize;
     let start = Instant::now();
 
@@ -154,8 +154,7 @@ pub fn run_observed(cfg: &Config, env: &mut dyn Env, mut observe: impl FnMut(&Ne
                 grad_q[k * n_act + a_idx] = 2.0 * diff / b as f32;
             }
             q_net.backward_parameters(&cache, b, &grad_q);
-            q_net.clip_adam_zero(10.0, cfg.lr, adam_t);
-            adam_t += 1.0;
+            optimizer.step_zero(&mut q_net, cfg.lr, 10.);
         }
 
         if step > 0 && step % cfg.target_network_frequency == 0 {
@@ -174,7 +173,7 @@ pub fn run_observed(cfg: &Config, env: &mut dyn Env, mut observe: impl FnMut(&Ne
             );
         }
     }
-    observe(&q_net, (adam_t - 1.) as usize);
+    observe(&q_net, optimizer.steps());
     rollout.average()
 }
 

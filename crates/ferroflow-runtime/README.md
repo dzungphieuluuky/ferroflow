@@ -1,6 +1,6 @@
 # FerroFlow inference runtime
 
-The standalone runtime loads FFIF checkpoints and supports fixed batches and bounded continuous batching. The default build uses the Rust standard library. Enable `diffusion` for deterministic DDIM, or plug in `gen_burn::BurnRunner` for Burn CPU/GPU execution.
+The standalone runtime reads FFIF v1 and v2 and writes v2. The v2 tensor table stores row-major flow weights and optional observation statistics. Supply raw observations when the bundle contains statistics. The runtime excludes optimizer state and supports fixed batches and bounded continuous batching. The default build uses the Rust standard library. Enable `diffusion` for deterministic DDIM, or plug in `gen_burn::BurnRunner` for Burn CPU/GPU execution.
 
 ## One step per tick
 

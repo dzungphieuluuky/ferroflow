@@ -8,7 +8,7 @@
 use crate::env::Rng;
 use crate::mlp::{Activation, Net, NetScratch};
 
-pub(crate) const TIME_DIM: usize = 8;
+pub(crate) use ferroflow_kernels::model::TIME_DIM;
 
 pub fn time_embed(t: f32) -> [f32; TIME_DIM] {
     static FREQUENCIES: std::sync::LazyLock<[f32; TIME_DIM / 2]> = std::sync::LazyLock::new(|| {
@@ -53,7 +53,7 @@ pub struct DiffusionPolicy {
     pub betas: Vec<f32>,
     pub alphas: Vec<f32>,
     pub alpha_bars: Vec<f32>,
-    adam_t: f32,
+    optimizer: crate::mlp::Adam,
 }
 
 impl DiffusionPolicy {
@@ -78,7 +78,7 @@ impl DiffusionPolicy {
             alpha_bars.push(bar);
         }
         let in_dim = chunk_dim + TIME_DIM + obs_dim;
-        let net = Net::new_with_act(rng, &[in_dim, width, width, chunk_dim], Activation::SiLU);
+        let net = Net::new_with_act(rng, &[in_dim, width, width, chunk_dim], Activation::Silu);
         Self {
             net,
             obs_dim,
@@ -87,7 +87,7 @@ impl DiffusionPolicy {
             betas,
             alphas,
             alpha_bars,
-            adam_t: 1.0,
+            optimizer: Default::default(),
         }
     }
 
@@ -129,8 +129,7 @@ impl DiffusionPolicy {
         self.net.zero_grad();
         self.net.backward_parameters(&cache, batch, &grad);
         self.net.clip_grad_norm(1.0);
-        self.net.adam_step(lr, self.adam_t);
-        self.adam_t += 1.0;
+        self.optimizer.step_net(&mut self.net, lr);
         loss
     }
 
@@ -228,18 +227,18 @@ impl DiffusionPolicy {
         self.net.zero_grad();
         self.net.backward_parameters(&cache, 1, &grad_eps);
         self.net.clip_grad_norm(0.5);
-        self.net.adam_step(lr, self.adam_t);
-        self.adam_t += 1.0;
+        self.optimizer.step_net(&mut self.net, lr);
         approx_kl
     }
 }
 
 /// Rectified-Flow Matching BC Policy (`PE-12`): CFM regression + Euler ODE sampler.
 pub struct FlowPolicy {
+    pub obs_norm: Option<crate::env::ObsNormalizer>,
     pub net: Net,
     pub obs_dim: usize,
     pub chunk_dim: usize,
-    adam_t: f32,
+    optimizer: crate::mlp::Adam,
 }
 
 /// Reusable scratch buffers for zero-allocation `FlowPolicy` training (`PE-16`).
@@ -269,14 +268,43 @@ impl FlowTrainScratch {
 }
 
 impl FlowPolicy {
+    pub fn weights(&self) -> crate::mlp::FlowWeights {
+        assert!(self.net.act == Activation::Silu && !self.net.has_layer_norm());
+        crate::mlp::FlowWeights {
+            obs_dim: self.obs_dim,
+            chunk_dim: self.chunk_dim,
+            layers: self.net.weights().layers,
+            obs_norm: self.obs_norm.clone(),
+        }
+    }
+    pub fn from_weights(w: crate::mlp::FlowWeights) -> std::io::Result<Self> {
+        w.validate()?;
+        let spec = w.spec().mlp();
+        Ok(Self {
+            obs_dim: w.obs_dim,
+            chunk_dim: w.chunk_dim,
+            obs_norm: w.obs_norm,
+            net: Net::from_weights(crate::mlp::MlpWeights {
+                spec,
+                layers: w.layers,
+                norms: vec![],
+            })?,
+            optimizer: Default::default(),
+        })
+    }
     pub fn new(rng: &mut Rng, obs_dim: usize, chunk_dim: usize, width: usize) -> Self {
-        let in_dim = chunk_dim + TIME_DIM + obs_dim;
-        let net = Net::new_with_act(rng, &[in_dim, width, width, chunk_dim], Activation::SiLU);
+        let spec = crate::mlp::FlowSpec {
+            obs_dim,
+            chunk_dim,
+            hidden_dims: vec![width; 2],
+        };
+        let net = Net::from_spec(rng, &spec.mlp());
         Self {
+            obs_norm: None,
             net,
             obs_dim,
             chunk_dim,
-            adam_t: 1.0,
+            optimizer: Default::default(),
         }
     }
 
@@ -289,6 +317,8 @@ impl FlowPolicy {
         lr: f32,
         rng: &mut Rng,
     ) -> f32 {
+        let prepared = crate::env::ObsNormalizer::apply(self.obs_norm.as_ref(), obs);
+        let obs = prepared.as_ref();
         let cd = self.chunk_dim;
         let mut ts = vec![0.0f32; batch];
         let mut x_t = vec![0.0f32; batch * cd];
@@ -316,8 +346,7 @@ impl FlowPolicy {
         self.net.zero_grad();
         self.net.backward_parameters(&cache, batch, &grad);
         self.net.clip_grad_norm(1.0);
-        self.net.adam_step(lr, self.adam_t);
-        self.adam_t += 1.0;
+        self.optimizer.step_net(&mut self.net, lr);
         loss
     }
 
@@ -331,6 +360,8 @@ impl FlowPolicy {
         rng: &mut Rng,
         sc: &mut FlowTrainScratch,
     ) -> f32 {
+        let prepared = crate::env::ObsNormalizer::apply(self.obs_norm.as_ref(), obs);
+        let obs = prepared.as_ref();
         let cd = self.chunk_dim;
         let od = self.obs_dim;
         let in_dim = cd + TIME_DIM + od;
@@ -369,13 +400,14 @@ impl FlowPolicy {
             &mut sc.net_sc,
         );
         self.net.clip_grad_norm(1.0);
-        self.net.adam_step(lr, self.adam_t);
-        self.adam_t += 1.0;
+        self.optimizer.step_net(&mut self.net, lr);
         loss
     }
 
     /// Euler ODE integration from `init_noise` (`t=0`) to action chunk (`t=1`).
     pub fn sample_chunk(&self, obs: &[f32], init_noise: &[f32], steps: usize) -> Vec<f32> {
+        let prepared = crate::env::ObsNormalizer::apply(self.obs_norm.as_ref(), obs);
+        let obs = prepared.as_ref();
         let cd = self.chunk_dim;
         let mut x = init_noise.to_vec();
         let dt = 1.0 / steps as f32;

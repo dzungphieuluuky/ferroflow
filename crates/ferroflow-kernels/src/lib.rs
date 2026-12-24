@@ -1,5 +1,7 @@
 //! Portable CPU operations. Keep the original eight-lane reduction order.
 #![forbid(unsafe_code)]
+pub mod codec;
+pub mod model;
 
 #[inline(always)]
 fn dot8(a: &[f32], b: &[f32]) -> f32 {

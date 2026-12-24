@@ -171,7 +171,7 @@ pub(crate) struct TwinQ {
     next_sa: Vec<f32>,
     grads: [Vec<f32>; 2],
     pub runner: Option<PairRunner>,
-    adam_t: f32,
+    optimizers: [crate::mlp::Adam; 2],
 }
 impl TwinQ {
     pub fn new_with_arch(
@@ -192,7 +192,7 @@ impl TwinQ {
             next_sa: Vec::new(),
             grads: [Vec::new(), Vec::new()],
             runner: (hidden >= 128).then(PairRunner::new),
-            adam_t: 1.,
+            optimizers: Default::default(),
         }
     }
     pub fn update(
@@ -255,8 +255,12 @@ impl TwinQ {
             *t = batch.rew[i] + gamma * (1. - batch.done[i]) * adjust(i, t.min(other[i]));
         }
         let sa = &batch.sa;
-        let adam_t = self.adam_t;
-        let step_one = |net: &mut Net, tgt: &mut Net, sc: &mut NetScratch, grad: &mut [f32]| {
+        let [a0, a1] = &mut self.optimizers;
+        let step_one = |opt: &mut crate::mlp::Adam,
+                        net: &mut Net,
+                        tgt: &mut Net,
+                        sc: &mut NetScratch,
+                        grad: &mut [f32]| {
             let pred = net.forward_with_scratch(sa, b, sc);
             let inv_b = 2.0 / b as f32;
             for ((g, &p), &t) in grad.iter_mut().zip(pred).zip(&targets) {
@@ -264,9 +268,9 @@ impl TwinQ {
             }
             net.backward_with_scratch(sa, b, grad, sc);
             if let Some(tau) = polyak_tau {
-                net.adam_zero_polyak(tgt, lr, adam_t, tau);
+                opt.step_polyak(net, tgt, lr, tau);
             } else {
-                net.adam_zero(lr, adam_t);
+                opt.step_zero(net, lr, 0.);
             }
         };
         let [o0, o1] = &mut self.online;
@@ -275,14 +279,13 @@ impl TwinQ {
         let [g0, g1] = &mut self.grads;
         if let Some(runner) = self.runner.as_mut() {
             runner.join(
-                || step_one(o0, t0, sc0, &mut g0[..b]),
-                || step_one(o1, t1, sc1, &mut g1[..b]),
+                || step_one(a0, o0, t0, sc0, &mut g0[..b]),
+                || step_one(a1, o1, t1, sc1, &mut g1[..b]),
             );
         } else {
-            step_one(o0, t0, sc0, &mut g0[..b]);
-            step_one(o1, t1, sc1, &mut g1[..b]);
+            step_one(a0, o0, t0, sc0, &mut g0[..b]);
+            step_one(a1, o1, t1, sc1, &mut g1[..b]);
         }
-        self.adam_t += 1.;
     }
     pub fn polyak(&mut self, tau: f32) {
         for (target, online) in self.targets.iter_mut().zip(&self.online) {
@@ -365,7 +368,7 @@ mod tests {
 
     #[test]
     fn twinq_parallel_matches_serial_exact() {
-        let make = || TwinQ::new_with_arch(&mut Rng::new(1), 6, 128, Activation::ELU, true);
+        let make = || TwinQ::new_with_arch(&mut Rng::new(1), 6, 128, Activation::Elu, true);
         let (mut serial, mut parallel) = (make(), make());
         serial.runner = None;
         assert!(parallel.runner.is_some());

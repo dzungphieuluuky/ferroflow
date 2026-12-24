@@ -1,6 +1,6 @@
 //! FerroFlow standalone inference runtime (`PE-20`–`PE-24`):
 //! - Zero trainer/autodiff dependencies. Default CPU build is std-only.
-//! - Versioned binary checkpoint (`FFIF` v1) with schema validation.
+//! - Versioned binary checkpoint (`FFIF` v2, with v1 import) with schema validation.
 //! - Zero-allocation fixed-shape ODE sampler fast path (`SamplerScratch`).
 //! - Deadline-aware adaptive-K sampling mode with explicit miss reporting.
 
@@ -17,10 +17,13 @@ use std::time::{Duration, Instant};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAGIC: &[u8; 4] = b"FFIF";
-const FORMAT_VER: u8 = 1;
-pub const TIME_DIM: usize = 8;
+const LEGACY_VERSION: u8 = 1;
+use ferroflow_kernels::codec::FFIF;
+pub use ferroflow_kernels::model::{
+    FlowSpec, FlowWeights, LinearWeights as InferenceLayer, ObsNormalizer, TIME_DIM,
+};
 
-/// FFIF v1 uses four sine channels followed by four cosine channels.
+/// FFIF uses four sine channels followed by four cosine channels.
 pub fn time_frequencies() -> [f32; TIME_DIM / 2] {
     std::array::from_fn(|i| ((2 * i) as f32 * -10_000f32.ln() / TIME_DIM as f32).exp())
 }
@@ -36,19 +39,17 @@ fn time_features(t: f32, freqs: &[f32; TIME_DIM / 2]) -> [f32; TIME_DIM] {
 }
 
 #[derive(Clone)]
-pub struct InferenceLayer {
-    pub in_dim: usize,
-    pub out_dim: usize,
-    pub w: Vec<f32>,
-    pub b: Vec<f32>,
+pub struct FlowInferencePolicy(pub FlowWeights);
+impl std::ops::Deref for FlowInferencePolicy {
+    type Target = FlowWeights;
+    fn deref(&self) -> &FlowWeights {
+        &self.0
+    }
 }
-
-/// Standalone no-autodiff flow-matching policy for serving (`PE-20`).
-#[derive(Clone)]
-pub struct FlowInferencePolicy {
-    pub obs_dim: usize,
-    pub chunk_dim: usize,
-    pub layers: Vec<InferenceLayer>,
+impl std::ops::DerefMut for FlowInferencePolicy {
+    fn deref_mut(&mut self) -> &mut FlowWeights {
+        &mut self.0
+    }
 }
 
 /// Preallocated fixed-shape scratch buffers: 0 heap allocations per decision (`PE-21`).
@@ -129,8 +130,14 @@ impl FlowInferencePolicy {
                 .wrapping_add(1442695040888963407);
             ((seed >> 40) as f32 / 16_777_216.0) * 2.0 - 1.0
         };
-        let in_dim = chunk_dim + TIME_DIM + obs_dim;
-        let dims = [in_dim, width, width, chunk_dim];
+        let dims: Vec<_> = FlowSpec {
+            obs_dim,
+            chunk_dim,
+            hidden_dims: vec![width; 2],
+        }
+        .mlp()
+        .dims()
+        .collect();
         let mut layers = Vec::with_capacity(3);
         for w in dims.windows(2) {
             let scale = (2.0 / w[0].max(w[1]) as f32).sqrt();
@@ -142,11 +149,12 @@ impl FlowInferencePolicy {
                 b: vec![0.0; w[1]],
             });
         }
-        Self {
+        Self(FlowWeights {
             obs_dim,
             chunk_dim,
             layers,
-        }
+            obs_norm: None,
+        })
     }
 
     #[inline]
@@ -257,8 +265,13 @@ impl FlowInferencePolicy {
                 let base = k * in_dim;
                 sc.cond_inp[base..base + cd].copy_from_slice(&out[k * cd..(k + 1) * cd]);
                 sc.cond_inp[base + cd..base + cd + TIME_DIM].copy_from_slice(&te);
-                sc.cond_inp[base + cd + TIME_DIM..base + in_dim]
-                    .copy_from_slice(&obs[k * od..(k + 1) * od]);
+                let dst = &mut sc.cond_inp[base + cd + TIME_DIM..base + in_dim];
+                let src = &obs[k * od..(k + 1) * od];
+                if let Some(n) = &self.obs_norm {
+                    n.normalize_into(src, dst);
+                } else {
+                    dst.copy_from_slice(src);
+                }
             }
             self.forward_layers(
                 batch,
@@ -314,32 +327,9 @@ impl FlowInferencePolicy {
     }
 
     pub fn save_checkpoint(&self, path: &Path) -> io::Result<()> {
-        let invalid = |msg| io::Error::new(io::ErrorKind::InvalidInput, msg);
-        validate_model(self, 1).map_err(|_| invalid("invalid FFIF model layout"))?;
-        if self.obs_dim > u32::MAX as usize
-            || self.chunk_dim > u32::MAX as usize
-            || self.layers.len() > 32
-            || self
-                .layers
-                .iter()
-                .any(|l| l.in_dim > u32::MAX as usize || l.out_dim > u32::MAX as usize)
-        {
-            return Err(invalid("FFIF dimension exceeds v1 representation"));
-        }
-        let mut buf = Vec::new();
-        buf.extend_from_slice(MAGIC);
-        buf.push(FORMAT_VER);
-        buf.extend_from_slice(&(self.obs_dim as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.chunk_dim as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.layers.len() as u32).to_le_bytes());
-        for l in &self.layers {
-            buf.extend_from_slice(&(l.in_dim as u32).to_le_bytes());
-            buf.extend_from_slice(&(l.out_dim as u32).to_le_bytes());
-            for &v in l.w.iter().chain(l.b.iter()) {
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        std::fs::write(path, buf)
+        validate_model(self, 1)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid FFIF model"))?;
+        std::fs::write(path, self.0.encode(FFIF, 1.)?)
     }
 
     pub fn load_checkpoint(path: &Path) -> io::Result<Self> {
@@ -349,7 +339,15 @@ impl FlowInferencePolicy {
         let mut header = [0u8; 17];
         file.read_exact(&mut header)
             .map_err(|_| inv("invalid FFIF checkpoint header"))?;
-        if &header[0..4] != MAGIC || header[4] != FORMAT_VER {
+        if header.starts_with(FFIF) {
+            let mut bytes = header.to_vec();
+            file.read_to_end(&mut bytes)?;
+            let (w, _) = FlowWeights::decode(&bytes, FFIF)?;
+            let policy = Self(w);
+            validate_model(&policy, 1).map_err(|_| inv("invalid FFIF layout"))?;
+            return Ok(policy);
+        }
+        if &header[0..4] != MAGIC || header[4] != LEGACY_VERSION {
             return Err(inv("invalid FFIF checkpoint header"));
         }
         let mut data = Vec::from(header);
@@ -414,11 +412,12 @@ impl FlowInferencePolicy {
         if expected_in != chunk_dim || pos != data.len() {
             return Err(inv("invalid FFIF final layer or trailing bytes"));
         }
-        let policy = Self {
+        let policy = Self(FlowWeights {
             obs_dim,
             chunk_dim,
             layers,
-        };
+            obs_norm: None,
+        });
         validate_model(&policy, 1).map_err(|_| inv("invalid FFIF model layout"))?;
         Ok(policy)
     }
@@ -429,8 +428,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn import_v1_and_write_inference_only_v2() {
+        let mut legacy = b"FFIF".to_vec();
+        legacy.push(1);
+        for d in [1u32, 1, 1, 10, 1] {
+            legacy.extend(d.to_le_bytes());
+        }
+        for _ in 0..11 {
+            legacy.extend(0.25f32.to_le_bytes());
+        }
+        let path = std::env::temp_dir().join(format!("ffif-migrate-{}", std::process::id()));
+        std::fs::write(&path, legacy).unwrap();
+        let p = FlowInferencePolicy::load_checkpoint(&path).unwrap();
+        assert_eq!(p.layers[0].w, [0.25; 10]);
+        p.save_checkpoint(&path).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(FFIF));
+        assert_eq!(FlowWeights::decode(&bytes, FFIF).unwrap().0, p.0);
+        bytes.extend(b"ADAM");
+        assert!(FlowWeights::decode(&bytes, FFIF).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
     fn checkpoint_roundtrip_and_invalid_schema_rejected() {
-        let pol = FlowInferencePolicy::new_seeded(8, 16, 32, 7);
+        let mut pol = FlowInferencePolicy::new_seeded(8, 16, 32, 7);
+        let mut norm = ObsNormalizer::new(8);
+        norm.update(&[1.; 8]);
+        pol.obs_norm = Some(norm);
         let p = std::env::temp_dir().join(format!("ffif-test-{}.bin", std::process::id()));
         pol.save_checkpoint(&p).unwrap();
         let loaded = FlowInferencePolicy::load_checkpoint(&p).unwrap();
@@ -567,14 +591,16 @@ mod tests {
         let p = std::env::temp_dir().join(format!("ffif-validation-{}.bin", std::process::id()));
         good.save_checkpoint(&p).unwrap();
         let bytes = std::fs::read(&p).unwrap();
+        let weight = bytes.windows(4).position(|x| x == b"WGHT").unwrap();
+        let bias = bytes.windows(4).position(|x| x == b"BIAS").unwrap();
         for (offset, bits) in [
-            (17, 0u32),                                            // Zero first-layer input width.
-            (21, 0u32),                                            // Zero first-layer output width.
-            (17, u32::MAX),                                        // Wrong first-layer input width.
-            (25 + good.layers[0].w.len() * 4, f32::NAN.to_bits()), // First bias.
-            (25, f32::NAN.to_bits()),                              // Nonfinite first weight.
-            (25, f32::INFINITY.to_bits()),
-            (21, u32::MAX), // Declared tensor exceeds payload.
+            (17, 0u32),
+            (21, 0),
+            (17, u32::MAX),
+            (bias + 8, f32::NAN.to_bits()),
+            (weight + 8, f32::NAN.to_bits()),
+            (weight + 8, f32::INFINITY.to_bits()),
+            (weight + 4, u32::MAX),
         ] {
             let mut corrupted = bytes.clone();
             corrupted[offset..offset + 4].copy_from_slice(&bits.to_le_bytes());
@@ -591,8 +617,8 @@ mod tests {
 
         // Keep the input width and payload consistent while changing the expected output.
         let mut wrong_width = bytes;
-        wrong_width[5..9].copy_from_slice(&1u32.to_le_bytes());
-        wrong_width[9..13].copy_from_slice(&2u32.to_le_bytes());
+        wrong_width[6..10].copy_from_slice(&1u32.to_le_bytes());
+        wrong_width[10..14].copy_from_slice(&2u32.to_le_bytes());
         std::fs::write(&p, wrong_width).unwrap();
         assert!(FlowInferencePolicy::load_checkpoint(&p).is_err());
         let mut disconnected = good.clone();

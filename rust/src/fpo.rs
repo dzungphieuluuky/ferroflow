@@ -140,22 +140,48 @@ impl Config {
 
 #[derive(Clone)]
 pub struct VelocityNet {
+    pub obs_norm: Option<crate::env::ObsNormalizer>,
     pub net: Net,
     pub obs_dim: usize,
     pub act_dim: usize,
 }
 
 impl VelocityNet {
+    pub fn weights(&self) -> crate::mlp::FlowWeights {
+        assert!(self.net.act == Activation::Silu && !self.net.has_layer_norm());
+        crate::mlp::FlowWeights {
+            obs_dim: self.obs_dim,
+            chunk_dim: self.act_dim,
+            layers: self.net.weights().layers,
+            obs_norm: self.obs_norm.clone(),
+        }
+    }
+    pub fn from_weights(w: crate::mlp::FlowWeights) -> std::io::Result<Self> {
+        w.validate()?;
+        let spec = w.spec().mlp();
+        Ok(Self {
+            obs_dim: w.obs_dim,
+            act_dim: w.chunk_dim,
+            obs_norm: w.obs_norm,
+            net: Net::from_weights(crate::mlp::MlpWeights {
+                spec,
+                layers: w.layers,
+                norms: vec![],
+            })?,
+        })
+    }
     pub fn new(rng: &mut Rng, obs_dim: usize, act_dim: usize, hidden_dim: usize) -> Self {
-        let in_dim = act_dim + TIME_DIM + obs_dim;
+        let spec = crate::mlp::FlowSpec {
+            obs_dim,
+            chunk_dim: act_dim,
+            hidden_dims: vec![hidden_dim; 3],
+        }
+        .mlp();
         // Zero-init output layer gives identity-noise start.
-        let net = Net::new_with_act_and_last_scale(
-            rng,
-            &[in_dim, hidden_dim, hidden_dim, hidden_dim, act_dim],
-            Activation::SiLU,
-            0.0,
-        );
+        let net =
+            Net::new_with_act_and_last_scale(rng, &spec.dims().collect::<Vec<_>>(), spec.act, 0.);
         VelocityNet {
+            obs_norm: None,
             net,
             obs_dim,
             act_dim,
@@ -177,6 +203,7 @@ impl VelocityNet {
         inp
     }
 
+    /// CFM evaluates the observations prepared at collection time.
     pub fn forward(
         &self,
         x_t: &[f32],
@@ -228,6 +255,16 @@ impl VelocityNet {
 
     /// Integrate an externally supplied normalized latent without environment clipping.
     pub fn decode_from_noise(
+        &self,
+        obs: &[f32],
+        batch: usize,
+        steps: usize,
+        x: Vec<f32>,
+    ) -> Vec<f32> {
+        let obs = ObsNormalizer::apply(self.obs_norm.as_ref(), obs);
+        self.decode_prepared(&obs, batch, steps, x)
+    }
+    fn decode_prepared(
         &self,
         obs: &[f32],
         batch: usize,
@@ -542,30 +579,28 @@ pub trait FpoBackend {
 }
 
 pub struct NativeFpoBackend {
-    norm: Option<ObsNormalizer>,
     pub velocity: VelocityNet,
     pub critic: Net,
     old_velocity: Option<VelocityNet>,
-    adam_t: f32,
+    optimizers: [crate::mlp::Adam; 2],
 }
 impl NativeFpoBackend {
     pub fn new(velocity: VelocityNet, critic: Net) -> Self {
         Self {
             velocity,
             critic,
-            norm: None,
             old_velocity: None,
-            adam_t: 1.,
+            optimizers: Default::default(),
         }
     }
 }
 impl FpoBackend for NativeFpoBackend {
     type Mode = FpoMode;
     fn normalizer(&self) -> Option<&ObsNormalizer> {
-        self.norm.as_ref()
+        self.velocity.obs_norm.as_ref()
     }
     fn observe(&mut self, raw: &[f32], batch: usize, enabled: bool, out: &mut [f32]) {
-        ObsNormalizer::observe(&mut self.norm, enabled, raw, batch, out);
+        ObsNormalizer::observe(&mut self.velocity.obs_norm, enabled, raw, batch, out);
     }
     fn sample_from_noise(
         &self,
@@ -575,7 +610,7 @@ impl FpoBackend for NativeFpoBackend {
         steps: usize,
     ) -> Vec<f32> {
         self.velocity
-            .decode_from_noise(&self.input(observations), batch, steps, noise)
+            .decode_from_noise(observations, batch, steps, noise)
     }
     fn values(&self, observations: &[f32], batch: usize) -> Vec<f32> {
         self.critic.forward_eval(&self.input(observations), batch)
@@ -638,9 +673,8 @@ impl FpoBackend for NativeFpoBackend {
             vel.net.scale_grad(sc);
             critic.scale_grad(sc);
         }
-        vel.net.adam_step(lr_now, self.adam_t);
-        critic.adam_step(lr_now, self.adam_t);
-        self.adam_t += 1.0;
+        self.optimizers[0].step_net(&mut vel.net, lr_now);
+        self.optimizers[1].step_net(critic, lr_now);
     }
 }
 
@@ -1008,7 +1042,7 @@ mod tests {
         assert_eq!(val, backend.critic.forward_eval(&obs, 2));
         assert_eq!(
             act,
-            backend.velocity.decode_from_noise(&obs, 2, 2, vec![0.; 2])
+            backend.velocity.decode_prepared(&obs, 2, 2, vec![0.; 2])
         );
         let mut finals = [0.; 2];
         backend.timeout_values(&[(1, &raw[2..])], &mut finals);

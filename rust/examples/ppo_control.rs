@@ -42,7 +42,7 @@ fn main() {
                         });
                         let heldout = returns.iter().sum::<f64>() / returns.len() as f64;
                         assert!(heldout.is_finite() && avg.is_finite());
-                        csv.push_str(&format!("{s},{},{avg},{heldout}\n", b.adam_t - 1.));
+                        csv.push_str(&format!("{s},{},{avg},{heldout}\n", b.optimizer.steps()));
                     });
                     fs::write(out.join(format!("control-{seed}-{mb}.csv")), csv).unwrap();
                 }

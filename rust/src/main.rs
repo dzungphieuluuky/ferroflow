@@ -170,7 +170,7 @@ impl Args {
         if rslrl {
             cfg.actor_hidden = vec![512, 256, 128];
             cfg.critic_hidden = vec![512, 256, 128];
-            cfg.activation = ferroflow::mlp::Activation::ELU;
+            cfg.activation = ferroflow::mlp::Activation::Elu;
             cfg.norm_obs = true;
             cfg.norm_reward = false;
             cfg.ortho_init = true;
@@ -187,9 +187,9 @@ impl Args {
         if let Some(s) = self.arg_value("--activation") {
             cfg.activation = match s.as_str() {
                 "tanh" => ferroflow::mlp::Activation::Tanh,
-                "relu" => ferroflow::mlp::Activation::ReLU,
-                "silu" => ferroflow::mlp::Activation::SiLU,
-                "elu" => ferroflow::mlp::Activation::ELU,
+                "relu" => ferroflow::mlp::Activation::Relu,
+                "silu" => ferroflow::mlp::Activation::Silu,
+                "elu" => ferroflow::mlp::Activation::Elu,
                 _ => panic!("unknown --activation {s}"),
             };
         }

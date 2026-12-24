@@ -1,15 +1,11 @@
-// Hand-written MLP with Tanh/ReLU/SiLU hidden layers, manual backprop, Adam state per layer.
+// Hand-written MLP with Tanh/ReLU/SiLU hidden layers, manual backprop, external Adam.
 // Batch-first row-major layouts. No autodiff framework: gradients are exact formulas.
 
 use crate::env::Rng;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Activation {
-    Tanh,
-    ReLU,
-    SiLU,
-    ELU,
-}
+pub use ferroflow_kernels::model::{
+    Activation, FlowSpec, FlowWeights, LinearWeights, MlpSpec, MlpWeights, NormWeights,
+};
 
 #[derive(Clone)]
 pub struct Lin {
@@ -19,10 +15,6 @@ pub struct Lin {
     pub b: Vec<f32>,
     gw: Vec<f32>,
     gb: Vec<f32>,
-    pub(crate) mw: Vec<f32>,
-    pub(crate) mb: Vec<f32>,
-    pub(crate) vw: Vec<f32>,
-    pub(crate) vb: Vec<f32>,
 }
 
 impl Lin {
@@ -39,10 +31,6 @@ impl Lin {
             out_dim,
             gw: vec![0.0; n],
             gb: vec![0.0; out_dim],
-            mw: vec![0.0; n],
-            mb: vec![0.0; out_dim],
-            vw: vec![0.0; n],
-            vb: vec![0.0; out_dim],
             w,
             b: vec![0.0; out_dim],
         }
@@ -93,25 +81,11 @@ impl Lin {
             out_dim,
             gw: vec![0.0; n],
             gb: vec![0.0; out_dim],
-            mw: vec![0.0; n],
-            mb: vec![0.0; out_dim],
-            vw: vec![0.0; n],
-            vb: vec![0.0; out_dim],
             w,
             b: vec![0.0; out_dim],
         }
     }
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_state(
-        in_dim: usize,
-        out_dim: usize,
-        w: Vec<f32>,
-        b: Vec<f32>,
-        mw: Vec<f32>,
-        mb: Vec<f32>,
-        vw: Vec<f32>,
-        vb: Vec<f32>,
-    ) -> Self {
+    pub(crate) fn from_state(in_dim: usize, out_dim: usize, w: Vec<f32>, b: Vec<f32>) -> Self {
         let n = in_dim * out_dim;
         Lin {
             in_dim,
@@ -120,10 +94,6 @@ impl Lin {
             b,
             gw: vec![0.0; n],
             gb: vec![0.0; out_dim],
-            mw,
-            mb,
-            vw,
-            vb,
         }
     }
     pub fn zero_grad(&mut self) {
@@ -141,12 +111,10 @@ impl Lin {
 
     /// Check all parameters, gradients and Adam moments without exposing mutable state.
     pub fn training_state_is_finite(&self) -> bool {
-        [
-            &self.w, &self.b, &self.gw, &self.gb, &self.mw, &self.mb, &self.vw, &self.vb,
-        ]
-        .into_iter()
-        .flatten()
-        .all(|x| x.is_finite())
+        [&self.w, &self.b, &self.gw, &self.gb]
+            .into_iter()
+            .flatten()
+            .all(|x| x.is_finite())
     }
     pub fn grad_norm_sq(&self) -> f32 {
         let mut s = 0.0f32;
@@ -166,52 +134,6 @@ impl Lin {
             *v *= scale;
         }
     }
-    pub fn adam_step(&mut self, lr: f32, t: f32) {
-        adam_apply(&mut self.w, &self.gw, &mut self.mw, &mut self.vw, lr, t);
-        adam_apply(&mut self.b, &self.gb, &mut self.mb, &mut self.vb, lr, t);
-    }
-    pub fn adam_scaled_zero(&mut self, scale: f32, step_lr: f32, eps_hat: f32) {
-        adam_apply_scaled_zero(
-            &mut self.w,
-            &mut self.gw,
-            &mut self.mw,
-            &mut self.vw,
-            scale,
-            step_lr,
-            eps_hat,
-        );
-        adam_apply_scaled_zero(
-            &mut self.b,
-            &mut self.gb,
-            &mut self.mb,
-            &mut self.vb,
-            scale,
-            step_lr,
-            eps_hat,
-        );
-    }
-    pub fn adam_zero_polyak(&mut self, target: &mut Lin, step_lr: f32, eps_hat: f32, tau: f32) {
-        adam_apply_zero_polyak(
-            &mut self.w,
-            &mut target.w,
-            &mut self.gw,
-            &mut self.mw,
-            &mut self.vw,
-            step_lr,
-            eps_hat,
-            tau,
-        );
-        adam_apply_zero_polyak(
-            &mut self.b,
-            &mut target.b,
-            &mut self.gb,
-            &mut self.mb,
-            &mut self.vb,
-            step_lr,
-            eps_hat,
-            tau,
-        );
-    }
     pub fn copy_params_from(&mut self, other: &Lin) {
         self.w.copy_from_slice(&other.w);
         self.b.copy_from_slice(&other.b);
@@ -225,14 +147,6 @@ impl Lin {
             *dst = keep * *dst + tau * *src;
         }
     }
-}
-
-#[inline]
-fn adam_constants(lr: f32, t: f32) -> (f32, f32) {
-    let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-5f32);
-    let bc1 = 1.0 - b1.powf(t);
-    let bc2_sqrt = (1.0 - b2.powf(t)).sqrt();
-    (lr * bc2_sqrt / bc1, eps * bc2_sqrt)
 }
 
 macro_rules! dispatch_simd {
@@ -267,102 +181,9 @@ macro_rules! dispatch_simd {
     };
 }
 
-#[inline(always)]
-fn adam_apply_scaled_zero_inner(
-    p: &mut [f32],
-    g: &mut [f32],
-    m: &mut [f32],
-    v: &mut [f32],
-    scale: f32,
-    step_lr: f32,
-    eps_hat: f32,
-) {
-    let n = p.len();
-    assert!(g.len() == n && m.len() == n && v.len() == n);
-    for (((pi, gi_ref), mi_ref), vi_ref) in p
-        .iter_mut()
-        .zip(g.iter_mut())
-        .zip(m.iter_mut())
-        .zip(v.iter_mut())
-    {
-        let gi = *gi_ref * scale;
-        *gi_ref = 0.0;
-        let mi = 0.9 * *mi_ref + 0.1 * gi;
-        let vi = 0.999 * *vi_ref + 0.001 * gi * gi;
-        *mi_ref = mi;
-        *vi_ref = vi;
-        *pi -= step_lr * mi / (vi.sqrt() + eps_hat);
-    }
-}
-
-dispatch_simd!(adam_apply_scaled_zero(
-    p: &mut [f32],
-    g: &mut [f32],
-    m: &mut [f32],
-    v: &mut [f32],
-    scale: f32,
-    step_lr: f32,
-    eps_hat: f32,
-) => adam_apply_scaled_zero_inner);
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn adam_apply_zero_polyak_inner(
-    p: &mut [f32],
-    target: &mut [f32],
-    g: &mut [f32],
-    m: &mut [f32],
-    v: &mut [f32],
-    step_lr: f32,
-    eps_hat: f32,
-    tau: f32,
-) {
-    let n = p.len();
-    assert!(target.len() == n && g.len() == n && m.len() == n && v.len() == n);
-    let keep = 1.0 - tau;
-    for ((((pi, ti), gi_ref), mi_ref), vi_ref) in p
-        .iter_mut()
-        .zip(target.iter_mut())
-        .zip(g.iter_mut())
-        .zip(m.iter_mut())
-        .zip(v.iter_mut())
-    {
-        let gi = *gi_ref;
-        *gi_ref = 0.0;
-        let mi = 0.9 * *mi_ref + 0.1 * gi;
-        let vi = 0.999 * *vi_ref + 0.001 * gi * gi;
-        *mi_ref = mi;
-        *vi_ref = vi;
-        let np = *pi - step_lr * mi / (vi.sqrt() + eps_hat);
-        *pi = np;
-        *ti = keep * *ti + tau * np;
-    }
-}
-
-dispatch_simd!(adam_apply_zero_polyak(
-    p: &mut [f32],
-    target: &mut [f32],
-    g: &mut [f32],
-    m: &mut [f32],
-    v: &mut [f32],
-    step_lr: f32,
-    eps_hat: f32,
-    tau: f32,
-) => adam_apply_zero_polyak_inner);
-
-fn adam_apply(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], lr: f32, t: f32) {
-    let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-5f32);
-    let bc1 = 1.0 - b1.powf(t);
-    let bc2 = 1.0 - b2.powf(t);
-    for i in 0..p.len() {
-        m[i] = b1 * m[i] + (1.0 - b1) * g[i];
-        v[i] = b2 * v[i] + (1.0 - b2) * g[i] * g[i];
-        let mh = m[i] / bc1;
-        let vh = v[i] / bc2;
-        p[i] -= lr * mh / (vh.sqrt() + eps);
-    }
-}
-
+#[path = "adam.rs"]
+mod adam;
+pub use adam::Adam;
 /// Per-hidden-layer LayerNorm with learnable affine scale `g` (gamma) and shift `b` (beta).
 #[derive(Clone)]
 pub struct LayerNorm {
@@ -371,10 +192,6 @@ pub struct LayerNorm {
     pub b: Vec<f32>,
     gg: Vec<f32>,
     gb: Vec<f32>,
-    pub(crate) mg: Vec<f32>,
-    pub(crate) mb: Vec<f32>,
-    pub(crate) vg: Vec<f32>,
-    pub(crate) vb: Vec<f32>,
 }
 
 const LN_EPS: f32 = 1e-5;
@@ -387,32 +204,16 @@ impl LayerNorm {
             b: vec![0.0; dim],
             gg: vec![0.0; dim],
             gb: vec![0.0; dim],
-            mg: vec![0.0; dim],
-            mb: vec![0.0; dim],
-            vg: vec![0.0; dim],
-            vb: vec![0.0; dim],
         }
     }
 
-    pub(crate) fn from_state(
-        dim: usize,
-        g: Vec<f32>,
-        b: Vec<f32>,
-        mg: Vec<f32>,
-        mb: Vec<f32>,
-        vg: Vec<f32>,
-        vb: Vec<f32>,
-    ) -> Self {
+    pub(crate) fn from_state(dim: usize, g: Vec<f32>, b: Vec<f32>) -> Self {
         Self {
             dim,
             g,
             b,
             gg: vec![0.0; dim],
             gb: vec![0.0; dim],
-            mg,
-            mb,
-            vg,
-            vb,
         }
     }
 
@@ -422,12 +223,10 @@ impl LayerNorm {
     }
 
     pub fn training_state_is_finite(&self) -> bool {
-        [
-            &self.g, &self.b, &self.gg, &self.gb, &self.mg, &self.mb, &self.vg, &self.vb,
-        ]
-        .into_iter()
-        .flatten()
-        .all(|x| x.is_finite())
+        [&self.g, &self.b, &self.gg, &self.gb]
+            .into_iter()
+            .flatten()
+            .all(|x| x.is_finite())
     }
 
     pub fn grad_norm_sq(&self) -> f32 {
@@ -448,61 +247,6 @@ impl LayerNorm {
         for v in &mut self.gb {
             *v *= scale;
         }
-    }
-
-    pub fn adam_step(&mut self, lr: f32, t: f32) {
-        adam_apply(&mut self.g, &self.gg, &mut self.mg, &mut self.vg, lr, t);
-        adam_apply(&mut self.b, &self.gb, &mut self.mb, &mut self.vb, lr, t);
-    }
-
-    pub fn adam_scaled_zero(&mut self, scale: f32, step_lr: f32, eps_hat: f32) {
-        adam_apply_scaled_zero(
-            &mut self.g,
-            &mut self.gg,
-            &mut self.mg,
-            &mut self.vg,
-            scale,
-            step_lr,
-            eps_hat,
-        );
-        adam_apply_scaled_zero(
-            &mut self.b,
-            &mut self.gb,
-            &mut self.mb,
-            &mut self.vb,
-            scale,
-            step_lr,
-            eps_hat,
-        );
-    }
-
-    pub fn adam_zero_polyak(
-        &mut self,
-        target: &mut LayerNorm,
-        step_lr: f32,
-        eps_hat: f32,
-        tau: f32,
-    ) {
-        adam_apply_zero_polyak(
-            &mut self.g,
-            &mut target.g,
-            &mut self.gg,
-            &mut self.mg,
-            &mut self.vg,
-            step_lr,
-            eps_hat,
-            tau,
-        );
-        adam_apply_zero_polyak(
-            &mut self.b,
-            &mut target.b,
-            &mut self.gb,
-            &mut self.mb,
-            &mut self.vb,
-            step_lr,
-            eps_hat,
-            tau,
-        );
     }
 
     pub fn copy_params_from(&mut self, other: &LayerNorm) {
@@ -616,10 +360,10 @@ fn ln_forward_act_inplace_inner(ln: &LayerNorm, x: &mut [f32], act: Activation, 
         }
     }
     match act {
-        Activation::ELU => run(ln, x, batch, elu_scalar),
+        Activation::Elu => run(ln, x, batch, elu_scalar),
         Activation::Tanh => run(ln, x, batch, fast_tanh),
-        Activation::ReLU => run(ln, x, batch, |z| z.max(0.0)),
-        Activation::SiLU => run(ln, x, batch, |z| z / (1.0 + (-z).exp())),
+        Activation::Relu => run(ln, x, batch, |z| z.max(0.0)),
+        Activation::Silu => run(ln, x, batch, |z| z / (1.0 + (-z).exp())),
     }
 }
 
@@ -671,10 +415,10 @@ fn ln_forward_act_cached_inner(
         }
     }
     match act {
-        Activation::ELU => run(ln, pre, post, x_hat_out, inv_std_out, batch, elu_scalar),
+        Activation::Elu => run(ln, pre, post, x_hat_out, inv_std_out, batch, elu_scalar),
         Activation::Tanh => run(ln, pre, post, x_hat_out, inv_std_out, batch, fast_tanh),
-        Activation::ReLU => run(ln, pre, post, x_hat_out, inv_std_out, batch, |z| z.max(0.0)),
-        Activation::SiLU => run(ln, pre, post, x_hat_out, inv_std_out, batch, |z| {
+        Activation::Relu => run(ln, pre, post, x_hat_out, inv_std_out, batch, |z| z.max(0.0)),
+        Activation::Silu => run(ln, pre, post, x_hat_out, inv_std_out, batch, |z| {
             z / (1.0 + (-z).exp())
         }),
     }
@@ -735,7 +479,7 @@ fn ln_backward_act_inplace_inner<const PARAMETERS: bool>(
         }
     }
     match act {
-        Activation::ELU => run::<PARAMETERS>(ln, grad, pre, post, x_hat, inv_std, batch, |z, y| {
+        Activation::Elu => run::<PARAMETERS>(ln, grad, pre, post, x_hat, inv_std, batch, |z, y| {
             if z > 0.0 {
                 1.0
             } else {
@@ -747,7 +491,7 @@ fn ln_backward_act_inplace_inner<const PARAMETERS: bool>(
                 1.0 - y * y
             })
         }
-        Activation::ReLU => {
+        Activation::Relu => {
             run::<PARAMETERS>(ln, grad, pre, post, x_hat, inv_std, batch, |z, _| {
                 if z > 0.0 {
                     1.0
@@ -756,7 +500,7 @@ fn ln_backward_act_inplace_inner<const PARAMETERS: bool>(
                 }
             })
         }
-        Activation::SiLU => {
+        Activation::Silu => {
             run::<PARAMETERS>(ln, grad, pre, post, x_hat, inv_std, batch, |z, y| {
                 let s = 1.0 / (1.0 + (-z).exp());
                 s + y * (1.0 - s)
@@ -1085,18 +829,18 @@ fn apply_act(act: Activation, pre: &[f32], post: &mut [f32]) {
                 *p = fast_tanh(z);
             }
         }
-        Activation::ReLU => {
+        Activation::Relu => {
             for (p, &z) in post.iter_mut().zip(pre.iter()) {
                 *p = z.max(0.0);
             }
         }
-        Activation::SiLU => {
+        Activation::Silu => {
             for (p, &z) in post.iter_mut().zip(pre.iter()) {
                 let sig = 1.0 / (1.0 + (-z).exp());
                 *p = z * sig;
             }
         }
-        Activation::ELU => {
+        Activation::Elu => {
             for (p, &z) in post.iter_mut().zip(pre.iter()) {
                 *p = if z > 0.0 { z } else { fast_exp_neg(z) - 1.0 };
             }
@@ -1112,18 +856,18 @@ fn apply_act_inplace(act: Activation, buf: &mut [f32]) {
                 *z = fast_tanh(*z);
             }
         }
-        Activation::ReLU => {
+        Activation::Relu => {
             for z in buf.iter_mut() {
                 *z = z.max(0.0);
             }
         }
-        Activation::SiLU => {
+        Activation::Silu => {
             for z in buf.iter_mut() {
                 let sig = 1.0 / (1.0 + (-*z).exp());
                 *z *= sig;
             }
         }
-        Activation::ELU => {
+        Activation::Elu => {
             for z in buf.iter_mut() {
                 if *z <= 0.0 {
                     *z = fast_exp_neg(*z) - 1.0;
@@ -1199,7 +943,10 @@ impl Lin {
         }
     }
 }
-impl Activation {
+trait ActivationBackward {
+    fn backward(self, grad_in: &mut [f32], pre: &[f32], post: &[f32]);
+}
+impl ActivationBackward for Activation {
     fn backward(self, grad_in: &mut [f32], pre: &[f32], post: &[f32]) {
         match self {
             Activation::Tanh => {
@@ -1207,20 +954,20 @@ impl Activation {
                     *gi *= 1.0 - o * o;
                 }
             }
-            Activation::ReLU => {
+            Activation::Relu => {
                 for (gi, &z) in grad_in.iter_mut().zip(pre.iter()) {
                     if z <= 0.0 {
                         *gi = 0.0;
                     }
                 }
             }
-            Activation::SiLU => {
+            Activation::Silu => {
                 for (gi, &z) in grad_in.iter_mut().zip(pre.iter()) {
                     let sig = 1.0 / (1.0 + (-z).exp());
                     *gi *= sig * (1.0 + z * (1.0 - sig));
                 }
             }
-            Activation::ELU => {
+            Activation::Elu => {
                 for ((gi, &z), &o) in grad_in.iter_mut().zip(pre.iter()).zip(post.iter()) {
                     if z <= 0.0 {
                         *gi *= o + 1.0;
@@ -1232,6 +979,80 @@ impl Activation {
 }
 
 impl Net {
+    pub fn spec(&self) -> MlpSpec {
+        let (last, hidden) = self.layers.split_last().expect("nonempty MLP");
+        MlpSpec {
+            in_dim: self.layers[0].in_dim,
+            hidden_dims: hidden.iter().map(|l| l.out_dim).collect(),
+            out_dim: last.out_dim,
+            act: self.act,
+            layer_norm: !self.layer_norms.is_empty(),
+        }
+    }
+    pub fn weights(&self) -> MlpWeights {
+        MlpWeights {
+            spec: self.spec(),
+            layers: self
+                .layers
+                .iter()
+                .map(|l| LinearWeights {
+                    in_dim: l.in_dim,
+                    out_dim: l.out_dim,
+                    w: l.w.clone(),
+                    b: l.b.clone(),
+                })
+                .collect(),
+            norms: self
+                .layer_norms
+                .iter()
+                .map(|n| NormWeights {
+                    gamma: n.g.clone(),
+                    beta: n.b.clone(),
+                })
+                .collect(),
+        }
+    }
+    pub fn from_weights(w: MlpWeights) -> std::io::Result<Self> {
+        w.validate()?;
+        Ok(Self {
+            act: w.spec.act,
+            layers: w
+                .layers
+                .into_iter()
+                .map(|l| Lin::from_state(l.in_dim, l.out_dim, l.w, l.b))
+                .collect(),
+            layer_norms: w
+                .norms
+                .into_iter()
+                .map(|n| LayerNorm::from_state(n.gamma.len(), n.gamma, n.beta))
+                .collect(),
+        })
+    }
+    pub fn from_spec(rng: &mut Rng, spec: &MlpSpec) -> Self {
+        Self::new_with_act(rng, &spec.dims().collect::<Vec<_>>(), spec.act)
+            .with_layer_norm(spec.layer_norm)
+    }
+    pub(crate) fn tensors(&mut self) -> impl Iterator<Item = (&mut Vec<f32>, &mut Vec<f32>)> {
+        self.layers
+            .iter_mut()
+            .flat_map(|l| [(&mut l.w, &mut l.gw), (&mut l.b, &mut l.gb)])
+            .chain(
+                self.layer_norms
+                    .iter_mut()
+                    .flat_map(|n| [(&mut n.g, &mut n.gg), (&mut n.b, &mut n.gb)]),
+            )
+    }
+    pub fn parameter_count(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|l| l.w.len() + l.b.len())
+            .sum::<usize>()
+            + self
+                .layer_norms
+                .iter()
+                .map(|n| n.g.len() + n.b.len())
+                .sum::<usize>()
+    }
     pub fn new(rng: &mut Rng, dims: &[usize]) -> Self {
         Self::new_with_act(rng, dims, Activation::Tanh)
     }
@@ -1325,58 +1146,6 @@ impl Net {
             self.scale_grad(max_norm / norm);
         }
         norm
-    }
-    pub fn adam_step(&mut self, lr: f32, t: f32) {
-        for l in self.layers.iter_mut() {
-            l.adam_step(lr, t);
-        }
-        for ln in self.layer_norms.iter_mut() {
-            ln.adam_step(lr, t);
-        }
-    }
-    /// Fused Adam update + gradient zeroing in a single pass.
-    pub fn adam_zero(&mut self, lr: f32, t: f32) {
-        let (step_lr, eps_hat) = adam_constants(lr, t);
-        for l in self.layers.iter_mut() {
-            l.adam_scaled_zero(1.0, step_lr, eps_hat);
-        }
-        for ln in self.layer_norms.iter_mut() {
-            ln.adam_scaled_zero(1.0, step_lr, eps_hat);
-        }
-    }
-    /// Fused gradient clipping + Adam update + gradient zeroing.
-    pub fn clip_adam_zero(&mut self, max_norm: f32, lr: f32, t: f32) {
-        let scale = if max_norm > 0.0 {
-            let norm = self.grad_norm_sq().sqrt();
-            if norm > max_norm {
-                max_norm / norm
-            } else {
-                1.0
-            }
-        } else {
-            1.0
-        };
-        let (step_lr, eps_hat) = adam_constants(lr, t);
-        for l in self.layers.iter_mut() {
-            l.adam_scaled_zero(scale, step_lr, eps_hat);
-        }
-        for ln in self.layer_norms.iter_mut() {
-            ln.adam_scaled_zero(scale, step_lr, eps_hat);
-        }
-    }
-    /// Fused Adam update + gradient zeroing + Polyak target blend in a single pass.
-    pub fn adam_zero_polyak(&mut self, target: &mut Net, lr: f32, t: f32, tau: f32) {
-        let (step_lr, eps_hat) = adam_constants(lr, t);
-        for (src, dst) in self.layers.iter_mut().zip(target.layers.iter_mut()) {
-            src.adam_zero_polyak(dst, step_lr, eps_hat, tau);
-        }
-        for (src, dst) in self
-            .layer_norms
-            .iter_mut()
-            .zip(target.layer_norms.iter_mut())
-        {
-            src.adam_zero_polyak(dst, step_lr, eps_hat, tau);
-        }
     }
     pub fn copy_params_from(&mut self, other: &Net) {
         for (dst, src) in self.layers.iter_mut().zip(other.layers.iter()) {
@@ -1655,12 +1424,13 @@ pub struct ActorCritic {
     pub critic: Net,
     pub log_std: Vec<f32>,
     pub act_bound: Vec<f32>,
-    grad_log_std: Vec<f32>,
-    pub(crate) m_log_std: Vec<f32>,
-    pub(crate) v_log_std: Vec<f32>,
+    pub(crate) grad_log_std: Vec<f32>,
 }
 
 impl ActorCritic {
+    pub fn parameter_count(&self) -> usize {
+        self.actor.parameter_count() + self.critic.parameter_count() + self.log_std.len()
+    }
     pub fn new(rng: &mut Rng, obs_dim: usize, act_dim: usize, act_bound: Vec<f32>) -> Self {
         ActorCritic {
             obs_norm: None,
@@ -1670,8 +1440,6 @@ impl ActorCritic {
             log_std: vec![0.0; act_dim],
             act_bound,
             grad_log_std: vec![0.0; act_dim],
-            m_log_std: vec![0.0; act_dim],
-            v_log_std: vec![0.0; act_dim],
         }
     }
     /// Standard PPO orthogonal initialization: hidden gain sqrt(2), actor head 0.01, critic head 1.0.
@@ -1750,8 +1518,6 @@ impl ActorCritic {
             log_std: vec![0.0; act_dim],
             act_bound,
             grad_log_std: vec![0.0; act_dim],
-            m_log_std: vec![0.0; act_dim],
-            v_log_std: vec![0.0; act_dim],
         }
     }
     pub(crate) fn from_parts(
@@ -1759,8 +1525,6 @@ impl ActorCritic {
         critic: Net,
         log_std: Vec<f32>,
         act_bound: Vec<f32>,
-        m_log_std: Vec<f32>,
-        v_log_std: Vec<f32>,
     ) -> Self {
         let ad = log_std.len();
         ActorCritic {
@@ -1771,8 +1535,6 @@ impl ActorCritic {
             log_std,
             act_bound,
             grad_log_std: vec![0.0; ad],
-            m_log_std,
-            v_log_std,
         }
     }
     pub fn std_devs(&self) -> Vec<f32> {
@@ -1781,18 +1543,14 @@ impl ActorCritic {
     pub fn log_std_mean(&self) -> f32 {
         self.log_std.iter().sum::<f32>() / self.log_std.len() as f32
     }
-    /// Validate policy parameters and Adam state without exposing optimizer internals.
-    pub fn parameters_and_optimizer_are_finite(&self) -> bool {
+    /// Validate policy parameters and gradients.
+    pub fn parameters_are_finite(&self) -> bool {
         self.log_std.len() == self.act_bound.len()
             && self.grad_log_std.len() == self.act_bound.len()
-            && self.m_log_std.len() == self.act_bound.len()
-            && self.v_log_std.len() == self.act_bound.len()
             && self
                 .log_std
                 .iter()
                 .chain(&self.grad_log_std)
-                .chain(&self.m_log_std)
-                .chain(&self.v_log_std)
                 .chain(&self.act_bound)
                 .all(|v| v.is_finite())
             && self
@@ -1813,10 +1571,6 @@ impl ActorCritic {
                         .chain(&layer.b)
                         .chain(&layer.gw)
                         .chain(&layer.gb)
-                        .chain(&layer.mw)
-                        .chain(&layer.vw)
-                        .chain(&layer.mb)
-                        .chain(&layer.vb)
                         .all(|v| v.is_finite())
                 })
     }
@@ -1930,57 +1684,6 @@ impl ActorCritic {
         }
         norm
     }
-    pub fn adam_step(&mut self, lr: f32, t: f32) {
-        self.actor.adam_step(lr, t);
-        self.critic.adam_step(lr, t);
-        let bc1 = 1.0 - 0.9f32.powf(t);
-        let bc2 = 1.0 - 0.999f32.powf(t);
-        for d in 0..self.log_std.len() {
-            let g = self.grad_log_std[d];
-            self.m_log_std[d] = 0.9 * self.m_log_std[d] + 0.1 * g;
-            self.v_log_std[d] = 0.999 * self.v_log_std[d] + 0.001 * g * g;
-            let mh = self.m_log_std[d] / bc1;
-            let vh = self.v_log_std[d] / bc2;
-            self.log_std[d] = (self.log_std[d] - lr * mh / (vh.sqrt() + 1e-5)).clamp(-4.0, 1.0);
-        }
-    }
-    /// Fused gradient clip + Adam update + gradient zeroing across actor, critic, and log_std.
-    pub fn clip_adam_zero(&mut self, max_norm: f32, lr: f32, t: f32) {
-        let scale = if max_norm > 0.0 {
-            let log_std_sq: f32 = self.grad_log_std.iter().map(|g| g * g).sum();
-            let norm = (self.actor.grad_norm_sq() + self.critic.grad_norm_sq() + log_std_sq).sqrt();
-            if norm > max_norm {
-                max_norm / norm
-            } else {
-                1.0
-            }
-        } else {
-            1.0
-        };
-        let (step_lr, eps_hat) = adam_constants(lr, t);
-        for l in self.actor.layers.iter_mut() {
-            l.adam_scaled_zero(scale, step_lr, eps_hat);
-        }
-        for ln in self.actor.layer_norms.iter_mut() {
-            ln.adam_scaled_zero(scale, step_lr, eps_hat);
-        }
-        for l in self.critic.layers.iter_mut() {
-            l.adam_scaled_zero(scale, step_lr, eps_hat);
-        }
-        for ln in self.critic.layer_norms.iter_mut() {
-            ln.adam_scaled_zero(scale, step_lr, eps_hat);
-        }
-        for d in 0..self.log_std.len() {
-            let g = self.grad_log_std[d] * scale;
-            self.grad_log_std[d] = 0.0;
-            let mi = 0.9 * self.m_log_std[d] + 0.1 * g;
-            let vi = 0.999 * self.v_log_std[d] + 0.001 * g * g;
-            self.m_log_std[d] = mi;
-            self.v_log_std[d] = vi;
-            self.log_std[d] =
-                (self.log_std[d] - step_lr * mi / (vi.sqrt() + eps_hat)).clamp(-4.0, 1.0);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2012,9 +1715,9 @@ mod grad_tests {
     fn backward_matches_finite_differences() {
         for act in [
             Activation::Tanh,
-            Activation::ReLU,
-            Activation::SiLU,
-            Activation::ELU,
+            Activation::Relu,
+            Activation::Silu,
+            Activation::Elu,
         ] {
             let mut rng = Rng::new(3);
             let mut net = Net::new_with_act(&mut rng, &[2, 8, 8, 1], act);
@@ -2060,9 +1763,9 @@ mod grad_tests {
     fn layernorm_backward_matches_finite_differences() {
         for act in [
             Activation::Tanh,
-            Activation::ReLU,
-            Activation::SiLU,
-            Activation::ELU,
+            Activation::Relu,
+            Activation::Silu,
+            Activation::Elu,
         ] {
             let mut rng = Rng::new(11);
             let mut net = Net::new_with_act(&mut rng, &[3, 6, 5, 1], act).with_layer_norm(true);
@@ -2182,24 +1885,24 @@ mod grad_tests {
     fn fused_adam_and_polyak_match_unfused() {
         let mut rng = Rng::new(77);
         let mut a =
-            Net::new_with_act(&mut rng, &[4, 16, 8, 2], Activation::ELU).with_layer_norm(true);
+            Net::new_with_act(&mut rng, &[4, 16, 8, 2], Activation::Elu).with_layer_norm(true);
         let mut b = a.clone();
         let mut tgt_a = a.clone();
         let mut tgt_b = a.clone();
         let x: Vec<f32> = (0..16).map(|i| (i as f32 - 8.0) * 0.15).collect();
         let g_out: Vec<f32> = (0..8).map(|i| (i as f32 - 3.5) * 0.2).collect();
 
-        for step in 1..=4 {
-            let t = step as f32;
+        let (mut oa, mut ob) = (Adam::default(), Adam::default());
+        for _ in 1..=4 {
             let (_, ca) = a.forward(&x, 4);
             a.zero_grad();
             a.backward_parameters(&ca, 4, &g_out);
-            a.adam_step(3e-4, t);
+            oa.step_net(&mut a, 3e-4);
             tgt_a.polyak_from(&a, 0.005);
 
             let (_, cb) = b.forward(&x, 4);
             b.backward_parameters(&cb, 4, &g_out);
-            b.adam_zero_polyak(&mut tgt_b, 3e-4, t, 0.005);
+            ob.step_polyak(&mut b, &mut tgt_b, 3e-4, 0.005);
         }
         for (la, lb) in a.layers.iter().zip(&b.layers) {
             for (u, v) in la.w.iter().zip(&lb.w) {
@@ -2326,12 +2029,15 @@ mod gemm_parity_tests {
             .collect();
         layer.input_gradient(&delta, &mut dx, batch);
         close("input gradient", &dx, &expected_dx);
-        layer.adam_step(3e-4, 1.0);
-        reference.adam_step(3e-4, 1.0);
+        let (mut opt, mut reference_opt) = (Adam::default(), Adam::default());
+        opt.step(&mut layer.w, &layer.gw, 3e-4);
+        reference_opt.step(&mut reference.w, &reference.gw, 3e-4);
+        Adam::default().step(&mut layer.b, &layer.gb, 3e-4);
+        Adam::default().step(&mut reference.b, &reference.gb, 3e-4);
         close("Adam weight", &layer.w, &reference.w);
         close("Adam bias", &layer.b, &reference.b);
-        close("Adam first moment", &layer.mw, &reference.mw);
-        close("Adam second moment", &layer.vw, &reference.vw);
+        close("Adam first moment", &opt.m, &reference_opt.m);
+        close("Adam second moment", &opt.v, &reference_opt.v);
     }
 
     #[test]
@@ -2395,16 +2101,18 @@ mod pe35_finite_state_tests {
     fn finite_state_validation_detects_corrupted_optimizer_and_parameters() {
         let mut rng = Rng::new(42);
         let mut policy = ActorCritic::new(&mut rng, 3, 1, vec![1.0]);
-        assert!(policy.parameters_and_optimizer_are_finite());
-        policy.actor.layers[0].mw[0] = f32::NAN;
-        assert!(!policy.parameters_and_optimizer_are_finite());
-        policy.actor.layers[0].mw[0] = 0.0;
+        assert!(policy.parameters_are_finite());
+        let mut adam = Adam::default();
+        adam.step(&mut [1.], &[0.], 0.1);
+        adam.m[0] = f32::NAN;
+        assert!(!adam.is_valid(1));
+        adam.m[0] = 0.;
         policy.critic.layers[0].b[0] = f32::INFINITY;
-        assert!(!policy.parameters_and_optimizer_are_finite());
+        assert!(!policy.parameters_are_finite());
         policy.critic.layers[0].b[0] = 0.0;
-        assert!(policy.parameters_and_optimizer_are_finite());
-        policy.v_log_std[0] = f32::NAN;
-        assert!(!policy.parameters_and_optimizer_are_finite());
+        assert!(policy.parameters_are_finite());
+        adam.v[0] = f32::NAN;
+        assert!(!adam.is_valid(1));
     }
 
     #[test]
@@ -2466,7 +2174,7 @@ mod tests {
     #[test]
     fn layernorm_activation_forward_backward_tail_widths() {
         let mut rng = Rng::new(42);
-        for act in [Activation::Tanh, Activation::ReLU, Activation::ELU] {
+        for act in [Activation::Tanh, Activation::Relu, Activation::Elu] {
             for d in WIDTHS {
                 for batch in [1, 3, 4, 5, 16, 17] {
                     let mut ln = LayerNorm::new(d);
@@ -2497,10 +2205,10 @@ mod tests {
                             let z = h[j] * ln.g[j] + ln.b[j];
                             let (y, dy) = match act {
                                 Activation::Tanh => (z.tanh(), 1. - z.tanh().powi(2)),
-                                Activation::ReLU => (z.max(0.), if z > 0. { 1. } else { 0. }),
-                                Activation::ELU if z < 0. => (z.exp_m1(), z.exp()),
-                                Activation::ELU => (z, 1.),
-                                Activation::SiLU => unreachable!(),
+                                Activation::Relu => (z.max(0.), if z > 0. { 1. } else { 0. }),
+                                Activation::Elu if z < 0. => (z.exp_m1(), z.exp()),
+                                Activation::Elu => (z, 1.),
+                                Activation::Silu => unreachable!(),
                             };
                             close(hat[i], h[j]);
                             close(pre[i], z);
@@ -2534,7 +2242,7 @@ mod tests {
         let mut rng = Rng::new(3);
         for d in WIDTHS {
             let mut a =
-                Net::new_with_act(&mut rng, &[3, d, 2], Activation::ELU).with_layer_norm(true);
+                Net::new_with_act(&mut rng, &[3, d, 2], Activation::Elu).with_layer_norm(true);
             for l in &mut a.layers {
                 l.gw.fill(2.);
                 l.gb.fill(-3.);
@@ -2545,8 +2253,8 @@ mod tests {
             }
             let mut b = a.clone();
             assert!(a.clip_grad_norm(0.5) > 0.5);
-            a.adam_zero(0.001, 1.);
-            b.clip_adam_zero(0.5, 0.001, 1.);
+            Adam::default().step_zero(&mut a, 0.001, 0.);
+            Adam::default().step_zero(&mut b, 0.001, 0.5);
             for n in [&a, &b] {
                 assert_eq!(n.grad_norm_sq(), 0.);
             }

@@ -103,7 +103,7 @@ fn update_actor(
     bound: &[f32],
     critic: &mut Net,
     lr: f32,
-    t: f32,
+    optimizer: &mut crate::mlp::Adam,
 ) {
     let b = batch.rew.len();
     let (mut raw, cache) = actor.forward(&batch.obs, b);
@@ -117,11 +117,11 @@ fn update_actor(
         *g *= *s * (1. - x * x);
     }
     actor.backward_parameters(&cache, b, &grad);
-    actor.adam_zero(lr, t);
+    optimizer.step_zero(actor, lr, 0.);
 }
 
 fn deterministic(rng: &mut Rng, od: usize, ad: usize, cfg: &Config) -> Net {
-    Net::new_with_act(rng, &[od, cfg.hidden, cfg.hidden, ad], Activation::ELU)
+    Net::new_with_act(rng, &[od, cfg.hidden, cfg.hidden, ad], Activation::Elu)
         .with_layer_norm(cfg.layer_norm)
 }
 
@@ -150,7 +150,7 @@ fn learn(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
         &mut rng,
         od + ad,
         cfg.hidden,
-        Activation::ELU,
+        Activation::Elu,
         cfg.layer_norm,
     );
     let mut target_actor = actor.clone();
@@ -164,7 +164,7 @@ fn learn(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
     } else {
         Default::default()
     };
-    let mut a_adam_t = 1.0f32;
+    let mut optimizer = crate::mlp::Adam::default();
     let mut grad_step = 0usize;
     let updates_per_iter = n_envs * cfg.utd_ratio;
 
@@ -207,9 +207,9 @@ fn learn(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
                         &bound,
                         &mut critics.online[0],
                         cfg.lr,
-                        a_adam_t,
+                        &mut optimizer,
                     );
-                    a_adam_t += 1.0;
+
                     profile.actor(tick);
 
                     target_actor.polyak_from(&actor, cfg.tau);
@@ -231,7 +231,7 @@ fn learn(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
         }
     }
     profile.report();
-    observe(&actor, (a_adam_t - 1.) as usize);
+    observe(&actor, optimizer.steps());
     rollout.average()
 }
 

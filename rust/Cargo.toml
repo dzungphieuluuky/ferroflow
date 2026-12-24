@@ -24,6 +24,7 @@ gemm-threaded = ["gemm", "matrixmultiply/threading"]
 ppo-scratch = []
 
 [dependencies]
+ferroflow-kernels = {path="../crates/ferroflow-kernels"}
 mujoco-rs = { version = "7.2.0", optional = true }
 
 matrixmultiply = { version = "=0.3.11", optional = true }

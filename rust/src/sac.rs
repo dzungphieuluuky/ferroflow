@@ -163,7 +163,7 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
     let mut actor = Net::new_with_act(
         &mut rng,
         &[od, cfg.hidden, cfg.hidden, 2 * ad],
-        Activation::ELU,
+        Activation::Elu,
     )
     .with_layer_norm(cfg.layer_norm);
     observe(&actor, 0);
@@ -171,13 +171,13 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
         &mut rng,
         od + ad,
         cfg.hidden,
-        Activation::ELU,
+        Activation::Elu,
         cfg.layer_norm,
     );
     let target_entropy = -(ad as f32);
-    let (mut log_alpha, mut m_alpha, mut v_alpha, mut alpha) = {
+    let (mut log_alpha, mut alpha_optimizer, mut alpha) = {
         cfg.validate();
-        (cfg.alpha.ln(), 0.0f32, 0.0f32, cfg.alpha)
+        (cfg.alpha.ln(), crate::mlp::Adam::default(), cfg.alpha)
     };
     let mut rb = ReplayBuffer::new(cfg.buffer_size, od, ad);
     let mut batch = crate::replay::ReplayBatch::with_capacity(cfg.batch_size, od, ad);
@@ -189,7 +189,7 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
     } else {
         Default::default()
     };
-    let mut a_adam_t = 1.0f32;
+    let mut optimizer = crate::mlp::Adam::default();
     let mut grad_step = 0usize;
     let updates_per_iter = n_envs * cfg.utd_ratio;
 
@@ -293,7 +293,7 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
                         }
                     }
                     actor.backward_parameters(&pi.cache, b, &grad_out);
-                    actor.adam_zero(cfg.policy_lr, a_adam_t);
+                    optimizer.step_zero(&mut actor, cfg.policy_lr, 0.);
 
                     if cfg.autotune {
                         let g_la: f32 = -pi
@@ -302,15 +302,15 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
                             .map(|lp| lp + target_entropy)
                             .sum::<f32>()
                             / b as f32;
-                        m_alpha = 0.9 * m_alpha + 0.1 * g_la;
-                        v_alpha = 0.999 * v_alpha + 0.001 * g_la * g_la;
-                        let bc1 = 1.0 - 0.9f32.powf(a_adam_t);
-                        let bc2 = 1.0 - 0.999f32.powf(a_adam_t);
-                        log_alpha -= cfg.q_lr * (m_alpha / bc1) / ((v_alpha / bc2).sqrt() + 1e-5);
+                        alpha_optimizer.step(
+                            std::slice::from_mut(&mut log_alpha),
+                            &[g_la],
+                            cfg.q_lr,
+                        );
                         log_alpha = log_alpha.clamp(-5.0, 2.0);
                         alpha = log_alpha.exp();
                     }
-                    a_adam_t += 1.0;
+
                     profile.actor(tick);
                 }
 
@@ -331,7 +331,7 @@ fn train(cfg: &Config, envs: Envs<'_>, mut observe: impl FnMut(&Net, usize)) -> 
         }
     }
     profile.report();
-    observe(&actor, (a_adam_t - 1.) as usize);
+    observe(&actor, optimizer.steps());
     rollout.average()
 }
 

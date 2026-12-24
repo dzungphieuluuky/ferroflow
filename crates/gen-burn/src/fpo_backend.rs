@@ -1,8 +1,8 @@
 //! Optional FPO++ backend: native RNG and environment orchestration, Burn
 //! forward/backward, joint gradient clipping and persistent Adam on device.
+use crate::BurnMlp;
 use crate::{fpo_pp_loss, FlowMlp, GenerativePolicy};
 use burn::{
-    module::Param,
     nn::Linear,
     optim::{AdamConfig, GradientsParams, ModuleOptimizer},
     prelude::*,
@@ -11,7 +11,7 @@ use ferroflow::{
     fpo::{FpoBackend, FpoBatch, FpoPpConfig as Config, FpoPpParams, FpoSamples, VelocityNet},
     mlp::{Activation, Net},
 };
-use ferroflow_runtime::{FlowInferencePolicy, InferenceLayer};
+use ferroflow_runtime::FlowInferencePolicy;
 
 pub(crate) fn upload<const D: usize>(
     data: &[f32],
@@ -26,72 +26,10 @@ pub(crate) fn read<const D: usize>(tensor: Tensor<D>) -> Vec<f32> {
         .try_into_vec::<f32>()
         .expect("FP32 tensor")
 }
-pub(crate) fn import_linear(layer: &ferroflow::mlp::Lin, device: &Device) -> Linear {
-    let mut weight = vec![0.; layer.w.len()];
-    for o in 0..layer.out_dim {
-        for i in 0..layer.in_dim {
-            weight[i * layer.out_dim + o] = layer.w[o * layer.in_dim + i];
-        }
-    }
-    Linear {
-        weight: Param::from_data(
-            TensorData::new(weight, [layer.in_dim, layer.out_dim]),
-            device,
-        ),
-        bias: Some(Param::from_data(
-            TensorData::new(layer.b.clone(), [layer.out_dim]),
-            device,
-        )),
-    }
-}
-fn export_actor(velocity: &VelocityNet) -> FlowInferencePolicy {
-    FlowInferencePolicy {
-        obs_dim: velocity.obs_dim,
-        chunk_dim: velocity.act_dim,
-        layers: velocity
-            .net
-            .layers
-            .iter()
-            .map(|l| InferenceLayer {
-                in_dim: l.in_dim,
-                out_dim: l.out_dim,
-                w: l.w.clone(),
-                b: l.b.clone(),
-            })
-            .collect(),
-    }
-}
-
-// Native critic's Pade approximation and its explicitly defined backward
-// derivative. The backward convention intentionally differs from the exact
-// derivative of the rational approximation and its input clamp.
-fn native_tanh(z: Tensor<2>) -> Tensor<2> {
-    let x = z.clone().clamp(-4.97, 4.97);
-    let x2 = x.clone().square();
-    let num = x * (x2.clone() * (x2.clone() * (x2.clone() + 378.) + 17325.) + 135135.);
-    let den = x2.clone() * (x2.clone() * (x2 * 28. + 3150.) + 62370.) + 135135.;
-    let y = (num / den).detach();
-    let slope = y.clone().square().neg() + 1.;
-    y + (z.clone() - z.detach()) * slope
-}
-
-#[derive(Module, Debug)]
-pub(crate) struct Critic {
-    pub(crate) layers: Vec<Linear>,
-}
-impl Critic {
-    pub(crate) fn forward(&self, mut x: Tensor<2>) -> Tensor<2> {
-        let (last, hidden) = self.layers.split_last().expect("critic layers");
-        for layer in hidden {
-            x = native_tanh(layer.forward(x));
-        }
-        last.forward(x)
-    }
-}
 #[derive(Module, Debug)]
 struct ActorCritic {
     actor: FlowMlp,
-    critic: Critic,
+    critic: BurnMlp,
 }
 impl ActorCritic {
     fn layers(&self) -> impl Iterator<Item = &Linear> {
@@ -201,9 +139,16 @@ fn clip_joint(model: &ActorCritic, grads: &mut GradientsParams, max_norm: f32) {
         let id = layer.bias.as_ref().expect("bias").id;
         norm_sq = norm_sq + grads.get::<1>(id).expect("bias gradient").square().sum();
     }
+    for p in model.critic.affine() {
+        norm_sq = norm_sq + grads.get::<1>(p.id).unwrap().square().sum();
+    }
     // Use the actual gradient device (non-autodiff), not the training module's device.
     let grad_device = norm_sq.device();
     let scale = Tensor::full([1], max_norm, &grad_device) / norm_sq.sqrt().clamp_min(max_norm);
+    for p in model.critic.affine() {
+        let grad = grads.remove::<1>(p.id).unwrap();
+        grads.register(p.id, grad * scale.clone());
+    }
     for layer in model.layers() {
         let id = layer.weight.id;
         let grad = grads.remove::<2>(id).expect("weight gradient");
@@ -233,22 +178,18 @@ pub struct BurnFpoBackend {
 }
 impl BurnFpoBackend {
     pub fn new(cfg: &Config, velocity: VelocityNet, critic: Net, device: &Device) -> Self {
-        assert!(matches!(velocity.net.act, Activation::SiLU));
-        assert!(matches!(critic.act, Activation::Tanh));
+        assert!(matches!(velocity.net.act, Activation::Silu));
         assert!(cfg.num_mc > 0 && cfg.integration_steps > 0);
         assert_eq!(cfg.num_mc % cfg.mode.group_size.max(1).min(cfg.num_mc), 0);
         let od = velocity.obs_dim;
         let ad = velocity.act_dim;
         let train_device = device.clone().autodiff();
-        let actor = FlowMlp::from_ffif(&export_actor(&velocity), &train_device)
+        let mut weights = velocity.weights();
+        let norm = weights.obs_norm.take();
+        let actor = FlowMlp::from_ffif(&FlowInferencePolicy(weights), &train_device)
             .expect("native actor layout");
-        let critic = Critic {
-            layers: critic
-                .layers
-                .iter()
-                .map(|l| import_linear(l, &train_device))
-                .collect(),
-        };
+        let critic =
+            BurnMlp::from_weights(&critic.weights(), &train_device).expect("native critic layout");
         let model = ActorCritic { actor, critic }.train();
         let optimizer = AdamConfig::new()
             .with_beta_1(0.9)
@@ -262,7 +203,7 @@ impl BurnFpoBackend {
             train_device,
             od,
             ad,
-            norm: None,
+            norm,
             batched_rollout: false,
             inference: None,
             resident_updates: false,
@@ -286,18 +227,24 @@ impl BurnFpoBackend {
         self
     }
     pub fn actor_snapshot(&self) -> FlowInferencePolicy {
-        self.model.actor.valid().to_ffif()
+        let mut actor = self.model.actor.valid().to_ffif();
+        actor.obs_norm = self.norm.clone();
+        actor
     }
     /// Explicit diagnostic readback, never called in the minibatch update path.
     pub fn parameters_are_finite(&self) -> bool {
-        self.model.layers().all(|l| {
-            read(l.weight.val().detach())
-                .into_iter()
-                .all(f32::is_finite)
-                && read(l.bias.as_ref().unwrap().val().detach())
+        self.model
+            .critic
+            .affine()
+            .all(|p| read(p.val().detach()).into_iter().all(f32::is_finite))
+            && self.model.layers().all(|l| {
+                read(l.weight.val().detach())
                     .into_iter()
                     .all(f32::is_finite)
-        })
+                    && read(l.bias.as_ref().unwrap().val().detach())
+                        .into_iter()
+                        .all(f32::is_finite)
+            })
     }
     fn indexed_gradients(
         &self,
@@ -378,7 +325,7 @@ impl BurnFpoBackend {
         if let Some(log) = &self.health {
             let report = crate::UpdateHealth::measure(
                 &self.model.actor.layers,
-                &self.model.critic.layers,
+                &self.model.critic,
                 &grads,
                 actor,
                 critic,

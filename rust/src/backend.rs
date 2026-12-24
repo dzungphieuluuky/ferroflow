@@ -209,12 +209,39 @@ impl PpoScratch {
 
 pub struct StdBackend {
     pub net: ActorCritic,
-    pub adam_t: f32,
+    pub optimizer: crate::mlp::Adam,
     #[cfg(feature = "ppo-scratch")]
     ppo_scratch: Option<PpoScratch>,
 }
 
 impl StdBackend {
+    pub fn read_checkpoint(&self, path: &Path) -> io::Result<Self> {
+        let od = self.obs_dim();
+        let cod = self.critic_obs_dim();
+        let ad = self.act_dim();
+        let (loaded, t) = crate::checkpoint::load(path)?;
+        if loaded.actor.layers[0].in_dim != od {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint obs dim mismatch",
+            ));
+        }
+        if loaded.critic.layers[0].in_dim != cod {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint critic obs dim mismatch",
+            ));
+        }
+        if loaded.actor.layers.last().unwrap().out_dim != ad {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint act dim mismatch",
+            ));
+        }
+        let mut backend = Self::from_net(loaded);
+        backend.optimizer = t;
+        Ok(backend)
+    }
     pub fn new(rng: &mut Rng, obs_dim: usize, act_dim: usize, act_bound: Vec<f32>) -> Self {
         Self::from_net(ActorCritic::new(rng, obs_dim, act_dim, act_bound))
     }
@@ -278,7 +305,7 @@ impl StdBackend {
     fn from_net(net: ActorCritic) -> Self {
         StdBackend {
             net,
-            adam_t: 1.0,
+            optimizer: Default::default(),
             #[cfg(feature = "ppo-scratch")]
             ppo_scratch: None,
         }
@@ -461,9 +488,8 @@ impl PolicyBackend for StdBackend {
             .critic
             .backward_with_scratch(batch.critic_obs, b, grad_v, &mut scratch.critic);
 
-        self.net
-            .clip_adam_zero(params.max_grad_norm, params.lr, self.adam_t);
-        self.adam_t += 1.0;
+        self.optimizer
+            .step_policy(&mut self.net, params.lr, params.max_grad_norm);
 
         UpdateStats {
             pg_loss: pg_loss_sum / b as f32,
@@ -504,38 +530,11 @@ impl PolicyBackend for StdBackend {
         }
     }
     fn save_checkpoint(&self, path: &Path) -> io::Result<()> {
-        crate::checkpoint::save(&self.net, self.adam_t, path)
+        crate::checkpoint::save(&self.net, &self.optimizer, path)
     }
 
     fn load_checkpoint(&mut self, path: &Path) -> io::Result<()> {
-        let od = self.obs_dim();
-        let cod = self.critic_obs_dim();
-        let ad = self.act_dim();
-        let (loaded, t) = crate::checkpoint::load(path)?;
-        if loaded.actor.layers[0].in_dim != od {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "checkpoint obs dim mismatch",
-            ));
-        }
-        if loaded.critic.layers[0].in_dim != cod {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "checkpoint critic obs dim mismatch",
-            ));
-        }
-        if loaded.actor.layers.last().unwrap().out_dim != ad {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "checkpoint act dim mismatch",
-            ));
-        }
-        self.net = loaded;
-        #[cfg(feature = "ppo-scratch")]
-        {
-            self.ppo_scratch = None;
-        }
-        self.adam_t = t;
+        *self = self.read_checkpoint(path)?;
         Ok(())
     }
 }
@@ -587,7 +586,10 @@ mod ppo_scratch_tests {
             } else {
                 assert_eq!(addresses, Some(ptrs));
             }
-            assert!(backend.net.parameters_and_optimizer_are_finite());
+            assert!(
+                backend.net.parameters_are_finite()
+                    && backend.optimizer.is_valid(backend.net.parameter_count())
+            );
         }
     }
 }
@@ -618,7 +620,10 @@ fn extreme_ppo_ratio() {
     );
     assert_eq!(stats.pg_loss, -1.2);
     assert!(stats.approx_kl.is_finite());
-    assert!(backend.net.parameters_and_optimizer_are_finite());
+    assert!(
+        backend.net.parameters_are_finite()
+            && backend.optimizer.is_valid(backend.net.parameter_count())
+    );
 }
 
 #[test]

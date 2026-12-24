@@ -41,7 +41,7 @@ fn objective(model: &FlowMlp, obs: &Tensor<2>, actions: Tensor<3>,
 }
 ```
 
-Import a seeded model or existing weights with `FlowMlp::from_ffif(&policy, &device)?.train()`. Call `loss.backward()` once per forward graph and use Burn's `GradientsParams` and optimizer. The example starts with seed 42. FFIF records FP32 inference parameters. For resumable training, save optimizer state, data position, masks, configuration and RNG state separately.
+Import a seeded model or existing weights with `FlowMlp::from_ffif(&policy, &device)?.train()`. Call `loss.backward()` once per forward graph and use Burn's `GradientsParams` and optimizer. The example starts with seed 42. FFIF v2 records FP32 inference parameters and optional observation statistics. `BurnPpoBackend` reads and writes portable FFCK v5 policy snapshots with activation, LayerNorm and normalization state. Loading a snapshot starts fresh Burn Adam moments. For resumable training, save optimizer state, data position, masks, configuration and RNG state separately.
 
 ## Tensor and gradient contracts
 

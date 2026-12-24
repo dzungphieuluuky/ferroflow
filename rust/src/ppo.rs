@@ -85,7 +85,7 @@ impl<S: Default> Default for PolicyConfig<S> {
             ortho_init: false,
             actor_hidden: vec![256, 128, 64],
             critic_hidden: vec![256, 128, 64],
-            activation: crate::mlp::Activation::ELU,
+            activation: crate::mlp::Activation::Elu,
             layer_norm: true,
             load_checkpoint: None,
             save_checkpoint: None,
@@ -822,7 +822,7 @@ mod tests {
         assert_eq!(observed, [0, 64, 128]);
         assert_eq!(legacy.to_bits(), result.to_bits());
         assert_eq!(ra.next_u64(), rb.next_u64());
-        assert_eq!(ba.adam_t.to_bits(), bb.adam_t.to_bits());
+        assert_eq!(ba.optimizer, bb.optimizer);
         assert_eq!(ba.net.log_std.len(), bb.net.log_std.len());
         for (a, b) in ba.net.log_std.iter().zip(&bb.net.log_std) {
             assert_eq!(a.to_bits(), b.to_bits());
@@ -837,8 +837,6 @@ mod tests {
         {
             assert_eq!(la.w, lb.w);
             assert_eq!(la.b, lb.b);
-            assert_eq!(la.mw, lb.mw);
-            assert_eq!(la.vw, lb.vw);
         }
     }
 
@@ -863,7 +861,7 @@ mod tests {
         });
         assert_eq!(steps, [0, 64, 128, 132]);
         assert!(ret.is_finite());
-        assert_eq!(backend.adam_t, 10.0);
+        assert_eq!(backend.optimizer.steps(), 9);
     }
 
     #[test]
