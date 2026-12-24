@@ -69,6 +69,18 @@ pub fn validate_model(policy: &FlowInferencePolicy, batch: usize) -> Result<Layo
 /// A runner sees only live rows. Inputs are [latent | 8 time features | observation].
 /// Fill every output lane before returning Ok. Failure leaves request clocks unchanged.
 pub trait ModelRunner {
+    /// Optional device integration of fresh equal-length Euler requests.
+    /// On success write final latents and return true. False uses single-step evaluation.
+    fn integrate_euler(
+        &mut self,
+        _rows: usize,
+        _steps: usize,
+        _input: &[f32],
+        _out: &mut [f32],
+    ) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+
     fn layout(&self) -> Layout;
     fn evaluate(&mut self, rows: usize, input: &[f32], out: &mut [f32]) -> Result<(), EngineError>;
 }
@@ -142,6 +154,7 @@ pub struct Completion {
 struct Slot {
     id: RequestId,
     tag: u64,
+    integrated: bool,
     step: usize,
     steps: usize,
 }
@@ -175,6 +188,7 @@ impl RequestScheduler {
                 Slot {
                     id: RequestId(0),
                     tag: 0,
+                    integrated: false,
                     step: 0,
                     steps: 0,
                 };
@@ -253,10 +267,23 @@ impl GenerativeStatePool {
             + self.freqs.len())
             * size_of::<f32>()
     }
-    fn gather(&mut self, s: &RequestScheduler, rule: &impl SamplingRule) {
+    fn gather(&mut self, s: &RequestScheduler, rule: &impl SamplingRule) -> (usize, Option<usize>) {
+        let mut rows = 0;
+        let mut steps = None;
         let l = self.layout;
-        for (row, &i) in self.input.chunks_exact_mut(l.width()).zip(&s.active) {
+        for (row, &i) in self
+            .input
+            .chunks_exact_mut(l.width())
+            .zip(s.active.iter().filter(|&&i| !s.slots[i].integrated))
+        {
             let slot = s.slots[i];
+            if rows == 0 {
+                steps = Some(slot.steps);
+            }
+            if slot.step != 0 || steps != Some(slot.steps) {
+                steps = None;
+            }
+            rows += 1;
             let t = rule.time(slot.step, slot.steps);
             row[..l.latent].copy_from_slice(&self.latents[i * l.latent..][..l.latent]);
             row[l.latent..l.latent + TIME_DIM]
@@ -264,12 +291,16 @@ impl GenerativeStatePool {
             row[l.latent + TIME_DIM..]
                 .copy_from_slice(&self.observations[i * l.observation..][..l.observation]);
         }
+        (rows, steps)
     }
 }
 
 /// Defines one model evaluation per sampling step. The index is zero-based.
 /// Use independent engines for distinct weights, layouts or rules.
 pub trait SamplingRule {
+    fn is_euler(&self) -> bool {
+        false
+    }
     fn supports(&self, steps: usize) -> bool;
     fn time(&self, index: usize, steps: usize) -> f32;
     fn advance(&self, index: usize, steps: usize, state: &mut [f32], prediction: &[f32]);
@@ -277,6 +308,9 @@ pub trait SamplingRule {
 
 pub struct Euler;
 impl SamplingRule for Euler {
+    fn is_euler(&self) -> bool {
+        true
+    }
     fn supports(&self, _: usize) -> bool {
         true
     }
@@ -366,6 +400,7 @@ impl<R, S: SamplingRule> InferenceEngine<R, S> {
         s.slots[i] = Slot {
             id,
             tag,
+            integrated: false,
             step: 0,
             steps,
         };
@@ -378,7 +413,7 @@ impl<R, S: SamplingRule> InferenceEngine<R, S> {
     pub fn cancel(&mut self, id: RequestId) -> bool {
         self.scheduler.cancel(id)
     }
-    /// Advance every admitted request by exactly one sampling step. Returns rows evaluated.
+    /// Advance every admitted request by exactly one sampling step. Returns rows advanced.
     pub fn tick(&mut self) -> Result<usize, EngineError>
     where
         R: ModelRunner,
@@ -391,19 +426,34 @@ impl<R, S: SamplingRule> InferenceEngine<R, S> {
         }
         let p = &mut self.pool;
         let l = p.layout;
-        p.gather(s, &self.rule);
-        self.runner.evaluate(
-            rows,
-            &p.input[..rows * l.width()],
-            &mut p.output[..rows * l.latent],
-        )?;
+        let (mut pending, steps) = p.gather(s, &self.rule);
+        let input = &p.input[..pending * l.width()];
+        let output = &mut p.output[..pending * l.latent];
+        let integrated = match steps {
+            Some(k) if self.rule.is_euler() => {
+                self.runner.integrate_euler(pending, k, input, output)?
+            }
+            _ => false,
+        };
+        if pending > 0 && !integrated {
+            self.runner.evaluate(pending, input, output)?;
+        }
         // Traverse backwards so swap_remove never changes a row still to be processed.
         for row in (0..rows).rev() {
             let i = s.active[row];
             let slot = &mut s.slots[i];
             let x = &mut p.latents[i * l.latent..][..l.latent];
-            let v = &p.output[row * l.latent..][..l.latent];
-            self.rule.advance(slot.step, slot.steps, x, v);
+            // Device-completed rows retain their logical clocks for cancellation and admission.
+            if !slot.integrated {
+                pending -= 1;
+                let v = &output[pending * l.latent..][..l.latent];
+                if integrated {
+                    x.copy_from_slice(v);
+                    slot.integrated = true;
+                } else {
+                    self.rule.advance(slot.step, slot.steps, x, v);
+                }
+            }
             slot.step += 1;
             let outcome = if !x.iter().all(|v| v.is_finite()) {
                 Outcome::NonFinite

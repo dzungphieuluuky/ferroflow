@@ -284,7 +284,7 @@ pub fn run_vec_observed<B: PolicyBackend>(
     venv: &mut crate::vec_env::VecEnv,
     backend: &mut B,
     rng: &mut Rng,
-    observe: impl FnMut(&B, usize, f32),
+    observe: impl FnMut(&mut B, usize, f32),
 ) -> f32 {
     train(
         cfg,
@@ -300,7 +300,7 @@ pub fn run_vec_timed(
     venv: &mut crate::vec_env::VecEnv,
     backend: &mut StdBackend,
     rng: &mut Rng,
-    mut observe: impl FnMut(&StdBackend, usize, f64),
+    mut observe: impl FnMut(&mut StdBackend, usize, f64),
 ) -> f32 {
     let mut elapsed = std::time::Duration::ZERO;
     let mut last = Instant::now();
@@ -326,7 +326,7 @@ fn train<B: PolicyBackend>(
     envs: Envs<'_>,
     backend: &mut B,
     rng: &mut Rng,
-    observe: impl FnMut(&B, usize, f32),
+    observe: impl FnMut(&mut B, usize, f32),
 ) -> f32 {
     train_impl::<_, false>(cfg, envs, backend, rng, observe, None)
 }
@@ -340,7 +340,7 @@ pub fn run_vec_with_backend_and_intrinsic_observed<B: PolicyBackend>(
     backend: &mut B,
     rng: &mut Rng,
     mut intrinsic: impl FnMut(&[f32], usize) -> Vec<f32>,
-    observe: impl FnMut(&B, usize, f32),
+    observe: impl FnMut(&mut B, usize, f32),
 ) -> f32 {
     train_impl::<_, false>(
         cfg,
@@ -371,7 +371,7 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
     envs: Envs<'_>,
     backend: &mut B,
     rng: &mut Rng,
-    mut observe: impl FnMut(&B, usize, f32),
+    mut observe: impl FnMut(&mut B, usize, f32),
     mut intrinsic: Option<&mut IntrinsicRewardHook<'_>>,
 ) -> f32 {
     let (od, ad, n_envs) = envs.shape();
@@ -379,7 +379,7 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
     let cod = envs.obs_spec().critic_dim.unwrap_or(od);
     cfg.validate(n_envs)
         .unwrap_or_else(|e| panic!("invalid PPO config: {e}"));
-    let single = envs.single();
+
     assert_eq!(backend.obs_dim(), od, "backend obs dim mismatch");
     assert_eq!(
         backend.critic_obs_dim(),
@@ -392,6 +392,19 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
             .load_checkpoint(Path::new(p))
             .expect("load checkpoint");
     }
+    let full_batch = cfg.rollout_steps * n_envs;
+    let update = cfg.update.into();
+    let (epochs, minibatch, target_kl, desired_kl) = match update {
+        OnPolicyUpdate::Ppo(p) => (p.epochs, p.minibatch, p.target_kl, p.desired_kl),
+        OnPolicyUpdate::A2c(_) => (1, full_batch, None, None),
+    };
+
+    assert!(
+        backend.health_mode() == crate::backend::HealthMode::Enabled
+            || (target_kl.is_none() && desired_kl.is_none()),
+        "target_kl and desired_kl require enabled update health"
+    );
+    backend.sync_policy_for_rollout();
     let mut rollout = Collector::start(envs, rng);
     let mut obs = rollout.obs().actor.to_vec();
     let mut critic_obs = rollout.obs().critic.map(<[f32]>::to_vec);
@@ -405,12 +418,6 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
             critic: critic_obs.as_deref_mut(),
         },
     );
-    let full_batch = cfg.rollout_steps * n_envs;
-    let update = cfg.update.into();
-    let (epochs, minibatch, target_kl, desired_kl) = match update {
-        OnPolicyUpdate::Ppo(p) => (p.epochs, p.minibatch, p.target_kl, p.desired_kl),
-        OnPolicyUpdate::A2c(_) => (1, full_batch, None, None),
-    };
     let total_iters = (cfg.total_steps / n_envs).div_ceil(cfg.rollout_steps);
     let mut global = 0usize;
     let mut adaptive_lr = cfg.lr;
@@ -427,7 +434,7 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
     };
     let mut mb_scratch = MinibatchScratch::new(minibatch.min(full_batch), od, cod, ad, asymmetric);
     let mut order: Vec<usize> = (0..full_batch).collect();
-    let (mut logps, mut vals) = (vec![0.], vec![0.]);
+    let mut out = crate::backend::ActBatchOut::default();
     let start = Instant::now();
     observe(backend, 0, 0.);
     for iter in 0..total_iters {
@@ -444,27 +451,18 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
         }
         // Keep PPO on the joined rollout path until split-policy parity has its own gate.
         for step in 0..steps_per_env {
-            // Scalar backends may implement act and act_batch differently.
-            let actions;
-            let raw = rollout.obs();
-            if let Some(co) = raw.critic {
-                if single {
-                    (actions, logps[0], _, vals[0]) = backend.act_asymmetric(rng, raw.actor, co);
-                } else {
-                    (actions, logps, vals) =
-                        backend.act_batch_asymmetric(rng, raw.actor, co, n_envs);
-                }
-            } else if single {
-                (actions, logps[0], _, vals[0]) = backend.act(rng, raw.actor);
-            } else {
-                (actions, logps, vals) = backend.act_batch(rng, raw.actor, n_envs);
-            }
+            backend.act_batch(rng, rollout.obs(), &mut out);
+            let crate::backend::ActBatchOut {
+                actions,
+                logp: logps,
+                values: vals,
+            } = &out;
             if CHECK_FINITE {
                 assert!(
                     obs.iter()
-                        .chain(&actions)
-                        .chain(&logps)
-                        .chain(&vals)
+                        .chain(actions)
+                        .chain(logps)
+                        .chain(vals)
                         .all(|v| v.is_finite()),
                     "nonfinite policy rollout"
                 );
@@ -472,7 +470,7 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
             // Evaluate novelty on the pre-step observation, never on the
             // auto-reset observation returned after a terminal transition.
             let bonuses = intrinsic.as_mut().map(|hook| hook(&obs, n_envs));
-            let transition = rollout.step(ActionBatch::Continuous(&actions), rng);
+            let transition = rollout.step(ActionBatch::Continuous(actions), rng);
             let next = transition.obs.actor;
             rewards.copy_from_slice(transition.rewards);
             if let Some(bonuses) = bonuses {
@@ -504,15 +502,15 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
                         critic: critic_obs.as_deref(),
                         batch_size: n_envs,
                     },
-                    &actions,
+                    actions,
                     &rewards,
                     transition.terminated,
                     transition.truncated,
                     &final_val,
-                    &vals,
+                    vals,
                 )
                 .unwrap();
-            extra.logp[step * n_envs..(step + 1) * n_envs].copy_from_slice(&logps);
+            extra.logp[step * n_envs..(step + 1) * n_envs].copy_from_slice(logps);
             backend.observe(
                 transition.obs,
                 cfg.norm_obs,
@@ -525,11 +523,7 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
         }
         let last = rollout.obs();
         let val_obs = last.critic.unwrap_or(last.actor);
-        let last_values = if single {
-            vec![backend.value(val_obs)]
-        } else {
-            backend.value_batch(val_obs, n_envs)
-        };
+        let last_values = backend.value_batch(val_obs, n_envs);
         storage
             .compute_gae(&last_values, cfg.gamma, cfg.gae_lambda)
             .unwrap();
@@ -564,6 +558,14 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
                 let end = start_idx.saturating_add(minibatch).min(batch);
                 let mb = &order[start_idx..end];
                 let st = update_minibatch(backend, &storage, &extra, &mut mb_scratch, mb, &params);
+                start_idx = end;
+                let Some(st) = st else {
+                    assert!(
+                        target_kl.is_none() && desired_kl.is_none(),
+                        "KL controls require update health"
+                    );
+                    continue;
+                };
                 if CHECK_FINITE {
                     assert!(
                         [st.pg_loss, st.vf_loss, st.entropy, st.approx_kl]
@@ -582,7 +584,6 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
                 }
                 kl_sum += st.approx_kl;
                 mb_count += 1;
-                start_idx = end;
             }
             if let Some(tkl) = target_kl {
                 if mb_count > 0 && kl_sum / mb_count as f32 > tkl {
@@ -590,6 +591,7 @@ fn train_impl<B: PolicyBackend, const CHECK_FINITE: bool>(
                 }
             }
         }
+        backend.sync_policy_for_rollout();
         observe(backend, global, rollout.average());
         if iter % 10 == 9 || iter + 1 == total_iters {
             let mean_ret = rollout.average();
@@ -636,7 +638,7 @@ fn update_minibatch<B: PolicyBackend>(
     sc: &mut MinibatchScratch,
     mb: &[usize],
     params: &UpdateParams,
-) -> crate::backend::UpdateStats {
+) -> Option<crate::backend::UpdateStats> {
     let b = mb.len();
     let critic_obs = st
         .critic_obs
@@ -816,7 +818,7 @@ mod tests {
             assert!(seconds.is_finite());
             assert_eq!(seconds == 0., steps == 0);
             let mut independent_rng = Rng::new(99991);
-            let _ = policy.act(&mut independent_rng, &[0.0, 1.0, 0.0]);
+            let _ = policy.net.act(&mut independent_rng, &[0.0, 1.0, 0.0]);
             observed.push(steps);
         });
         assert_eq!(observed, [0, 64, 128]);
@@ -882,7 +884,19 @@ mod tests {
         let mut rng = Rng::new(7);
         let mut be = StdBackend::new(&mut rng, 3, 1, vec![2.0]);
         let obs = vec![0.1, -0.2, 0.3, -0.4, 0.5, -0.6];
-        let (act, logp, val) = be.act_batch(&mut rng, &obs, 2);
+        let crate::backend::ActBatchOut {
+            actions: act,
+            logp,
+            values: val,
+        } = crate::backend::ActBatchOut::sample(
+            &mut be,
+            &mut rng,
+            crate::env::ObsBatch {
+                actor: &obs,
+                critic: None,
+                batch_size: 2,
+            },
+        );
         let batch = PpoBatch {
             batch_size: 2,
             obs: &obs,
@@ -900,19 +914,21 @@ mod tests {
             ent_coef: 0.0,
             max_grad_norm: 0.5,
         };
-        let st = be.ppo_update(&batch, &params);
+        let st = be.ppo_update(&batch, &params).unwrap();
         let stale = PpoBatch {
             old_logp: &[-30.; 2],
             adv: &[1.; 2],
             ..batch
         };
-        let a2c = be.ppo_update(
-            &stale,
-            &UpdateParams {
-                update: OnPolicyUpdate::A2c(Default::default()),
-                ..params
-            },
-        );
+        let a2c = be
+            .ppo_update(
+                &stale,
+                &UpdateParams {
+                    update: OnPolicyUpdate::A2c(Default::default()),
+                    ..params
+                },
+            )
+            .unwrap();
         assert!((a2c.pg_loss + (logp[0] + logp[1]) * 0.5).abs() < 1e-5);
         assert!(
             st.approx_kl.abs() < 1e-6,
@@ -1009,11 +1025,16 @@ mod trainer_contract {
         fn act_bound(&self) -> &[f32] {
             &[1.]
         }
-        fn act(&self, _: &mut Rng, _: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32) {
-            unreachable!()
-        }
-        fn act_batch(&self, _: &mut Rng, _: &[f32], n: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-            (vec![0.; n], vec![0.; n], vec![1.; n])
+        fn act_batch(
+            &mut self,
+            _: &mut Rng,
+            obs: crate::env::ObsBatch<'_>,
+            out: &mut crate::backend::ActBatchOut,
+        ) {
+            let b = obs.batch_size;
+            out.actions = vec![0.; b];
+            out.logp = vec![0.; b];
+            out.values = vec![1.; b];
         }
         fn value(&self, _: &[f32]) -> f32 {
             1.
@@ -1021,18 +1042,22 @@ mod trainer_contract {
         fn value_batch(&self, _: &[f32], n: usize) -> Vec<f32> {
             vec![1.; n]
         }
-        fn ppo_update_prepared(&mut self, b: &PpoBatch<'_>, p: &UpdateParams) -> UpdateStats {
+        fn ppo_update_prepared(
+            &mut self,
+            b: &PpoBatch<'_>,
+            p: &UpdateParams,
+        ) -> Option<UpdateStats> {
             self.0.push((*p, b.adv.to_vec(), b.ret.to_vec()));
-            UpdateStats::default()
+            Some(UpdateStats::default())
         }
         fn log_std_mean(&self) -> f32 {
             0.
         }
-        fn save_checkpoint(&self, _: &Path) -> std::io::Result<()> {
-            unreachable!()
+        fn save_checkpoint(&mut self, _: &Path) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Unsupported.into())
         }
         fn load_checkpoint(&mut self, _: &Path) -> std::io::Result<()> {
-            unreachable!()
+            Err(std::io::ErrorKind::Unsupported.into())
         }
     }
     #[test]
@@ -1103,16 +1128,16 @@ mod trainer_contract {
             fn act_bound(&self) -> &[f32] {
                 &[1.]
             }
-            fn act(&self, _: &mut Rng, _: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32) {
-                (vec![0.], 0., vec![0.], 0.)
-            }
             fn act_batch(
-                &self,
+                &mut self,
                 _: &mut Rng,
-                _: &[f32],
-                b: usize,
-            ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-                (vec![0.; b], vec![0.; b], vec![0.; b])
+                obs: crate::env::ObsBatch<'_>,
+                out: &mut crate::backend::ActBatchOut,
+            ) {
+                let b = obs.batch_size;
+                out.actions = vec![0.; b];
+                out.logp = vec![0.; b];
+                out.values = vec![0.; b];
             }
             fn value(&self, _: &[f32]) -> f32 {
                 0.
@@ -1120,21 +1145,25 @@ mod trainer_contract {
             fn value_batch(&self, _: &[f32], b: usize) -> Vec<f32> {
                 vec![0.; b]
             }
-            fn ppo_update_prepared(&mut self, _: &PpoBatch<'_>, p: &UpdateParams) -> UpdateStats {
+            fn ppo_update_prepared(
+                &mut self,
+                _: &PpoBatch<'_>,
+                p: &UpdateParams,
+            ) -> Option<UpdateStats> {
                 self.1.push(p.lr);
-                UpdateStats {
+                Some(UpdateStats {
                     approx_kl: self.0,
                     ..Default::default()
-                }
+                })
             }
             fn log_std_mean(&self) -> f32 {
                 0.
             }
-            fn save_checkpoint(&self, _: &Path) -> std::io::Result<()> {
-                unreachable!()
+            fn save_checkpoint(&mut self, _: &Path) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::Unsupported.into())
             }
             fn load_checkpoint(&mut self, _: &Path) -> std::io::Result<()> {
-                unreachable!()
+                Err(std::io::ErrorKind::Unsupported.into())
             }
         }
         let cfg = Config {
@@ -1209,8 +1238,24 @@ mod trainer_contract {
         let actor = [0.7, -0.1];
         let critic = [0.7, -0.1, 0.5];
         assert_eq!(
-            backend.act_asymmetric(&mut Rng::new(5), &actor, &critic),
-            loaded.act_asymmetric(&mut Rng::new(5), &actor, &critic)
+            crate::backend::ActBatchOut::sample(
+                &mut backend,
+                &mut Rng::new(5),
+                crate::env::ObsBatch {
+                    actor: &actor,
+                    critic: Some(&critic),
+                    batch_size: 1
+                }
+            ),
+            crate::backend::ActBatchOut::sample(
+                &mut loaded,
+                &mut Rng::new(5),
+                crate::env::ObsBatch {
+                    actor: &actor,
+                    critic: Some(&critic),
+                    batch_size: 1
+                }
+            )
         );
         assert_eq!(backend.value(&critic), loaded.value(&critic));
         assert_eq!(

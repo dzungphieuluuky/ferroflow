@@ -337,7 +337,19 @@ fn bench_w2(cfg: &BTreeMap<String, String>, seed: u64, reps: usize) -> (f64, Vec
     let mut rng = Rng::new(seed);
     let mut be = StdBackend::new(&mut rng, 17, 6, vec![1.0; 6]);
     let obs: Vec<f32> = (0..mb * 17).map(|_| rng.uniform(-1.0, 1.0)).collect();
-    let (act, lp, val) = be.act_batch(&mut rng, &obs, mb);
+    let ferroflow::backend::ActBatchOut {
+        actions: act,
+        logp: lp,
+        values: val,
+    } = ferroflow::backend::ActBatchOut::sample(
+        &mut be,
+        &mut rng,
+        ferroflow::env::ObsBatch {
+            actor: &obs,
+            critic: None,
+            batch_size: mb,
+        },
+    );
     let adv: Vec<f32> = (0..mb).map(|_| rng.uniform(-1.0, 1.0)).collect();
     let ret: Vec<f32> = (0..mb).map(|_| rng.uniform(-1.0, 1.0)).collect();
     let batch = PpoBatch {

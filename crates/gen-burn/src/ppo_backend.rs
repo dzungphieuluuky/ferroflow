@@ -8,28 +8,17 @@ use burn::{
     optim::{AdamConfig, GradientsParams, ModuleOptimizer},
     prelude::*,
 };
+use ferroflow::backend::{ActBatchOut, HealthMode};
 use ferroflow::{
     backend::{OnPolicyUpdate, PolicyBackend, PpoBatch, StdBackend, UpdateParams, UpdateStats},
     env::Rng,
     mlp::Net,
 };
-use std::{cell::RefCell, io, path::Path};
+use std::{io, path::Path};
 
-/// Pre-step L2 norms, actor objective and weighted critic objective.
-/// For FPO++ the ratio is a CFM surrogate, not an action likelihood.
-#[derive(Debug, Clone, Copy)]
-pub struct UpdateHealth {
-    pub actor: f32,
-    pub critic: f32,
-    pub actor_grad: f32,
-    pub critic_grad: f32,
-    pub actor_norm: f32,
-    pub critic_norm: f32,
-    pub outside_clip: f32,
-    pub entropy: Option<f32>,
-    pub kl: Option<f32>,
-}
-impl UpdateHealth {
+pub use ferroflow::backend::UpdateHealth;
+pub(crate) struct Measurements;
+impl Measurements {
     /// Accumulate squared L2 norms of layer parameters and gradients as lazy device scalars.
     pub(crate) fn layer_norm_sqs(
         layers: &[Linear],
@@ -70,7 +59,7 @@ impl UpdateHealth {
         vf: Tensor<1>,
         ratio: Tensor<2>,
         clip: f32,
-    ) -> Self {
+    ) -> UpdateHealth {
         let device = pg.device();
         let (actor_p2, actor_g2) = Self::layer_norm_sqs(actor, g, &device);
         let (critic_p2, critic_g2) = critic.norm_sqs(g, &device);
@@ -100,7 +89,7 @@ impl UpdateHealth {
         let actor_grad = packed[1].sqrt();
         let critic_norm = packed[2].sqrt();
         let critic_grad = packed[3].sqrt();
-        let report = Self {
+        let report = UpdateHealth {
             actor: packed[4],
             critic: packed[5],
             actor_norm,
@@ -146,16 +135,16 @@ pub struct BurnPpoBackend {
     critic_obs_dim: usize,
     act_dim: usize,
     act_bound: Vec<f32>,
-    rollout: RefCell<StdBackend>,
-    dirty: std::cell::Cell<bool>,
-    record_health: bool,
-    health: RefCell<Vec<UpdateHealth>>,
+    rollout: StdBackend,
+    snapshot_current: bool,
+    mode: HealthMode,
+    health: Vec<UpdateHealth>,
     /// Reusable host staging buffer for single-transfer minibatch H2D upload.
     stage: Vec<f32>,
 }
 impl BurnMlp {
     fn norm_sqs(&self, g: &GradientsParams, d: &Device) -> (Tensor<1>, Tensor<1>) {
-        let (mut ps, mut gs) = UpdateHealth::layer_norm_sqs(&self.layers, g, d);
+        let (mut ps, mut gs) = Measurements::layer_norm_sqs(&self.layers, g, d);
         for p in self.affine() {
             ps = ps + p.val().detach().square().sum();
             gs = gs + g.get::<1>(p.id).unwrap().square().sum();
@@ -192,27 +181,38 @@ impl BurnPpoBackend {
             critic_obs_dim,
             act_dim,
             act_bound,
-            rollout: RefCell::new(rollout),
-            dirty: std::cell::Cell::new(false),
-            record_health: true,
+            rollout,
+            snapshot_current: true,
+            mode: HealthMode::Enabled,
             health: Default::default(),
             stage: Vec::new(),
         }
     }
     /// Disable per-minibatch diagnostic health readbacks so GPU updates run asynchronously without stalls.
     pub fn without_health(mut self) -> Self {
-        self.record_health = false;
+        self.mode = HealthMode::Disabled;
         self
     }
-    pub fn take_health(&self) -> Vec<UpdateHealth> {
-        self.health.take()
+    pub fn take_health(&mut self) -> Vec<UpdateHealth> {
+        std::mem::take(&mut self.health)
     }
-    fn sync_rollout(&self) {
-        if !self.dirty.replace(false) {
+    fn snapshot(&self) -> &StdBackend {
+        assert!(
+            self.snapshot_current,
+            "call sync_policy_for_rollout after updates"
+        );
+        &self.rollout
+    }
+}
+impl PolicyBackend for BurnPpoBackend {
+    fn health_mode(&self) -> HealthMode {
+        self.mode
+    }
+    fn sync_policy_for_rollout(&mut self) {
+        if self.snapshot_current {
             return;
         }
-        let mut rollout = self.rollout.borrow_mut();
-        let n = &mut rollout.net;
+        let n = &mut self.rollout.net;
         for (net, m) in [
             (&mut n.actor, &self.model.actor),
             (&mut n.critic, &self.model.critic),
@@ -221,9 +221,8 @@ impl BurnPpoBackend {
         }
         n.log_std = read(self.model.log_std.val());
         assert!(n.log_std.iter().all(|v| v.is_finite()));
+        self.snapshot_current = true;
     }
-}
-impl PolicyBackend for BurnPpoBackend {
     fn obs_dim(&self) -> usize {
         self.obs_dim
     }
@@ -236,39 +235,21 @@ impl PolicyBackend for BurnPpoBackend {
     fn act_bound(&self) -> &[f32] {
         &self.act_bound
     }
-    fn act(&self, r: &mut Rng, x: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32) {
-        self.sync_rollout();
-        self.rollout.borrow().act(r, x)
-    }
-    fn act_asymmetric(&self, r: &mut Rng, x: &[f32], cx: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32) {
-        self.sync_rollout();
-        self.rollout.borrow().act_asymmetric(r, x, cx)
-    }
-    fn act_batch(&self, r: &mut Rng, x: &[f32], b: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        self.sync_rollout();
-        self.rollout.borrow().act_batch(r, x, b)
-    }
-    fn act_batch_asymmetric(
-        &self,
-        r: &mut Rng,
-        x: &[f32],
-        cx: &[f32],
-        b: usize,
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        self.sync_rollout();
-        self.rollout.borrow().act_batch_asymmetric(r, x, cx, b)
+    fn act_batch(&mut self, r: &mut Rng, obs: ferroflow::env::ObsBatch<'_>, out: &mut ActBatchOut) {
+        assert!(
+            self.snapshot_current,
+            "call sync_policy_for_rollout after updates"
+        );
+        self.rollout.act_batch(r, obs, out);
     }
     fn value(&self, x: &[f32]) -> f32 {
-        self.sync_rollout();
-        self.rollout.borrow().value(x)
+        self.snapshot().value(x)
     }
     fn value_batch(&self, x: &[f32], b: usize) -> Vec<f32> {
-        self.sync_rollout();
-        self.rollout.borrow().value_batch(x, b)
+        self.snapshot().value_batch(x, b)
     }
     fn log_std_mean(&self) -> f32 {
-        self.sync_rollout();
-        self.rollout.borrow().log_std_mean()
+        self.snapshot().log_std_mean()
     }
     fn observe(
         &mut self,
@@ -276,27 +257,31 @@ impl PolicyBackend for BurnPpoBackend {
         enabled: bool,
         out: ferroflow::env::ObsMut<'_>,
     ) {
-        self.rollout.get_mut().observe(raw, enabled, out);
+        self.rollout.observe(raw, enabled, out);
     }
     fn inputs<'a>(
         &self,
         actor: &'a [f32],
         critic: &'a [f32],
     ) -> (std::borrow::Cow<'a, [f32]>, std::borrow::Cow<'a, [f32]>) {
-        self.rollout.borrow().inputs(actor, critic)
+        self.rollout.inputs(actor, critic)
     }
-    fn save_checkpoint(&self, path: &Path) -> io::Result<()> {
-        self.sync_rollout();
-        ferroflow::checkpoint::save(&self.rollout.borrow().net, &Default::default(), path)
+    fn save_checkpoint(&mut self, path: &Path) -> io::Result<()> {
+        self.sync_policy_for_rollout();
+        ferroflow::checkpoint::save(&self.rollout.net, &Default::default(), path)
     }
     fn load_checkpoint(&mut self, path: &Path) -> io::Result<()> {
-        let loaded = self.rollout.borrow().read_checkpoint(path)?;
+        let loaded = self.rollout.read_checkpoint(path)?;
         let mut replacement = Self::new(loaded, &self.device);
-        replacement.record_health = self.record_health;
+        replacement.mode = self.mode;
         *self = replacement;
         Ok(())
     }
-    fn ppo_update_prepared(&mut self, batch: &PpoBatch<'_>, p: &UpdateParams) -> UpdateStats {
+    fn ppo_update_prepared(
+        &mut self,
+        batch: &PpoBatch<'_>,
+        p: &UpdateParams,
+    ) -> Option<UpdateStats> {
         let (b, od, a, d) = (
             batch.batch_size,
             self.obs_dim(),
@@ -376,7 +361,8 @@ impl PolicyBackend for BurnPpoBackend {
         // stay in ONE unbroken burn-fusion/GPU stream before any optional host readback.
         let id = self.model.log_std.id;
         let grad = g.remove::<1>(id).unwrap();
-        let (actor_p2, actor_g2, critic_p2, critic_g2, ls_g2) = if self.record_health {
+        let (actor_p2, actor_g2, critic_p2, critic_g2, ls_g2) = if self.mode == HealthMode::Enabled
+        {
             let (ap2, ag2) = self.model.actor.norm_sqs(&g, d);
             let (cp2, cg2) = self.model.critic.norm_sqs(&g, d);
             (Some(ap2), ag2, Some(cp2), cg2, grad.clone().square().sum())
@@ -440,16 +426,10 @@ impl PolicyBackend for BurnPpoBackend {
             .log_std
             .clone()
             .map(|x| x.clamp(-4., 1.).detach().require_grad());
-        self.dirty.set(true);
+        self.snapshot_current = false;
 
-        if !self.record_health {
-            // Zero-flush fast path: skip per-minibatch GPU->CPU stalls; sync happens at rollout boundary.
-            return UpdateStats {
-                pg_loss: 0.,
-                vf_loss: 0.,
-                approx_kl: 0.,
-                entropy: 0.,
-            };
+        if self.mode == HealthMode::Disabled {
+            return None;
         }
 
         let ls_p2 = ls.detach().square().sum();
@@ -517,15 +497,15 @@ impl PolicyBackend for BurnPpoBackend {
             entropy: Some(entropy),
             kl: Some(kl),
         };
-        let mut log = self.health.borrow_mut();
+        let log = &mut self.health;
         assert!(log.len() < 65536, "drain take_health at rollout boundaries");
         log.push(report);
-        UpdateStats {
+        Some(UpdateStats {
             pg_loss,
             vf_loss,
             approx_kl: kl,
             entropy,
-        }
+        })
     }
 }
 
@@ -536,7 +516,19 @@ fn a2c_unclipped_update_keeps_gradient_when_ppo_clips() {
     let mut a2c = BurnPpoBackend::new(init(), &Device::flex());
     let mut ppo = BurnPpoBackend::new(init(), &Device::flex());
     let obs = [0.2, -0.3, 0.4];
-    let (act, mut lp, _) = a2c.act_batch(&mut Rng::new(5), &obs, 1);
+    let ferroflow::backend::ActBatchOut {
+        actions: act,
+        logp: mut lp,
+        values: _,
+    } = ferroflow::backend::ActBatchOut::sample(
+        &mut a2c,
+        &mut Rng::new(5),
+        ferroflow::env::ObsBatch {
+            actor: &obs,
+            critic: None,
+            batch_size: 1,
+        },
+    );
     lp[0] -= 100.;
     let batch = PpoBatch {
         batch_size: 1,
@@ -555,21 +547,23 @@ fn a2c_unclipped_update_keeps_gradient_when_ppo_clips() {
         ent_coef: 0.,
         max_grad_norm: 0.,
     };
-    let a = a2c.ppo_update(
-        &batch,
-        &UpdateParams {
-            update: OnPolicyUpdate::A2c(Default::default()),
-            ..params
-        },
-    );
-    let b = ppo.ppo_update(&batch, &params);
+    let a = a2c
+        .ppo_update(
+            &batch,
+            &UpdateParams {
+                update: OnPolicyUpdate::A2c(Default::default()),
+                ..params
+            },
+        )
+        .unwrap();
+    let b = ppo.ppo_update(&batch, &params).unwrap();
     assert!(a.pg_loss.is_finite() && b.pg_loss.is_finite());
-    a2c.sync_rollout();
-    ppo.sync_rollout();
-    let distance = a2c.rollout.borrow().net.actor.layers[0]
+    a2c.sync_policy_for_rollout();
+    ppo.sync_policy_for_rollout();
+    let distance = a2c.rollout.net.actor.layers[0]
         .w
         .iter()
-        .zip(&ppo.rollout.borrow().net.actor.layers[0].w)
+        .zip(&ppo.rollout.net.actor.layers[0].w)
         .map(|(x, y)| (x - y).abs())
         .sum::<f32>();
     assert!(distance > 1e-8, "A2C should update when PPO is clipped");
@@ -583,7 +577,19 @@ fn gaussian_updates_match_native() {
         let mut native = init();
         let mut burn = BurnPpoBackend::new(init(), &Device::flex());
         let obs = [0.3, 0.2, -0.5, 1., 0.6, 0.8, -0.9, 0.1, 0.3];
-        let (act, mut lp, _) = native.act_batch(&mut Rng::new(2), &obs, 3);
+        let ferroflow::backend::ActBatchOut {
+            actions: act,
+            logp: mut lp,
+            values: _,
+        } = ferroflow::backend::ActBatchOut::sample(
+            &mut native,
+            &mut Rng::new(2),
+            ferroflow::env::ObsBatch {
+                actor: &obs,
+                critic: None,
+                batch_size: 3,
+            },
+        );
         lp[0] -= 0.7;
         lp[1] += 0.5;
         let batch = PpoBatch {
@@ -608,8 +614,9 @@ fn gaussian_updates_match_native() {
             max_grad_norm: 0.05,
         };
         for _ in 0..4 {
-            let n = native.ppo_update(&batch, &params);
-            let b = burn.ppo_update(&batch, &params);
+            let n = native.ppo_update(&batch, &params).unwrap();
+            let b = burn.ppo_update(&batch, &params).unwrap();
+            burn.sync_policy_for_rollout();
             for (a, b) in [
                 (n.pg_loss, b.pg_loss),
                 (n.vf_loss, b.vf_loss),
@@ -619,8 +626,7 @@ fn gaussian_updates_match_native() {
             ] {
                 assert!((a - b).abs() < 1e-4, "{a} vs {b}");
             }
-            burn.sync_rollout();
-            let burn_rollout = burn.rollout.borrow();
+            let burn_rollout = &burn.rollout;
             for (a, b) in native.net.log_std.iter().zip(&burn_rollout.net.log_std) {
                 assert!((a - b).abs() < 1e-4, "log_std {a} vs {b}");
             }
@@ -672,10 +678,34 @@ fn normalized_raw_inputs_match_native_after_update() {
         true,
         ObsMut::actor_only(&mut prepared),
     );
-    let (act, lp, val) = native.act_batch(&mut Rng::new(2), &prepared, 2);
+    let ferroflow::backend::ActBatchOut {
+        actions: act,
+        logp: lp,
+        values: val,
+    } = ferroflow::backend::ActBatchOut::sample(
+        &mut native,
+        &mut Rng::new(2),
+        ferroflow::env::ObsBatch {
+            actor: &prepared,
+            critic: None,
+            batch_size: 2,
+        },
+    );
     assert_eq!(
-        burn.act_batch(&mut Rng::new(2), &raw, 2),
-        (act.clone(), lp.clone(), val.clone())
+        ferroflow::backend::ActBatchOut::sample(
+            &mut burn,
+            &mut Rng::new(2),
+            ferroflow::env::ObsBatch {
+                actor: &raw,
+                critic: None,
+                batch_size: 2
+            }
+        ),
+        ActBatchOut {
+            actions: act.clone(),
+            logp: lp.clone(),
+            values: val.clone()
+        }
     );
     let batch = PpoBatch {
         batch_size: 2,
@@ -694,7 +724,7 @@ fn normalized_raw_inputs_match_native_after_update() {
         ent_coef: 0.,
         max_grad_norm: 0.5,
     };
-    let b = burn.ppo_update(&batch, &params);
+    let b = burn.ppo_update(&batch, &params).unwrap();
     let path = std::env::temp_dir().join(format!("ffck-burn-{}", std::process::id()));
     burn.save_checkpoint(&path).unwrap();
     let mut restored = BurnPpoBackend::new(
@@ -708,20 +738,38 @@ fn normalized_raw_inputs_match_native_after_update() {
     assert_eq!(burn.model.actor.weights(), restored.model.actor.weights());
     assert_eq!(burn.model.critic.weights(), restored.model.critic.weights());
     assert_eq!(cpu.net.actor.weights(), restored.model.actor.weights());
-    assert_eq!(cpu.net.obs_norm, burn.rollout.borrow().net.obs_norm);
+    assert_eq!(cpu.net.obs_norm, burn.rollout.net.obs_norm);
     assert_eq!(
-        restored.act_batch(&mut Rng::new(9), &raw, 2),
-        burn.act_batch(&mut Rng::new(9), &raw, 2)
+        ferroflow::backend::ActBatchOut::sample(
+            &mut restored,
+            &mut Rng::new(9),
+            ferroflow::env::ObsBatch {
+                actor: &raw,
+                critic: None,
+                batch_size: 2
+            }
+        ),
+        ferroflow::backend::ActBatchOut::sample(
+            &mut burn,
+            &mut Rng::new(9),
+            ferroflow::env::ObsBatch {
+                actor: &raw,
+                critic: None,
+                batch_size: 2
+            }
+        )
     );
     assert_eq!(restored.value_batch(&raw, 2), cpu.value_batch(&raw, 2));
-    let n = native.ppo_update(
-        &PpoBatch {
-            obs: &prepared,
-            critic_obs: &prepared,
-            ..batch
-        },
-        &params,
-    );
+    let n = native
+        .ppo_update(
+            &PpoBatch {
+                obs: &prepared,
+                critic_obs: &prepared,
+                ..batch
+            },
+            &params,
+        )
+        .unwrap();
     assert!((n.vf_loss - b.vf_loss).abs() < 1e-4);
     for (x, y) in burn
         .value_batch(&raw, 2)
@@ -729,5 +777,44 @@ fn normalized_raw_inputs_match_native_after_update() {
         .zip(native.value_batch(&prepared, 2))
     {
         assert!((x - y).abs() < 1e-4);
+    }
+}
+
+#[cfg(all(test, feature = "cpu"))]
+#[test]
+fn disabled_health_rejects_both_kl_controls() {
+    use ferroflow::{env::Pendulum, ppo};
+    for (target_kl, desired_kl) in [(Some(0.01), None), (None, Some(0.01)), (None, None)] {
+        let cfg = ppo::Config {
+            total_steps: 2,
+            rollout_steps: 2,
+            update: ferroflow::backend::PpoHyperparams {
+                epochs: 1,
+                minibatch: 2,
+                target_kl,
+                desired_kl,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut rng = Rng::new(42);
+        let mut be =
+            BurnPpoBackend::new(StdBackend::new(&mut rng, 3, 1, vec![2.]), &Device::flex())
+                .without_health();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ppo::run_with_backend(&cfg, &mut Pendulum::new(20), &mut be, &mut rng)
+        }));
+        if target_kl.is_some() || desired_kl.is_some() {
+            let err = result.unwrap_err();
+            let msg = err
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+                .unwrap();
+            assert!(msg.contains("require enabled update health"), "{msg}");
+        } else {
+            result.unwrap();
+            assert!(be.take_health().is_empty());
+        }
     }
 }

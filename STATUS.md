@@ -490,3 +490,25 @@ cargo test -p ferroflow-runtime --features diffusion
 cargo tree -p ferroflow-runtime
 ```
 Correctness only. No standalone training, GPU, sanitizer or throughput runs. Roll back with `git revert <PE-77-commit>` and use the pre-upgrade checkpoints.
+
+### PE-78 — Execution and residency (EXP-072 accepted)
+
+Bprev 7bd7b08f7adc3756fb11e092520208b9135de97d. W2/W3/W4 CPU. Explicit rollout snapshots and optional metrics should keep PPO decisions tied to actual measurements. Both KL controls now reject disabled health before collection. Burn FPO++ shares its gradient path between host and resident updates. The 64 MiB cache limit still triggers host fallback. Each resident minibatch receives indices and normalized advantages. The frozen losses and other rollout tensors remain on device.
+
+The previous Burn runner uploaded and read back each Euler tick by inspection. Target and observed counts were one input and one output per equal-step batch at K = 1, 4, 17 with two rows, within 1e-5 of native output. These are Flex API counts. The first tick performs the integration, so cancellation can suppress delivery but cannot recover that compute. Mixed step counts and other sampling rules retain single-step evaluation. Host and resident health, gradients and parameters agreed within 1e-5 in 16 Flex cases.
+
+AMD Ryzen 7 PRO 7840U, Linux 7.0.0-48-generic x86_64, rustc 1.100.1. Passed 138 workspace tests and 56 optional test runs. Logs in `artifacts/runs/pe78/{workspace,verified}.log`. Reproduce with
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+export MUJOCO_DOWNLOAD_DIR="$PWD/.mujoco-dl" LD_LIBRARY_PATH="$PWD/.mujoco-dl/mujoco-3.17.0/lib"
+cargo clippy -p gen-burn --features rl,cpu --all-targets -- -D warnings
+cargo test -p gen-burn --features rl,cpu
+cargo test -p ferroflow --features mujoco --example w7_ppo
+cargo test -p ferroflow-runtime --features diffusion
+cargo tree -p ferroflow-runtime
+```
+
+Correctness only. No standalone training, hardware GPU profiling, sanitizer or throughput runs. Roll back with `git revert <PE-78-commit>`.

@@ -102,6 +102,39 @@ pub struct UpdateStats {
     pub approx_kl: f32,
 }
 
+/// Pre-step L2 norms, actor objective and weighted critic objective.
+/// For FPO++ the ratio is a CFM surrogate, not an action likelihood.
+#[derive(Debug, Clone, Copy)]
+pub struct UpdateHealth {
+    pub actor: f32,
+    pub critic: f32,
+    pub actor_grad: f32,
+    pub critic_grad: f32,
+    pub actor_norm: f32,
+    pub critic_norm: f32,
+    pub outside_clip: f32,
+    pub entropy: Option<f32>,
+    pub kl: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HealthMode {
+    Enabled,
+    Disabled,
+}
+#[derive(Default, Debug, PartialEq)]
+pub struct ActBatchOut {
+    pub actions: Vec<f32>,
+    pub logp: Vec<f32>,
+    pub values: Vec<f32>,
+}
+impl ActBatchOut {
+    pub fn sample(backend: &mut impl PolicyBackend, rng: &mut Rng, obs: ObsBatch<'_>) -> Self {
+        let mut out = Self::default();
+        backend.act_batch(rng, obs, &mut out);
+        out
+    }
+}
 pub trait PolicyBackend {
     fn obs_dim(&self) -> usize;
     fn critic_obs_dim(&self) -> usize {
@@ -109,30 +142,15 @@ pub trait PolicyBackend {
     }
     fn act_dim(&self) -> usize;
     fn act_bound(&self) -> &[f32];
-    fn act(&self, rng: &mut Rng, obs: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32);
-    fn act_asymmetric(
-        &self,
-        rng: &mut Rng,
-        obs: &[f32],
-        _critic_obs: &[f32],
-    ) -> (Vec<f32>, f32, Vec<f32>, f32) {
-        self.act(rng, obs)
+    fn sync_policy_for_rollout(&mut self) {}
+    fn health_mode(&self) -> HealthMode {
+        HealthMode::Enabled
     }
-    fn act_batch(&self, rng: &mut Rng, obs: &[f32], batch: usize)
-        -> (Vec<f32>, Vec<f32>, Vec<f32>);
-    fn act_batch_asymmetric(
-        &self,
-        rng: &mut Rng,
-        obs: &[f32],
-        _critic_obs: &[f32],
-        batch: usize,
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        self.act_batch(rng, obs, batch)
-    }
+    fn act_batch(&mut self, rng: &mut Rng, obs: ObsBatch<'_>, out: &mut ActBatchOut);
     fn value(&self, obs: &[f32]) -> f32;
     fn value_batch(&self, obs: &[f32], batch: usize) -> Vec<f32>;
     /// Raw external batches use the current moments. Rollouts retain their collection-time inputs.
-    fn ppo_update(&mut self, batch: &PpoBatch<'_>, params: &UpdateParams) -> UpdateStats {
+    fn ppo_update(&mut self, batch: &PpoBatch<'_>, params: &UpdateParams) -> Option<UpdateStats> {
         let (obs, critic_obs) = self.inputs(batch.obs, batch.critic_obs);
         self.ppo_update_prepared(
             &PpoBatch {
@@ -143,7 +161,11 @@ pub trait PolicyBackend {
             params,
         )
     }
-    fn ppo_update_prepared(&mut self, batch: &PpoBatch<'_>, params: &UpdateParams) -> UpdateStats;
+    fn ppo_update_prepared(
+        &mut self,
+        batch: &PpoBatch<'_>,
+        params: &UpdateParams,
+    ) -> Option<UpdateStats>;
     fn inputs<'a>(&self, actor: &'a [f32], critic: &'a [f32]) -> (Cow<'a, [f32]>, Cow<'a, [f32]>) {
         (actor.into(), critic.into())
     }
@@ -158,7 +180,7 @@ pub trait PolicyBackend {
             out.critic.unwrap().copy_from_slice(co);
         }
     }
-    fn save_checkpoint(&self, path: &Path) -> io::Result<()>;
+    fn save_checkpoint(&mut self, path: &Path) -> io::Result<()>;
     fn load_checkpoint(&mut self, path: &Path) -> io::Result<()>;
 }
 
@@ -329,38 +351,14 @@ impl PolicyBackend for StdBackend {
         &self.net.act_bound
     }
 
-    fn act(&self, rng: &mut Rng, obs: &[f32]) -> (Vec<f32>, f32, Vec<f32>, f32) {
-        self.net.act(rng, obs)
+    fn act_batch(&mut self, rng: &mut Rng, obs: ObsBatch<'_>, out: &mut ActBatchOut) {
+        (out.actions, out.logp, out.values) = self.net.act_batch_asymmetric(
+            rng,
+            obs.actor,
+            obs.critic.unwrap_or(obs.actor),
+            obs.batch_size,
+        );
     }
-
-    fn act_asymmetric(
-        &self,
-        rng: &mut Rng,
-        obs: &[f32],
-        critic_obs: &[f32],
-    ) -> (Vec<f32>, f32, Vec<f32>, f32) {
-        self.net.act_asymmetric(rng, obs, critic_obs)
-    }
-
-    fn act_batch(
-        &self,
-        rng: &mut Rng,
-        obs: &[f32],
-        batch: usize,
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        self.net.act_batch(rng, obs, batch)
-    }
-
-    fn act_batch_asymmetric(
-        &self,
-        rng: &mut Rng,
-        obs: &[f32],
-        critic_obs: &[f32],
-        batch: usize,
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        self.net.act_batch_asymmetric(rng, obs, critic_obs, batch)
-    }
-
     fn value(&self, obs: &[f32]) -> f32 {
         self.net.value_only(obs)
     }
@@ -370,7 +368,11 @@ impl PolicyBackend for StdBackend {
             .critic
             .forward_eval(&self.net.critic_input(obs), batch)
     }
-    fn ppo_update_prepared(&mut self, batch: &PpoBatch<'_>, params: &UpdateParams) -> UpdateStats {
+    fn ppo_update_prepared(
+        &mut self,
+        batch: &PpoBatch<'_>,
+        params: &UpdateParams,
+    ) -> Option<UpdateStats> {
         let b = batch.batch_size;
         let ad = self.act_dim();
         // `clip_adam_zero` zeroes gradients at the end of every update; keep initial state clean.
@@ -491,12 +493,12 @@ impl PolicyBackend for StdBackend {
         self.optimizer
             .step_policy(&mut self.net, params.lr, params.max_grad_norm);
 
-        UpdateStats {
+        Some(UpdateStats {
             pg_loss: pg_loss_sum / b as f32,
             vf_loss: vf_loss_sum / b as f32,
             entropy,
             approx_kl: approx_kl_sum / b as f32,
-        }
+        })
     }
 
     fn log_std_mean(&self) -> f32 {
@@ -529,7 +531,7 @@ impl PolicyBackend for StdBackend {
             );
         }
     }
-    fn save_checkpoint(&self, path: &Path) -> io::Result<()> {
+    fn save_checkpoint(&mut self, path: &Path) -> io::Result<()> {
         crate::checkpoint::save(&self.net, &self.optimizer, path)
     }
 
@@ -557,7 +559,19 @@ mod ppo_scratch_tests {
         let mut addresses = None;
         for (i, b) in [64, 17, 256, 9].into_iter().enumerate() {
             let obs: Vec<f32> = (0..b * 17).map(|_| rng.uniform(-1., 1.)).collect();
-            let (actions, logp, val) = backend.act_batch(&mut rng, &obs, b);
+            let crate::backend::ActBatchOut {
+                actions,
+                logp,
+                values: val,
+            } = crate::backend::ActBatchOut::sample(
+                &mut backend,
+                &mut rng,
+                crate::env::ObsBatch {
+                    actor: &obs,
+                    critic: None,
+                    batch_size: b,
+                },
+            );
             let adv = vec![1.; b];
             let batch = PpoBatch {
                 batch_size: b,
@@ -569,7 +583,7 @@ mod ppo_scratch_tests {
                 adv: &adv,
                 ret: &val,
             };
-            let stats = backend.ppo_update(&batch, &params);
+            let stats = backend.ppo_update(&batch, &params).unwrap();
             assert!(stats.approx_kl.is_finite());
             let sc = backend.ppo_scratch.as_ref().unwrap();
             assert!(sc.fits(&backend.net, b));
@@ -598,26 +612,40 @@ mod ppo_scratch_tests {
 fn extreme_ppo_ratio() {
     let mut rng = Rng::new(11);
     let mut backend = StdBackend::new(&mut rng, 1, 1, vec![1.]);
-    let (act, logp, val) = backend.act_batch(&mut rng, &[0.], 1);
-    let stats = backend.ppo_update(
-        &PpoBatch {
+    let crate::backend::ActBatchOut {
+        actions: act,
+        logp,
+        values: val,
+    } = crate::backend::ActBatchOut::sample(
+        &mut backend,
+        &mut rng,
+        crate::env::ObsBatch {
+            actor: &[0.],
+            critic: None,
             batch_size: 1,
-            obs: &[0.],
-            critic_obs: &[0.],
-            act: &act,
-            old_logp: &[logp[0] - 100.],
-            old_val: &val,
-            adv: &[1.],
-            ret: &val,
-        },
-        &UpdateParams {
-            update: OnPolicyUpdate::Ppo(Default::default()),
-            lr: 1e-4,
-            vf_coef: 0.5,
-            ent_coef: 0.,
-            max_grad_norm: 0.5,
         },
     );
+    let stats = backend
+        .ppo_update(
+            &PpoBatch {
+                batch_size: 1,
+                obs: &[0.],
+                critic_obs: &[0.],
+                act: &act,
+                old_logp: &[logp[0] - 100.],
+                old_val: &val,
+                adv: &[1.],
+                ret: &val,
+            },
+            &UpdateParams {
+                update: OnPolicyUpdate::Ppo(Default::default()),
+                lr: 1e-4,
+                vf_coef: 0.5,
+                ent_coef: 0.,
+                max_grad_norm: 0.5,
+            },
+        )
+        .unwrap();
     assert_eq!(stats.pg_loss, -1.2);
     assert!(stats.approx_kl.is_finite());
     assert!(
@@ -689,11 +717,24 @@ fn raw_observations_roundtrip_with_updated_moments() {
     let mut loaded = StdBackend::new(&mut rng, 2, 1, vec![1.]);
     loaded.load_checkpoint(&path).unwrap();
     std::fs::remove_file(path).unwrap();
-    for backend in [&policy, &loaded] {
-        assert_eq!(backend.act(&mut Rng::new(44), &raw), expected);
+    let sample = |backend: &mut StdBackend, seed| {
+        ActBatchOut::sample(
+            backend,
+            &mut Rng::new(seed),
+            ObsBatch {
+                actor: &raw,
+                critic: None,
+                batch_size: 1,
+            },
+        )
+    };
+    for backend in [&mut policy, &mut loaded] {
+        let got = sample(backend, 44);
+        assert_eq!(got.logp, [expected.1]);
+        assert_eq!(got.values, [expected.3]);
+        assert_eq!(got.actions, expected.0);
         assert_eq!(backend.value(&raw), expected.3);
         assert_eq!(backend.value_batch(&raw, 1), [expected.3]);
-        assert_eq!(backend.act_batch(&mut Rng::new(44), &raw, 1).0, expected.0);
     }
     let batch = PpoBatch {
         batch_size: 1,
@@ -713,7 +754,7 @@ fn raw_observations_roundtrip_with_updated_moments() {
         max_grad_norm: 0.5,
     };
     let normalized = policy.net.actor_input(&raw).into_owned();
-    let stats = policy.ppo_update(&batch, &params);
+    let stats = policy.ppo_update(&batch, &params).unwrap();
     assert_eq!(stats.vf_loss, 0.);
     assert_eq!(stats.approx_kl, 0.);
     loaded.ppo_update_prepared(
@@ -735,9 +776,6 @@ fn raw_observations_roundtrip_with_updated_moments() {
             ObsMut::actor_only(&mut [0.; 2]),
         );
     }
-    assert_eq!(
-        policy.act(&mut Rng::new(8), &raw),
-        loaded.act(&mut Rng::new(8), &raw)
-    );
+    assert_eq!(sample(&mut policy, 8), sample(&mut loaded, 8));
     assert_eq!(loaded.net.obs_norm.unwrap().count, 4.0001);
 }

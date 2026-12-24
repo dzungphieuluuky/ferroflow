@@ -1,14 +1,17 @@
 //! Optional FPO++ backend: native RNG and environment orchestration, Burn
 //! forward/backward, joint gradient clipping and persistent Adam on device.
 use crate::BurnMlp;
-use crate::{fpo_pp_loss, FlowMlp, GenerativePolicy};
+use crate::{FlowMlp, GenerativePolicy};
 use burn::{
     nn::Linear,
     optim::{AdamConfig, GradientsParams, ModuleOptimizer},
     prelude::*,
 };
 use ferroflow::{
-    fpo::{FpoBackend, FpoBatch, FpoPpConfig as Config, FpoPpParams, FpoSamples, VelocityNet},
+    fpo::{
+        FpoBackend, FpoBatch, FpoPpConfig as Config, FpoPpParams, FpoRolloutBatch, FpoSamples,
+        FpoUpdateCfg, FpoUpdateStats, VelocityNet,
+    },
     mlp::{Activation, Net},
 };
 use ferroflow_runtime::FlowInferencePolicy;
@@ -45,7 +48,7 @@ fn cfm_inputs(
     od: usize,
     ad: usize,
     d: &Device,
-) -> (Tensor<2>, Tensor<3>) {
+) -> (Tensor<2>, Tensor<3>, Tensor<2>) {
     let b = s.batch_size;
     let m = cfg.num_mc;
     assert!(b > 0 && m > 0);
@@ -54,13 +57,14 @@ fn cfm_inputs(
     let t = upload(s.times, [b, m, 1], d);
     let target = act - eps.clone();
     let path = eps + t.clone() * target.clone();
-    let obs = upload(s.observations, [b, 1, od], d) * Tensor::ones([b, m, 1], d);
+    let observations = upload(s.observations, [b, od], d);
+    let obs = observations.clone().reshape([b, 1, od]) * Tensor::ones([b, m, 1], d);
     let packed = actor.pack_input(
         path.reshape([b * m, 1, ad]),
         t.reshape([b * m]),
         &obs.reshape([b * m, od]),
     );
-    (packed, target)
+    (packed, target, observations)
 }
 
 fn cfm_prediction(
@@ -71,7 +75,7 @@ fn cfm_prediction(
     ad: usize,
     d: &Device,
 ) -> (Tensor<3>, Tensor<3>) {
-    let (packed, target) = cfm_inputs(actor, cfg, s, od, ad, d);
+    let (packed, target, _) = cfm_inputs(actor, cfg, s, od, ad, d);
     (
         actor
             .forward(packed)
@@ -173,8 +177,7 @@ pub struct BurnFpoBackend {
     batched_rollout: bool,
     inference: Option<ActorCritic>,
     resident_updates: bool,
-    resident: Option<ResidentRollout>,
-    health: Option<std::cell::RefCell<Vec<crate::UpdateHealth>>>,
+    health: Option<Vec<crate::UpdateHealth>>,
 }
 impl BurnFpoBackend {
     pub fn new(cfg: &Config, velocity: VelocityNet, critic: Net, device: &Device) -> Self {
@@ -207,24 +210,19 @@ impl BurnFpoBackend {
             batched_rollout: false,
             inference: None,
             resident_updates: false,
-            resident: None,
             health: None,
         }
     }
     /// Experimental rollout-only optimization; optimizer semantics are unchanged.
     pub fn with_batched_rollout(mut self) -> Self {
         self.batched_rollout = true;
+        self.inference = Some(self.model.valid());
         self
     }
     /// Experimental bounded resident input cache, including Stage A rollout batching.
     pub fn with_resident_updates(mut self) -> Self {
-        assert!(
-            self.health.is_none(),
-            "resident updates cannot collect host health diagnostics"
-        );
-        self.batched_rollout = true;
         self.resident_updates = true;
-        self
+        self.with_batched_rollout()
     }
     pub fn actor_snapshot(&self) -> FlowInferencePolicy {
         let mut actor = self.model.actor.valid().to_ffif();
@@ -247,16 +245,13 @@ impl BurnFpoBackend {
             })
     }
     fn indexed_gradients(
-        &self,
+        &mut self,
+        cached: &ResidentRollout,
         cfg: &Config,
         indices: &[usize],
         advantages: &[f32],
     ) -> GradientsParams {
-        let cached = self
-            .resident
-            .as_ref()
-            .expect("prepare resident rollout before indexed update");
-        let [n, m, width] = cached.packed.dims();
+        let [n, m, _] = cached.packed.dims();
         let b = indices.len();
         assert!(b > 0 && m == cfg.num_mc && advantages.len() == b);
         assert!(indices.iter().all(|&i| i < n));
@@ -271,12 +266,43 @@ impl BurnFpoBackend {
             &self.train_device,
         );
         let mb = cached.select(indices);
+        self.batch_gradients(cfg, mb, advantages)
+    }
+    /// Collect diagnostics for the most recent rollout.
+    pub fn with_health(mut self) -> Self {
+        self.health = Some(Vec::new());
+        self
+    }
+    pub fn health(&self) -> Option<&[crate::UpdateHealth]> {
+        self.health.as_deref()
+    }
+    fn gradients(&mut self, cfg: &Config, batch: FpoBatch<'_>) -> GradientsParams {
+        let b = batch.samples.batch_size;
+        let d = &self.train_device;
+        let (packed, target, observations) =
+            cfm_inputs(&self.model.actor, cfg, batch.samples, self.od, self.ad, d);
+        let mb = ResidentRollout {
+            packed: packed.reshape([b, cfg.num_mc, self.od + self.ad + 8]),
+            target,
+            observations,
+            old_losses: upload(batch.old_losses, [b, cfg.num_mc], d),
+            returns: upload(batch.returns, [b, 1], d),
+        };
+        self.batch_gradients(cfg, mb, batch.advantages)
+    }
+    fn batch_gradients(
+        &mut self,
+        cfg: &Config,
+        mb: ResidentRollout,
+        advantages: &[f32],
+    ) -> GradientsParams {
+        let [b, m, width] = mb.packed.dims();
         let pred = self
             .model
             .actor
             .forward(mb.packed.reshape([b * m, width]))
             .reshape([b, m, self.ad]);
-        let actor = fpo_pp_loss(
+        let (actor, ratio) = crate::fpo_objective::loss_and_ratio(
             cfg,
             pred,
             mb.target,
@@ -285,45 +311,10 @@ impl BurnFpoBackend {
         );
         let values = self.model.critic.forward(mb.observations);
         let critic = (values - mb.returns).square().mean() * (0.5 * cfg.vf_coef);
-        let mut grads = GradientsParams::from_grads((actor + critic).backward(), &self.model);
-        clip_joint(&self.model, &mut grads, cfg.max_grad_norm);
-        grads
-    }
-    /// Enable synchronous per-minibatch diagnostics on the host update path.
-    /// Drain with `take_health` at rollout boundaries, before exceeding 65,536 entries.
-    pub fn with_health(mut self) -> Self {
-        assert!(
-            !self.resident_updates,
-            "health diagnostics require host updates"
-        );
-        self.health = Some(Default::default());
-        self
-    }
-    pub fn take_health(&self) -> Vec<crate::UpdateHealth> {
-        self.health.as_ref().expect("enable with_health").take()
-    }
-    fn gradients(&self, cfg: &Config, batch: FpoBatch<'_>) -> GradientsParams {
-        let b = batch.samples.batch_size;
-        let d = &self.train_device;
-        let (pred, target) =
-            cfm_prediction(&self.model.actor, cfg, batch.samples, self.od, self.ad, d);
-        let (actor, ratio) = crate::fpo_objective::loss_and_ratio(
-            cfg,
-            pred,
-            target,
-            upload(batch.old_losses, [b, cfg.num_mc], d),
-            upload(batch.advantages, [b], d),
-        );
-        let values = self
-            .model
-            .critic
-            .forward(upload(batch.samples.observations, [b, self.od], d));
-        let critic =
-            (values - upload(batch.returns, [b, 1], d)).square().mean() * (0.5 * cfg.vf_coef);
         let mut grads =
             GradientsParams::from_grads((actor.clone() + critic.clone()).backward(), &self.model);
-        if let Some(log) = &self.health {
-            let report = crate::UpdateHealth::measure(
+        if let Some(log) = &mut self.health {
+            let report = crate::ppo_backend::Measurements::measure(
                 &self.model.actor.layers,
                 &self.model.critic,
                 &grads,
@@ -332,8 +323,6 @@ impl BurnFpoBackend {
                 ratio,
                 cfg.clip,
             );
-            let mut log = log.borrow_mut();
-            assert!(log.len() < 65536, "drain take_health at rollout boundaries");
             log.push(report);
         }
         clip_joint(&self.model, &mut grads, cfg.max_grad_norm);
@@ -347,15 +336,6 @@ impl FpoBackend for BurnFpoBackend {
     }
     fn observe(&mut self, raw: &[f32], batch: usize, enabled: bool, out: &mut [f32]) {
         ferroflow::env::ObsNormalizer::observe(&mut self.norm, enabled, raw, batch, out);
-    }
-    fn begin_rollout(&mut self) {
-        assert!(
-            self.resident.is_none(),
-            "finish resident updates before next rollout"
-        );
-        if self.batched_rollout {
-            self.inference = Some(self.model.valid());
-        }
     }
     fn sample_and_values(
         &self,
@@ -416,9 +396,6 @@ impl FpoBackend for BurnFpoBackend {
             out[*i] = v;
         }
     }
-    fn deferred_cfm_batch_size(&self, cfg: &Config) -> Option<usize> {
-        self.batched_rollout.then(|| (4096 / cfg.num_mc).max(1))
-    }
     fn sample_from_noise(
         &self,
         observations: &[f32],
@@ -451,11 +428,46 @@ impl FpoBackend for BurnFpoBackend {
             &self.device,
         )))
     }
-    fn cfm_losses_prepared(&self, cfg: &Config, samples: FpoSamples<'_>, frozen: bool) -> Vec<f32> {
-        assert!(
-            !frozen,
-            "Burn RL backend supports cached FPO++ targets only"
-        );
+    fn update_epoch(
+        &mut self,
+        mut rollout: FpoRolloutBatch<'_>,
+        mut opts: FpoUpdateCfg<'_, Self::Mode>,
+    ) -> FpoUpdateStats<'_> {
+        if let Some(log) = &mut self.health {
+            log.clear();
+        }
+        let cfg = opts.config;
+        let lr = opts.lr;
+        let updates =
+            if let Some(cached) = self.upload_rollout(cfg, rollout.samples(), &rollout.core.ret) {
+                self.inference = None;
+                opts.for_each_minibatch(&rollout.core.adv, |ids, adv, _| {
+                    let grads = self.indexed_gradients(&cached, cfg, ids, adv);
+                    self.model = self.optimizer.step(lr as f64, self.model.clone(), grads);
+                })
+            } else {
+                let chunk = if self.batched_rollout {
+                    (4096 / cfg.num_mc).max(1)
+                } else {
+                    rollout.core.shape.envs
+                };
+                rollout.cache_old(cfg.num_mc, chunk, |samples| {
+                    self.cfm_losses_prepared(cfg, samples)
+                });
+                rollout.host_batches(opts, |batch| self.update_prepared(cfg, batch, lr))
+            };
+        if self.batched_rollout {
+            self.inference = Some(self.model.valid());
+        }
+        self.sync_device();
+        FpoUpdateStats {
+            updates,
+            health: self.health(),
+        }
+    }
+}
+impl BurnFpoBackend {
+    fn cfm_losses_prepared(&self, cfg: &Config, samples: FpoSamples<'_>) -> Vec<f32> {
         let valid;
         let actor = if let Some(model) = &self.inference {
             &model.actor
@@ -466,59 +478,59 @@ impl FpoBackend for BurnFpoBackend {
         let (pred, target) = cfm_prediction(actor, cfg, samples, self.od, self.ad, &self.device);
         read((pred - target).square().sum_dim(2) / (self.ad as f32).sqrt())
     }
-    fn freeze_old(&mut self) {
-        panic!("Burn RL backend supports cached FPO++ targets only");
-    }
-    fn synchronize(&self) {
+    fn sync_device(&self) {
         self.train_device.sync().expect("Burn training device sync");
         self.device.sync().expect("Burn inference device sync");
     }
-    fn prepare_updates(
-        &mut self,
+    fn upload_rollout(
+        &self,
         cfg: &Config,
         samples: FpoSamples<'_>,
-        old_losses: &[f32],
         returns: &[f32],
-    ) -> bool {
-        assert!(self.resident.is_none(), "resident rollout already prepared");
+    ) -> Option<ResidentRollout> {
         let b = samples.batch_size;
         let m = cfg.num_mc;
         if !self.resident_updates
             || resident_bytes(b, m, self.od, self.ad).is_none_or(|n| n > RESIDENT_BYTES_LIMIT)
         {
-            return false;
+            return None;
         }
         assert_eq!(samples.observations.len(), b * self.od);
         assert_eq!(samples.actions.len(), b * self.ad);
         assert_eq!(samples.times.len(), b * m);
         assert_eq!(samples.noise.len(), b * m * self.ad);
-        assert_eq!(old_losses.len(), b * m);
+
         assert_eq!(returns.len(), b);
-        self.inference = None;
         let d = &self.train_device;
-        let (packed, target) = cfm_inputs(&self.model.actor, cfg, samples, self.od, self.ad, d);
-        self.resident = Some(ResidentRollout {
+        let (packed, target, observations) =
+            cfm_inputs(&self.model.actor, cfg, samples, self.od, self.ad, d);
+        // Bound temporary hidden activations while keeping frozen targets on the device.
+        let mut old = Vec::new();
+        for start in (0..b).step_by((4096 / m).max(1)) {
+            let end = (start + (4096 / m).max(1)).min(b);
+            let pred = self
+                .model
+                .actor
+                .forward(packed.clone().narrow(0, start * m, (end - start) * m))
+                .reshape([end - start, m, self.ad]);
+            old.push(
+                (pred - target.clone().narrow(0, start, end - start))
+                    .square()
+                    .sum_dim(2)
+                    .reshape([end - start, m])
+                    .detach(),
+            );
+        }
+        let old_losses = Tensor::cat(old, 0) / (self.ad as f32).sqrt();
+        Some(ResidentRollout {
             packed: packed.reshape([b, m, self.od + self.ad + 8]).detach(),
             target: target.detach(),
-            observations: upload(samples.observations, [b, self.od], d).detach(),
-            old_losses: upload(old_losses, [b, m], d).detach(),
+            observations,
+            old_losses,
             returns: upload(returns, [b, 1], d).detach(),
-        });
-        true
-    }
-    fn update_indexed(&mut self, cfg: &Config, indices: &[usize], advantages: &[f32], lr: f32) {
-        self.inference = None;
-        let grads = self.indexed_gradients(cfg, indices, advantages);
-        self.model = self.optimizer.step(lr as f64, self.model.clone(), grads);
-    }
-    fn finish_updates(&mut self) {
-        self.resident = None;
+        })
     }
     fn update_prepared(&mut self, cfg: &Config, batch: FpoBatch<'_>, lr: f32) {
-        assert!(
-            self.resident.is_none(),
-            "host update while resident rollout is active"
-        );
         self.inference = None;
         let grads = self.gradients(cfg, batch);
         self.model = self.optimizer.step(lr as f64, self.model.clone(), grads);
@@ -544,15 +556,17 @@ mod tests {
     }
     #[cfg(feature = "cpu")]
     #[test]
-    #[should_panic(expected = "resident updates cannot collect host health diagnostics")]
-    fn resident_after_health_is_rejected() {
-        diagnostic_backend().with_health().with_resident_updates();
-    }
-    #[cfg(feature = "cpu")]
-    #[test]
-    #[should_panic(expected = "health diagnostics require host updates")]
-    fn health_after_resident_is_rejected() {
-        diagnostic_backend().with_resident_updates().with_health();
+    fn health_and_residency_compose() {
+        assert!(diagnostic_backend()
+            .with_health()
+            .with_resident_updates()
+            .health()
+            .is_some());
+        assert!(diagnostic_backend()
+            .with_resident_updates()
+            .with_health()
+            .health()
+            .is_some());
     }
     fn data(n: usize, salt: usize) -> Vec<f32> {
         (0..n)
@@ -615,10 +629,10 @@ mod tests {
                     surrogate,
                     ..Default::default()
                 };
-                let old = native.cfm_losses(&native_cfg, samples, false);
+                let old = native.cfm_losses(&native_cfg, samples);
                 compare(
                     &old,
-                    &burn.cfm_losses(&cfg, samples, false),
+                    &burn.cfm_losses_prepared(&cfg, samples),
                     tolerance,
                     "cfm_initial",
                 );
@@ -672,8 +686,8 @@ mod tests {
                         .sqrt();
                         assert!(norm <= max_grad_norm + 1e-6);
                     }
-                    burn.update(&cfg, batch, 0.0003);
-                    burn.synchronize();
+                    burn.update_prepared(&cfg, batch, 0.0003);
+                    burn.sync_device();
                     for (n, l) in native
                         .velocity
                         .net
@@ -728,7 +742,7 @@ mod tests {
             |vel, critic| {
                 let b = BurnFpoBackend::new(&cfg, vel, critic, device);
                 if resident {
-                    b.with_resident_updates()
+                    b.with_resident_updates().with_health()
                 } else if batched {
                     b.with_batched_rollout()
                 } else {
@@ -737,6 +751,13 @@ mod tests {
             },
             |backend, steps, updates, avg| {
                 assert!(backend.parameters_are_finite() && avg.is_finite());
+                if resident {
+                    let health = backend.health().unwrap();
+                    assert_eq!(health.len(), if steps == 0 { 0 } else { 6 });
+                    assert!(health
+                        .iter()
+                        .all(|h| h.actor_norm > 0. && h.critic_norm > 0.));
+                }
                 observations.push((steps, updates));
             },
         );
@@ -776,7 +797,7 @@ mod tests {
             let mut reference = BurnFpoBackend::new(&cfg, vel.clone(), critic.clone(), device);
             let mut candidate =
                 BurnFpoBackend::new(&cfg, vel, critic, device).with_batched_rollout();
-            candidate.begin_rollout();
+
             assert!(candidate.inference.is_some());
             let obs = data(b * od, case + 1);
             let z = data(b * ad, case + 2);
@@ -816,10 +837,10 @@ mod tests {
                 noise: &eps,
                 batch_size: b,
             };
-            let old = candidate.cfm_losses(&cfg, samples, false);
+            let old = candidate.cfm_losses_prepared(&cfg, samples);
             let mut scalar = Vec::with_capacity(b * m);
             for i in 0..b {
-                scalar.extend(reference.cfm_losses(
+                scalar.extend(reference.cfm_losses_prepared(
                     &cfg,
                     FpoSamples {
                         observations: &obs[i * od..(i + 1) * od],
@@ -828,12 +849,10 @@ mod tests {
                         noise: &eps[i * m * ad..(i + 1) * m * ad],
                         batch_size: 1,
                     },
-                    false,
                 ));
             }
             compare(&scalar, &old, tol, "pe37_deferred_cfm");
-            assert_eq!(reference.deferred_cfm_batch_size(&cfg), None);
-            assert_eq!(candidate.deferred_cfm_batch_size(&cfg), Some(1024));
+
             let adv = data(b, case + 7);
             let ret = data(b, case + 8);
             let batch = FpoBatch {
@@ -842,10 +861,10 @@ mod tests {
                 advantages: &adv,
                 returns: &ret,
             };
-            reference.update(&cfg, batch, 0.0003);
-            candidate.update(&cfg, batch, 0.0003);
+            reference.update_prepared(&cfg, batch, 0.0003);
+            candidate.update_prepared(&cfg, batch, 0.0003);
             assert!(candidate.inference.is_none());
-            candidate.begin_rollout();
+
             let (actions, values) = candidate.sample_and_values(&obs, z.clone(), b, 4);
             compare(
                 &reference.sample_from_noise(&obs, z, b, 4),
@@ -901,8 +920,11 @@ mod tests {
             }
             let critic = Net::new(&mut rng, &[od, 64, 64, 1]);
             let mut a = BurnFpoBackend::new(&cfg, vel.clone(), critic.clone(), device)
-                .with_batched_rollout();
-            let mut b = BurnFpoBackend::new(&cfg, vel, critic, device).with_resident_updates();
+                .with_batched_rollout()
+                .with_health();
+            let mut b = BurnFpoBackend::new(&cfg, vel, critic, device)
+                .with_resident_updates()
+                .with_health();
             let obs = data(n * od, case + 1);
             let acts = data(n * ad, case + 2);
             let times: Vec<_> = data(n * m, case + 3)
@@ -918,12 +940,10 @@ mod tests {
                 noise: &noise,
                 batch_size: n,
             };
-            let old = a.cfm_losses(&cfg, samples, false);
-            assert!(!a.prepare_updates(&cfg, samples, &old, &ret));
+            let old = a.cfm_losses_prepared(&cfg, samples);
+            assert!(a.upload_rollout(&cfg, samples, &ret).is_none());
+            let cached = b.upload_rollout(&cfg, samples, &ret).unwrap();
             for epoch in 0..2 {
-                b.begin_rollout();
-                assert!(b.prepare_updates(&cfg, samples, &old, &ret));
-                assert!(b.inference.is_none());
                 for ids in [vec![n - 1, 2, 0, 2, 1], vec![3], vec![n - 2, 4, 5]] {
                     let len = ids.len();
                     let obs_b = gather_rows(&obs, od, &ids);
@@ -946,7 +966,20 @@ mod tests {
                         returns: &ret_b,
                     };
                     let ga = a.gradients(&cfg, batch);
-                    let gb = b.indexed_gradients(&cfg, &ids, &adv);
+                    let gb = b.indexed_gradients(&cached, &cfg, &ids, &adv);
+                    let metrics = |backend: &BurnFpoBackend| {
+                        let h = backend.health().unwrap().last().unwrap();
+                        [
+                            h.actor,
+                            h.critic,
+                            h.actor_grad,
+                            h.critic_grad,
+                            h.actor_norm,
+                            h.critic_norm,
+                            h.outside_clip,
+                        ]
+                    };
+                    compare(&metrics(&a), &metrics(&b), tol, "resident health");
                     for (la, lb) in a.model.layers().zip(b.model.layers()) {
                         compare(
                             &read(ga.get::<2>(la.weight.id).unwrap()),
@@ -961,10 +994,10 @@ mod tests {
                             "pe37_resident_bias_gradient",
                         );
                     }
-                    a.update(&cfg, batch, 0.0003);
-                    b.update_indexed(&cfg, &ids, &adv, 0.0003);
-                    a.synchronize();
-                    b.synchronize();
+                    a.model = a.optimizer.step(0.0003_f32 as f64, a.model.clone(), ga);
+                    b.model = b.optimizer.step(0.0003_f32 as f64, b.model.clone(), gb);
+                    a.sync_device();
+                    b.sync_device();
                     for (la, lb) in a.model.layers().zip(b.model.layers()) {
                         compare(
                             &read(la.weight.val()),
@@ -981,8 +1014,6 @@ mod tests {
                     }
                     assert!(b.parameters_are_finite());
                 }
-                b.finish_updates();
-                assert!(b.resident.is_none());
             }
         }
     }

@@ -1,6 +1,6 @@
 //! Matched native PPO diagnostic. The minibatch changes optimizer steps per rollout.
 use ferroflow::{
-    backend::{PolicyBackend, StdBackend},
+    backend::StdBackend,
     env::{Env, Pendulum, Rng},
     ppo,
     vec_env::VecEnv,
@@ -38,7 +38,16 @@ fn main() {
                             return;
                         }
                         let returns = ferroflow::evaluation::evaluate(1000001, |obs, noise| {
-                            b.act_batch(noise, obs, ferroflow::evaluation::EPISODES).0
+                            ferroflow::backend::ActBatchOut::sample(
+                                b,
+                                noise,
+                                ferroflow::env::ObsBatch {
+                                    actor: obs,
+                                    critic: None,
+                                    batch_size: ferroflow::evaluation::EPISODES,
+                                },
+                            )
+                            .actions
                         });
                         let heldout = returns.iter().sum::<f64>() / returns.len() as f64;
                         assert!(heldout.is_finite() && avg.is_finite());

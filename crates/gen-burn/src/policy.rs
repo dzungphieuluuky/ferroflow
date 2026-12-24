@@ -145,23 +145,11 @@ impl FlowMlp {
         }
         last.forward(packed)
     }
-    /// Freeze a snapshot. The existing host scheduler owns per-request Euler or DDIM clocks.
+    /// Freeze a snapshot for scheduled inference with a default one-step clock.
     pub fn runner(&self, batch: usize) -> Result<BurnRunner, EngineError> {
-        if batch == 0 {
-            return Err(EngineError::Layout);
-        }
-        let layout = Layout {
-            batch,
-            observation: self.observation,
-            latent: self.latent,
-        };
-        Ok(BurnRunner {
-            model: self.valid(),
-            layout,
-        })
+        self.prepare_euler(batch, 1)
     }
-}
-impl FlowMlp {
+
     fn embed_time(&self, t: Tensor<1>) -> [Tensor<2>; 2] {
         let [n] = t.dims();
         let phase = t.reshape([n, 1]) * self.frequencies.clone() * std::f32::consts::TAU;
@@ -171,7 +159,7 @@ impl FlowMlp {
     /// Freeze weights and cache the fixed Euler schedule on the inference device.
     /// Rebuild after training or changing batch size, device or step count.
     /// Limit cached FP32 features to 64 MiB and bound the per-step tensor handles.
-    pub fn prepare_euler(&self, batch: usize, steps: usize) -> Result<PreparedEuler, EngineError> {
+    pub fn prepare_euler(&self, batch: usize, steps: usize) -> Result<BurnRunner, EngineError> {
         if batch == 0
             || !(1..=65536).contains(&steps)
             || batch
@@ -187,11 +175,17 @@ impl FlowMlp {
         let times = (0..steps)
             .map(|i| model.embed_time(Tensor::full([batch], i as f32 * dt, &device)))
             .collect();
-        Ok(PreparedEuler {
+        Ok(BurnRunner {
             model,
             times,
-            batch,
+            layout: Layout {
+                batch,
+                observation: self.observation,
+                latent: self.latent,
+            },
             dt,
+            #[cfg(test)]
+            transfers: [0; 2],
         })
     }
 
@@ -238,41 +232,87 @@ impl GenerativePolicy for FlowMlp {
     }
 }
 
+/// One inference snapshot owns both the model and its fixed-shape Euler clock.
 pub struct BurnRunner {
     model: FlowMlp,
     layout: Layout,
+    times: Vec<[Tensor<2>; 2]>,
+    dt: f32,
+    #[cfg(test)]
+    transfers: [usize; 2],
 }
 impl ModelRunner for BurnRunner {
     fn layout(&self) -> Layout {
         self.layout
     }
     fn evaluate(&mut self, rows: usize, input: &[f32], out: &mut [f32]) -> Result<(), EngineError> {
+        let x = self.upload(rows, input, out)?;
+        let y = self.model.forward(x);
+        self.readback(y, out)
+    }
+    fn integrate_euler(
+        &mut self,
+        rows: usize,
+        steps: usize,
+        input: &[f32],
+        out: &mut [f32],
+    ) -> Result<bool, EngineError> {
+        if !(1..=1 << 24).contains(&steps) {
+            return Err(EngineError::InvalidRequest);
+        }
+        let packed = self.upload(rows, input, out)?;
+        let l = self.layout;
+        let x = packed
+            .clone()
+            .slice([0..rows, 0..l.latent])
+            .reshape([rows, 1, l.latent]);
+        let obs = packed.slice([
+            0..rows,
+            l.latent + TIME_DIM..l.latent + TIME_DIM + l.observation,
+        ]);
+        let y = if rows == l.batch && steps == self.times.len() {
+            self.sample(&obs, x)
+        } else {
+            self.model.sample_from_noise(&obs, x, steps)
+        };
+        self.readback(y.reshape([rows, l.latent]), out)?;
+        Ok(true)
+    }
+}
+impl BurnRunner {
+    fn upload(
+        &mut self,
+        rows: usize,
+        input: &[f32],
+        out: &mut [f32],
+    ) -> Result<Tensor<2>, EngineError> {
         let l = self.layout;
         check_buffers(l, rows, input, out)?;
-        let width = l.latent + TIME_DIM + l.observation;
-        let device = self.model.layers[0].weight.val().device();
-        let x = Tensor::from_data(TensorData::new(input.to_vec(), [rows, width]), &device);
-        let y = self.model.forward(x).into_data();
+        #[cfg(test)]
+        {
+            self.transfers[0] += 1;
+        }
+        Ok(Tensor::from_data(
+            TensorData::new(input.to_vec(), [rows, l.latent + TIME_DIM + l.observation]),
+            &self.model.frequencies.device(),
+        ))
+    }
+    fn readback(&mut self, y: Tensor<2>, out: &mut [f32]) -> Result<(), EngineError> {
+        #[cfg(test)]
+        {
+            self.transfers[1] += 1;
+        }
+        let data = y.into_data();
         out.copy_from_slice(
-            y.as_slice::<f32>()
+            data.as_slice::<f32>()
                 .map_err(|e| EngineError::Runner(format!("{e:?}")))?,
         );
         Ok(())
     }
-}
 
-/// Inference snapshot for repeated fixed-shape requests. Inputs and output stay on device.
-pub struct PreparedEuler {
-    model: FlowMlp,
-    times: Vec<[Tensor<2>; 2]>,
-    batch: usize,
-    dt: f32,
-}
-
-impl PreparedEuler {
     pub fn sample(&self, condition: &Tensor<2>, mut x: Tensor<3>) -> Tensor<3> {
         let [n, h, d] = x.dims();
-        assert_eq!(n, self.batch);
+        assert_eq!(n, self.layout.batch);
         assert_eq!(h * d, self.model.latent);
         assert_eq!(condition.dims(), [n, self.model.observation]);
         for time in &self.times {
@@ -339,4 +379,75 @@ fn normalized_flow_weights_interoperate() {
     for (a, b) in out.iter().zip(other) {
         assert!((a - b).abs() < 1e-5);
     }
+}
+
+#[cfg(all(test, feature = "cpu", feature = "rl"))]
+#[test]
+fn scheduled_euler_transfers_once_per_batch() {
+    use ferroflow::{env::Rng, gen_policy::FlowPolicy};
+    use ferroflow_runtime::{Admission, InferenceEngine};
+    let native = FlowPolicy::new(&mut Rng::new(17), 2, 2, 8);
+    let model =
+        FlowMlp::from_ffif(&FlowInferencePolicy(native.weights()), &Device::flex()).unwrap();
+    let obs = [2., -1.];
+    let noise = [0.25, -0.5];
+    for steps in [1, 4, 17] {
+        for runner in [
+            model.runner(2).unwrap(),
+            model.prepare_euler(2, steps).unwrap(),
+        ] {
+            let mut engine = InferenceEngine::new(runner, 2, Admission::Continuous).unwrap();
+            for tag in 0..2 {
+                engine.submit(tag, &obs, &noise, steps).unwrap();
+            }
+            for k in 0..steps {
+                assert_eq!(engine.scheduler().ready(), 0);
+                assert_eq!(engine.tick().unwrap(), 2, "tick {k}");
+            }
+            for _ in 0..2 {
+                let mut out = [0.; 2];
+                assert!(engine.poll(&mut out).unwrap().is_some());
+                for (a, b) in out
+                    .into_iter()
+                    .zip(native.sample_chunk(&obs, &noise, steps))
+                {
+                    assert!((a - b).abs() < 1e-5);
+                }
+            }
+            assert_eq!(engine.into_runner().transfers, [1, 1]);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "cpu", feature = "rl"))]
+#[test]
+fn integrated_rows_survive_cancellation_and_slot_reuse() {
+    use ferroflow::{env::Rng, gen_policy::FlowPolicy};
+    use ferroflow_runtime::{Admission, InferenceEngine, Outcome};
+    let native = FlowPolicy::new(&mut Rng::new(17), 2, 2, 8);
+    let model =
+        FlowMlp::from_ffif(&FlowInferencePolicy(native.weights()), &Device::flex()).unwrap();
+    let mut engine =
+        InferenceEngine::new(model.runner(2).unwrap(), 2, Admission::Continuous).unwrap();
+    let obs = [1., -2.];
+    let z = [0.25, -0.5];
+    let cancelled = engine.submit(1, &obs, &z, 4).unwrap();
+    engine.submit(2, &obs, &z, 4).unwrap();
+    engine.tick().unwrap();
+    assert!(engine.cancel(cancelled));
+    let mut out = [0.; 2];
+    let event = engine.poll(&mut out).unwrap().unwrap();
+    assert_eq!((event.outcome, event.steps), (Outcome::Cancelled, 1));
+    engine.submit(3, &obs, &z, 1).unwrap();
+    for (tag, steps) in [(3, 1), (2, 4)] {
+        while engine.scheduler().ready() == 0 {
+            assert!(engine.tick().unwrap() > 0);
+        }
+        let event = engine.poll(&mut out).unwrap().unwrap();
+        assert_eq!((event.tag, event.steps), (tag, steps));
+        for (a, b) in out.into_iter().zip(native.sample_chunk(&obs, &z, steps)) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
+    assert_eq!(engine.into_runner().transfers, [2, 2]);
 }
